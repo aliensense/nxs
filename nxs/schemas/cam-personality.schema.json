@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://aliensense.github.io/nxs-docs/schemas/cam-personality.schema.json",
   "title": "NXS chip facts (<chip>.yaml)",
-  "description": "One chip's facts, a cam personality's head or a hub's deserializer or serializer: identity, registers, modes (sensors), windows, outputs and pipes (deserializers), limits, and the declarative status probes. The laws and knobs come from the law family meta.chip names, or from a paired physics module; this schema pins the shape the loader reads.",
+  "description": "One chip's facts, a cam personality's head or an NXS Hub's deserializer or serializer: identity, registers, modes (sensors), windows, outputs and pipes (deserializers), limits, and the declarative status probes. The laws come from the law family meta.chip names, or from a paired physics module; this schema pins the shape the loader reads.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -64,12 +64,9 @@
           "description": "The personality kind these facts describe; cam when absent."
         },
         "chip": {
-          "enum": [
-            "generic",
-            "sony_imx",
-            "native"
-          ],
-          "description": "The law family (its <family>/ directory beside the cam personalities) whose laws and knobs this sensor's facts bind: generic for a table-only part, sony_imx for the FRAMOS register vocabulary, native for a head that programs its own sensor and serves the camera map alone, the smart camera; generic when absent. The .py beside a sensor's facts is the behaviour class the unit runs, never a law module."
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "The law family whose laws this sensor's facts bind, by the name of its <family>/ directory beside the cam personalities: generic for a table-only part, sony_imx for the FRAMOS register vocabulary, native for a head that programs its own sensor and serves the camera map alone, the NXS Camera, or a family of its own; generic when absent. Binding the facts refuses a name no family directory carries. The .py beside a sensor's facts is the behaviour class the NXS Pod runs, never a law module."
         },
         "reg_bits": {
           "enum": [
@@ -144,7 +141,7 @@
       "properties": {
         "gain_max": {
           "$ref": "#/$defs/int",
-          "description": "The largest raw gain register value the gain knob accepts."
+          "description": "The largest raw gain register value the gain parameter accepts."
         },
         "exposure_min_us": {
           "type": "integer",
@@ -263,7 +260,7 @@
       "properties": {
         "takes_trigger": {
           "type": "boolean",
-          "description": "Whether the sensor takes the hub's frame-sync pulse (the fsync overlay converts it); false or absent free-runs under a port trigger."
+          "description": "Whether the sensor takes the NXS Hub's frame-sync pulse (the fsync overlay converts it); false or absent free-runs under a port trigger."
         },
         "text": {
           "type": "string",
@@ -276,7 +273,7 @@
     },
     "program": {
       "type": "object",
-      "description": "What the family's programs compose with: the settles (ms after the write) of each standby-wrapped program, the timing program's fixed writes, and the live-knob declarations. A program whose set is absent is not offered.",
+      "description": "What the family's programs compose with: the settles (ms after the write) of each standby-wrapped program, the timing program's fixed writes, and the live-parameter declarations. A program whose set is absent is not offered.",
       "additionalProperties": false,
       "properties": {
         "timing_start": {
@@ -347,9 +344,14 @@
         "stop_ms": {
           "type": "integer"
         },
+        "wake_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The wait after the head's reset release before its first register transaction, in ms: the reset its serializer pulses before every configure waits it out. Absent, the serializer's default."
+        },
         "hmax_live": {
           "type": "boolean",
-          "description": "HMAX may be rewritten on a running sensor under REGHOLD (the hmax knob); absent, the line length is a mode fact."
+          "description": "HMAX may be rewritten on a running sensor under REGHOLD (the hmax parameter); absent, the line length is a mode fact."
         },
         "adbit": {
           "type": "object",
@@ -384,7 +386,7 @@
     },
     "controls": {
       "type": "object",
-      "description": "A table-only part's controls: direct register writes clamped to min..max, one knob each; gain carries num/den (register steps per dB) for the kernel table. The `standby` control is the stream gate the flows start and stop the stream with, and no knob; it states its `standby` and `streaming` values.",
+      "description": "A table-only part's controls: direct register writes clamped to min..max, one parameter each; gain carries num/den (register steps per dB) for the kernel table. The `standby` control is the stream gate the hooks start and stop the stream with, and no parameter; it states its `standby` and `streaming` values.",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
@@ -450,7 +452,49 @@
               "description": "The stream gate's register value with the stream running."
             }
           },
-          "description": "The stream gate: the `standby` control states the register's value in standby and its value while streaming, and the flows start and stop the stream with it."
+          "description": "The stream gate: the `standby` control states the register's value in standby and its value while streaming, and the hooks start and stop the stream with it."
+        }
+      }
+    },
+    "part": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reg", "decode"],
+      "description": "The part probe: the register an NXS Pod reads the part of the sensor on its head from, at boot and in the personality's first configure. `decode` names each code's part, `color` or `mono`. `wake` takes the head out of standby for the read: the wake register is written `during` before the read and `after` once it is done, each write followed by `settle_ms`.",
+      "properties": {
+        "reg": {
+          "type": "string"
+        },
+        "mask": {
+          "$ref": "#/$defs/int"
+        },
+        "decode": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "enum": ["color", "mono"]
+          }
+        },
+        "wake": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reg", "during", "after", "settle_ms"],
+          "properties": {
+            "reg": {
+              "type": "string"
+            },
+            "during": {
+              "$ref": "#/$defs/int"
+            },
+            "after": {
+              "$ref": "#/$defs/int"
+            },
+            "settle_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            }
+          }
         }
       }
     },
@@ -458,6 +502,20 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/probe"
+      }
+    },
+    "signature": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The probe's signature: datasheet reset values a signature probe asserts, each a register the part answers in standby with a value no other shipped personality's part shares. Each value holds after a reset and after every mode table the personality writes.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["addr", "value"],
+        "properties": {
+          "addr": {"$ref": "#/$defs/int"},
+          "value": {"$ref": "#/$defs/int"}
+        }
       }
     },
     "runtime_forbidden": {
@@ -468,7 +526,7 @@
     },
     "outputs": {
       "type": "object",
-      "description": "A deserializer's CSI-2 outputs by port name, one controller's port each: its MIPI_TX block, its controller number, its code in a map's MAP_DPHY_DEST field and in the PHY copy, its bit in the controllers' reset register, its rate register and PLL, and the controller's registers there.",
+      "description": "A deserializer's CSI-2 outputs by port name, one controller's port each: its MIPI_TX block, its controller number, its code in a map's MAP_DPHY_DEST field and in the PHY copy, its bit in the controllers' reset register, its rate register and PLL, the controller's registers there, and the CSI attributes the output fixes, its clock lane's mode and the pixel clock it states.",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
@@ -514,6 +572,18 @@
           },
           "tunnel": {
             "type": "string"
+          },
+          "clock_mode": {
+            "enum": [
+              "continuous",
+              "non-continuous"
+            ],
+            "description": "The output's clock lane: running between bursts, or stopped between them, the fact the Linux video-interfaces binding's `clock-noncontinuous` endpoint property states. Continuous when absent."
+          },
+          "pclk_khz": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The pixel clock in kHz the output states to the receiver it feeds, which times the receiver's lanes in place of the cameras' own clocks. Absent where the output keeps the cameras' clocks."
           }
         }
       }
@@ -571,7 +641,7 @@
     },
     "capture": {
       "type": "object",
-      "description": "The host capture table this sensor contributes (one capture-side mode per table entry, in order) and the per-sensor capture facts.",
+      "description": "The host capture table this sensor contributes (one capture-side mode per table entry, in order) and the per-sensor capture facts. A host's own facts of the module, the capture stack's tuning and the lane polarity on its connector, are the host package's and no key here.",
       "additionalProperties": false,
       "required": [
         "mclk_khz",
@@ -588,19 +658,6 @@
         },
         "pix_clk_hz": {
           "type": "integer"
-        },
-        "lane_polarity": {
-          "type": "integer"
-        },
-        "tuning": {
-          "type": "object",
-          "description": "The vendor's ISP override the host folds into the capture stack's tuning for this sensor's modes: where it is published and its digest.",
-          "additionalProperties": false,
-          "required": ["override_url", "sha256"],
-          "properties": {
-            "override_url": {"type": "string", "format": "uri"},
-            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-          }
         },
         "clock_noncontinuous": {
           "type": "boolean",
@@ -707,7 +764,7 @@
               "pixel_phase",
               "min_exp_us"
             ],
-            "description": "One capture-side mode. A row that states no line length or top rate takes them from the unit-program mode of its geometry and depth (the line length from the mode's HMAX in the table's pixel clock, the top rate from the laws' datasheet frame at that line); a stated value stands.",
+            "description": "One capture-side mode. A row that states no line length or top rate takes them from the NXS Pod program mode of its geometry and depth (the line length from the mode's HMAX in the table's pixel clock, the top rate from the laws' datasheet frame at that line); a stated value stands.",
             "properties": {
               "width": {
                 "type": "integer"
@@ -736,11 +793,11 @@
               },
               "line_length": {
                 "type": "integer",
-                "description": "Pixel clocks per line; absent, the unit-program mode's HMAX in the table's pixel clock."
+                "description": "Pixel clocks per line; absent, the NXS Pod program mode's HMAX in the table's pixel clock."
               },
               "max_fps": {
                 "type": "number",
-                "description": "The top rate; absent, the unit-program mode's datasheet frame at its line."
+                "description": "The top rate; absent, the NXS Pod program mode's datasheet frame at its line."
               },
               "min_exp_us": {
                 "type": "integer"
@@ -748,7 +805,7 @@
               "embedded_lines": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Embedded-data lines the sensor emits with each frame of this row; the overlay declares them on a connector port and none behind the Hub, which parks them. Absent: none."
+                "description": "Embedded-data lines the sensor emits with each frame of this row; the overlay declares them on a connector port and none behind the NXS Hub, which parks them. Absent: none."
               }
             }
           }
@@ -757,12 +814,11 @@
     },
     "limits_source": {
       "type": "object",
-      "description": "Where each limit came from: datasheet, driver (where the vendor driver is the only public source), or experimental (measured, experimental overlay only).",
+      "description": "Where each limit came from: datasheet, or driver where the vendor driver is the only public source.",
       "additionalProperties": {
         "enum": [
           "datasheet",
-          "driver",
-          "experimental"
+          "driver"
         ]
       }
     }
@@ -949,7 +1005,7 @@
         },
         "solo_blob": {
           "type": "string",
-          "description": "The captured full-chain program the mode's unit program is pinned against (one blob per link)."
+          "description": "The captured full-chain program the mode's NXS Pod program is pinned against (one blob per link)."
         },
         "final_blob_primary": {
           "type": "string",
@@ -957,15 +1013,11 @@
         },
         "host_only": {
           "type": "boolean",
-          "description": "The unit program does not offer this mode: the host tool judges it by its laws only. Set for a mode a captured whole-chain program serves until that capture is split into unit programs, and for a mode without a program yet."
-        },
-        "serializer_csi": {
-          "type": "boolean",
-          "description": "The personality writes the serializer's CSI block for this mode after its tables; the host composes none."
+          "description": "The NXS Pod program does not offer this mode: the host tool judges it by its laws only. Set for a mode a captured whole-chain program serves until that capture is split into NXS Pod programs, and for a mode without a program yet."
         },
         "table": {
           "type": "string",
-          "description": "The register table (beside the facts file) the unit program writes after the shared init for this mode; the behaviour class loads it by this name."
+          "description": "The register table (beside the facts file) the NXS Pod program writes after the shared init for this mode; the behaviour class loads it by this name."
         }
       }
     },
@@ -998,6 +1050,10 @@
         },
         "expect": {
           "$ref": "#/$defs/int"
+        },
+        "expect_address": {
+          "type": "boolean",
+          "description": "The register reads the device's own 7-bit address shifted left by one, wherever the device answers."
         },
         "mask": {
           "$ref": "#/$defs/int"

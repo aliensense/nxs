@@ -1,0 +1,14 @@
+# The cases the modalix host fails: its ratchet of the
+# conformance run (`python3 -m conformance.run`). Each row names the
+# parity-audit item it belongs to, the stage the run stops at, the file
+# and function it stops in (`where`, as `<file>::<function>`, never a
+# line, or "" for a stop at no line), and why. A listed case that passes
+# fails the run, and so does one that stops at another stage or in
+# another function, or an unlisted case that fails: a piece that fixes a
+# case removes its row. The list holds only rows a
+# later release fixes, each naming its audit item. A case a host
+# correctly refuses is listed in expected.yaml instead. An item `none`
+# is a failing case no audit item covers. A case that ends unreached, at
+# a stage no command reaches on fakes, is no failure and takes no row.
+
+[]

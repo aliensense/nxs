@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nxs_ros2</name>
+  <!-- The version is the tool's: nxs writes it here when it builds the package. -->
+  <version>0.0.0</version>
+  <description>
+    The NXS camera links under ROS 2: the camera node nxsd runs per link, which takes the link's
+    frames through libnxs and publishes them raw through image_transport; the encoded node, which
+    publishes an encoder's frames output, JPEG as sensor_msgs/CompressedImage and H.264 as
+    foxglove_msgs/CompressedVideo; and a launch file running foxglove_bridge.
+  </description>
+  <maintainer email="noreply@aliensense.com">Aliensense</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>diagnostic_msgs</depend>
+  <!-- The package builds without foxglove_msgs and foxglove_bridge, and then its encoded node
+       publishes no H.264 and there is no Foxglove launch target on that host. -->
+  <depend>foxglove_msgs</depend>
+  <depend>image_transport</depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>yaml_cpp_vendor</depend>
+
+  <exec_depend>foxglove_bridge</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

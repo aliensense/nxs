@@ -1,0 +1,62 @@
+# The cases the modalix host correctly refuses, for the conformance run
+# (`python3 -m conformance.run`). Each row names the case, this host
+# type, the stage the run stops at, the file and function it stops in
+# (`where`, as `<file>::<function>`, never a line), a part of its
+# refusal's text (`says`), and why. The case passes only when it stops
+# there saying that. A row whose case passes, or stops elsewhere, fails
+# the run.
+
+- case: rig-11
+  host: modalix
+  stage: compose
+  where: sdk/nxs_hubs/pixelmate/laws.py::_sync
+  says: 40 fps is outside 1920x1080 RAW10's 1.50–39.76 fps
+  why: >-
+    The locked profile's frame sync at 40 fps is past the datasheet frame
+    law's range of link B's 1920x1080 RAW10 with two cameras on the Modalix's
+    two lanes, 1.50 to 39.76 fps: the NXS Hub's laws refuse it at compose.
+- case: direct-port
+  host: modalix
+  stage: refused
+  where: sdk/nxs/camera/lone.py::_refuse_lanes
+  says: drives 4 lanes and the port receives 2
+  why: >-
+    The Modalix's cam1 receives two lanes, and the IMX900's 1080p mode drives
+    four. Compose refuses the direct port at the host's row
+    nodes.host.parameters.cam1_lanes with both counts, so the run stops at
+    refused.
+- case: two-sizes
+  host: modalix
+  stage: compose
+  where: sdk/nxs/host/table.py::_refuse_formats
+  says: share one data type and size
+  why: >-
+    The Modalix's receiver programs every pixel interface with one data
+    type and size, its cam0_formats row: compose refuses link A at
+    2064x1552 beside link B at 1920x1080, naming both formats.
+- case: mode-change
+  host: modalix
+  stage: compose
+  where: sdk/nxs/host/table.py::_refuse_data_types
+  says: a link at RAW12 opens no frame session
+  why: >-
+    The Modalix's frame library opens a session on RAW10 alone, its
+    cam0_data_type row: compose refuses link A moved to the IMX900's RAW12
+    mode by that row, before the ISP's sizes row.
+- case: isp-size
+  host: modalix
+  stage: compose
+  where: sdk/nxs/host/table.py::_refuse_isp_sizes
+  says: opens no ISP context
+  why: >-
+    The Modalix's ISP opens a colour link's context at its default sensor's
+    presets alone, 1920x1080, 2048x1080 and 2432x2048, its cam0_isp_sizes
+    row: compose refuses link A at 2064x1552 by that row.
+- case: refuse-memory
+  host: modalix
+  stage: solve
+  where: sdk/nxs/description.py::Description.row
+  says: has no parameter or pin cma_mb
+  why: >-
+    The Modalix's host.yaml states no host row cma_mb, so the host node takes
+    no such parameter: compose refuses the declared cma_mb at solve.

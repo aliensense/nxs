@@ -186,20 +186,19 @@ def park(client, timeout_s: float = PARK_TIMEOUT_S) -> None:
 
 def run_driver(client) -> int:
     """Run the loaded personality and return the state its own run settles
-    in. From the accept of a RUN until the unit begins the probe, the runner
+    in. From the accept of a RUN until the pod begins the probe, the runner
     still reads the verdict of the personality that ran before, so it is
     parked first."""
     park(client)
     client.vm_run()
     return await_driver_up(client)
 
-def cycle_driver(client) -> int:
-    """Advance to the next populated slot and return the state its run
-    settles in. A CYCLE ends in a RUN of the slot it loads, so the runner is
-    parked first, as `run_driver` parks it; the park keeps the active slot
-    the cycle advances from."""
+def activate_driver(client, socket: int) -> int:
+    """Run the image store socket `socket` holds and return the state its
+    run settles in. An ACTIVATE ends in a RUN of the image it loads, so the
+    runner is parked first, as `run_driver` parks it."""
     park(client)
-    client.cycle()
+    client.activate(socket)
     return await_driver_up(client)
 
 #: Budget for the time-sync mirror to catch up with a push, sized for a seed
@@ -216,9 +215,25 @@ def estimate_and_push(client, pings: int = 8,
     library's client runs the round on its own estimator."""
     round_ = getattr(client, "time_sync_round", None)
     if round_ is not None:
-        # A round the unit did not answer raises: the caller decides whether a deaf link ends it or is
+        # A round the pod did not answer raises: the caller decides whether a deaf link ends it or is
         # ridden out.
         return int(round_(pings, interval_s).bound_us)
+    burst = _ping_burst(client, pings)
+    if burst is None:
+        return None
+    estimator, device_us, (sec, nanosec) = burst
+    offset_us = sec * 1_000_000 + nanosec // 1000 - device_us
+    bound_us = int(estimator.bound_us())
+    rate_ppb = estimator.rate_ppb()
+    valid_for_us = int(SYNC_LOST_PUSHES * interval_s * 1_000_000)
+    client.push_time_sync(offset_us, bound_us, rate_ppb, valid_for_us)
+    return _await_echo(client, bound_us, rate_ppb, valid_for_us)
+
+def _ping_burst(client, pings: int):
+    """`(estimator, device_us, (sec, nanosec))` after a burst of `pings`:
+    the client's estimator, the device time read, and that time projected
+    to realtime. None where a ping went unanswered, the device serves no
+    time, or the estimator cannot project yet."""
     for _ in range(pings):
         if not client.time_sync_ping():
             return None
@@ -229,12 +244,11 @@ def estimate_and_push(client, pings: int = 8,
     projected = estimator.project_to_realtime(device_us)
     if projected is None:
         return None
-    sec, nanosec = projected
-    offset_us = sec * 1_000_000 + nanosec // 1000 - device_us
-    bound_us = int(estimator.bound_us())
-    rate_ppb = estimator.rate_ppb()
-    valid_for_us = int(SYNC_LOST_PUSHES * interval_s * 1_000_000)
-    client.push_time_sync(offset_us, bound_us, rate_ppb, valid_for_us)
+    return estimator, device_us, projected
+
+def _await_echo(client, bound_us: int, rate_ppb: int, valid_for_us: int) -> int:
+    """Wait until the pod's mirror echoes the pushed discipline; returns
+    `bound_us`, at once for a transport that mirrors none."""
     # The record applies on the comm thread, not in the transaction carrying
     # it, so poll the echo. Offset legitimately differs on a servo re-anchor.
     deadline = time.monotonic() + PUSH_ECHO_TIMEOUT_S

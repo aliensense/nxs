@@ -1,0 +1,8 @@
+# ROS 2 on a Modalix, which the `ros2` node's install reads in place of its
+# own recipe: SiMa's ROS 2 package, which the operator's sima-cli installs
+# under /usr/local/ros2, then the camera node's build packages. sima-cli is
+# SiMa's Python package in the user's site. `{distro}` is the distribution.
+setup: /usr/local/ros2/local_setup.bash
+command: [~/.local/bin/sima-cli, install, tools/ros2]
+installer: [pip3, install, sima-cli]
+build: [libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev]

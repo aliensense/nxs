@@ -1,0 +1,15 @@
+fragment@9 {
+	target-path = "/bus@0/gpio@2200000";
+	__overlay__ {
+		$enable_hog {
+			status = "disabled";
+		};
+		direct_${port}_enable {
+			gpio-hog;
+			output-high;
+			gpios = <$enable_gpio 0>;
+			label = "${port}_enable";
+			status = "okay";
+		};
+	};
+};

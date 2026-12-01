@@ -11,7 +11,7 @@ Pins: INT -> mikroBUS INT (data ready); FSYNC -> mikroBUS PWM (unused); RST not 
 mikroE Click: https://www.mikroe.com/6dof-imu-9-click
 """
 
-from nxs import RegisterClickPersonality, Sample, SpiProfile
+from nxs.sensor import RegisterClickPersonality, Sample, SpiProfile
 
 
 class Iam20680(RegisterClickPersonality):
@@ -23,6 +23,8 @@ class Iam20680(RegisterClickPersonality):
     # ── Device ID (DS 9.31) ─────────────────────────────
     WHO_AM_I_REG = 0x75
     WHO_AM_I_VALUES = [0xA9]
+    # WHO_AM_I names the part.
+    PROBE_STRENGTH = "id"
 
     # ── I²C strap options (DS 6.2) ──────────────────────
     # Both SA0 levels of the JP5 ADD strap; scanned on load, the first
@@ -71,7 +73,7 @@ class Iam20680(RegisterClickPersonality):
         assert who in self.WHO_AM_I_VALUES
 
     def configure(self, config):
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
 
         sample_rate = config.get('sample_rate', 100)
         accel_fs = config.get('accel_fs', 8)

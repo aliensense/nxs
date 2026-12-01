@@ -1,0 +1,89 @@
+fragment@9 {
+	target-path = "/";
+	__overlay__ {
+		tegra-camera-platform {
+			modules {
+				status = "okay";
+				sensor_module$vc1_module: module$vc1_module {
+					status = "okay";
+					position = "$vc1_position";
+					orientation = "1";
+					badge = "$badge";
+					drivernode0 {
+						status = "okay";
+						pcl_id = "v4l2_sensor";
+						devname = "$vc0_driver $i2c_bus-00$vc0_addr2";
+						sysfs-device-tree = "/sys/firmware/devicetree/base/bus@0/cam_i2cmux/$mux_path/$vc0_name@$vc0_addr";
+					};
+				};
+			};
+		};
+
+		tegra-capture-vi {
+			num-channels = <4>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "okay";
+				sensor_vi_port$vc1_vi_port: port@$vc1_vi_port {
+					reg = <$vc1_vi_port>;
+					status = "okay";
+					sensor_vi_in$vc1_vi_port: endpoint {
+						status = "okay";
+						vc-id = <1>;
+						port-index = <$port_index>;
+						bus-width = <$lanes>;
+						remote-endpoint = <&sensor_csi_ch${vc1_csi_ch}_out>;
+					};
+				};
+			};
+		};
+	};
+};
+
+fragment@10 {
+	target-path = "/bus@0";
+	__overlay__ {
+		host1x@13e00000 {
+			nvcsi@15a00000 {
+				num-channels = <4>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				sensor_csi_ch$vc1_csi_ch: channel@$vc1_csi_ch {
+					reg = <$vc1_csi_ch>;
+					status = "okay";
+					ports {
+						#address-cells = <1>;
+						#size-cells = <0>;
+						status = "okay";
+						sensor_csi_ch${vc1_csi_ch}_port0: port@0 {
+							reg = <0>;
+							status = "okay";
+							sensor_csi_ch${vc1_csi_ch}_in: endpoint@$vc1_endpoint_in {
+								status = "okay";
+								port-index = <$port_index>;
+								bus-width = <$lanes>;
+								remote-endpoint = <&sensor_out_$vc1_node>;
+							};
+						};
+						sensor_csi_ch${vc1_csi_ch}_port1: port@1 {
+							reg = <1>;
+							status = "okay";
+							sensor_csi_ch${vc1_csi_ch}_out: endpoint@$vc1_endpoint_out {
+								status = "okay";
+								remote-endpoint = <&sensor_vi_in$vc1_vi_port>;
+							};
+						};
+					};
+				};
+			};
+		};
+	};
+};
+
+fragment@11 {
+	target = <&$mux>;
+	__overlay__ {
+		$channel1
+	};
+};

@@ -1,0 +1,26 @@
+/dts-v1/;
+/plugin/;
+$enabled
+
+&csi${csi}0in {
+	remote-endpoint = <&nxs_${port}_out>;
+	clock-lanes = <0>;
+	data-lanes = <$cells>;
+	link-frequencies = /bits/ 64 <$freq>;
+	clock-continuous;${continuous?}
+};
+
+&{/} {
+	nxs-$port-route {
+		compatible = "aliensense,hub-route";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+$route
+		};
+	};
+};
+
+&{/nxs-cam-i2cmux/i2c@$mux} {$stream
+};

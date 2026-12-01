@@ -1,0 +1,13 @@
+
+			port@$reg {
+				reg = <$reg>;
+
+				nxs_${port}_$end: endpoint {
+					remote-endpoint = <&$remote>;
+					aliensense,virtual-channel = <${vc?}>;
+					clock-lanes = <0>;${output?}
+					data-lanes = <$cells>;${output?}
+					link-frequencies = /bits/ 64 <$freq>;${output?}
+					clock-continuous;${output?}${continuous?}
+				};
+			};

@@ -3,13 +3,13 @@ MS5611 personality for NXS VM.
 
 TE Connectivity MS5611-01BA03 barometer; datasheet ENG_DS_MS5611-01BA03_B3.
 Bus: I2C command protocol at 0x76/0x77 (CSB strap): RESET, CONVERT D1/D2, ADC READ, PROM READ.
-Config: osr 256|512|1024|2048|4096 (4096), compile-time, one measure variant per ratio;
+Config: osr 256|512|1024|2048|4096 (4096), compile-time, the ratio's CONVERT opcodes and wait;
     sample_rate 1|2|5|10|25 Hz (10), poll cadence.
 Outputs: pressure (Pa), temperature (K), compensated on-device (first and second order).
 Pins: none (no data-ready or reset pin; RESET is command 0x1E).
 """
 
-from nxs import I2cCommandClickPersonality, Sample
+from nxs.sensor import CompileError, I2cCommandClickPersonality, Sample
 
 
 class Ms5611(I2cCommandClickPersonality):
@@ -19,6 +19,8 @@ class Ms5611(I2cCommandClickPersonality):
     I2C_ADDRS = [0x76, 0x77]        # CSB strap selects the address LSB
     WHO_AM_I_REG = 0x00
     WHO_AM_I_VALUES = []            # no identity register on this part
+    # The RESET acknowledge alone: the part has no readable identity.
+    PROBE_STRENGTH = "presence"
     WHO_AM_I_SKIP_REASON = (
         "MS5611 has no WHO_AM_I / identity register; it is a command-"
         "protocol part whose presence is established by RESET reloading "
@@ -28,18 +30,49 @@ class Ms5611(I2cCommandClickPersonality):
     # ---- Command set (datasheet, Commands section) ----------------
     CMD_RESET = 0x1E                # reloads the calibration PROM into the chip
     PROM_C1 = 0xA2                  # C1..C6 at 0xA2,0xA4,0xA6,0xA8,0xAA,0xAC (16-bit BE)
-    # ADC READ = 0x00 (24-bit); the CONVERT opcodes and max conversion times
-    # per OSR are at each measure variant below.
+    CMD_CONVERT_D1 = 0x40           # convert D1 (pressure) at OSR 256
+    CMD_CONVERT_D2 = 0x50           # convert D2 (temperature) at OSR 256
+    # ADC READ = 0x00 (24-bit). Per OSR: the step added to both CONVERT
+    # opcodes, and the max conversion time rounded up to whole ms.
+    OSR_CONVERSIONS = {
+        256: (0x0, 1),              # max conversion 0.60 ms
+        512: (0x2, 2),              # max conversion 1.17 ms
+        1024: (0x4, 3),             # max conversion 2.28 ms
+        2048: (0x6, 5),             # max conversion 4.54 ms
+        4096: (0x8, 10),            # max conversion 9.04 ms
+    }
+    OSR_DEFAULT = 4096
 
     def probe(self):
         # RESET reloads the factory PROM; datasheet reload time 2.8 ms.
         self.send_command(self.CMD_RESET)
         self.sleep_ms(3)
 
+    def select_osr(self, config):
+        """Take the conversion of the ratio `config` names, 4096 when it
+        names none (and stamp that into `config`)."""
+        osr = config.setdefault('osr', self.OSR_DEFAULT)
+        for ratio, conversion in self.OSR_CONVERSIONS.items():
+            if ratio == osr:
+                self._conversion = conversion
+                return
+        raise CompileError(
+            f"config osr={osr!r} matches no measure variant; "
+            f"declared values: {sorted(map(str, self.OSR_CONVERSIONS))}.")
+
+    def convert(self, cmd):
+        """Send CONVERT `cmd` at the selected ratio and wait its conversion."""
+        step, wait_ms = self._conversion
+        self.send_command(cmd + step)
+        self.sleep_ms(wait_ms)
+
     def configure(self, config):
+        # The CONVERT opcodes differ per ratio, so osr has no patch site and
+        # is a compile-time key, taken before the parameters.
+        self.select_osr(config)
         # No rate register: sample_rate patches the poll interval. At OSR 4096 a
         # full convert+read cycle is ~20 ms, so the ladder stops at 25 Hz.
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
 
         # Factory PROM coefficients (16-bit big-endian), read once and bound to
         # self so they persist into measure().
@@ -60,148 +93,16 @@ class Ms5611(I2cCommandClickPersonality):
         ])
         self.set_sample_size(8)     # two int32 fields
 
-    # ---- Measure variants: one per OSR (compile-time `osr` key) ----
-    # CONVERT D2 then D1, sleep the ratio's max conversion time, read the
-    # 24-bit ADC, and run the datasheet's compensation on-device (int64).
+    # ---- Measure loop ------------------------------------------------
+    # CONVERT D2 then D1 at the configured ratio, read the 24-bit ADC after
+    # each, and run the datasheet's compensation on-device (int64).
 
-    @I2cCommandClickPersonality.measure_loop(trigger="poll", sample_rate=10,
-                                   when=("osr", 256))
-    def measure_osr256(self):
-        self.send_command(0x50)      # convert D2 (temperature), OSR=256
-        self.sleep_ms(1)              # max conversion 0.60 ms
-        d2 = self.read(0x00, 3)         # 24-bit temperature ADC
-        self.send_command(0x40)      # convert D1 (pressure), OSR=256
-        self.sleep_ms(1)              # max conversion 0.60 ms
-        d1 = self.read(0x00, 3)         # 24-bit pressure ADC
-        # First-order compensation (datasheet).
-        dt   = d2 - self.c5 * 2**8
-        temp = 2000 + dt * self.c6 // 2**23
-        off  = self.c2 * 2**16 + self.c4 * dt // 2**7
-        sens = self.c1 * 2**15 + self.c3 * dt // 2**8
-
-        # Second-order temperature compensation (datasheet).
-        if temp < 2000:
-            t2    = dt * dt // 2**31
-            f     = (temp - 2000) * (temp - 2000)
-            off2  = 5 * f // 2
-            sens2 = 5 * f // 4
-            if temp < -1500:
-                g     = (temp + 1500) * (temp + 1500)
-                off2  = off2 + 7 * g
-                sens2 = sens2 + 11 * g // 2
-            temp = temp - t2
-            off  = off - off2
-            sens = sens - sens2
-
-        p = (d1 * sens // 2**21 - off) // 2**15
-        return Sample(pressure=p, temperature=temp)
-
-    @I2cCommandClickPersonality.measure_loop(trigger="poll", sample_rate=10,
-                                   when=("osr", 512))
-    def measure_osr512(self):
-        self.send_command(0x52)      # convert D2 (temperature), OSR=512
-        self.sleep_ms(2)              # max conversion 1.17 ms
-        d2 = self.read(0x00, 3)         # 24-bit temperature ADC
-        self.send_command(0x42)      # convert D1 (pressure), OSR=512
-        self.sleep_ms(2)              # max conversion 1.17 ms
-        d1 = self.read(0x00, 3)         # 24-bit pressure ADC
-        # First-order compensation (datasheet).
-        dt   = d2 - self.c5 * 2**8
-        temp = 2000 + dt * self.c6 // 2**23
-        off  = self.c2 * 2**16 + self.c4 * dt // 2**7
-        sens = self.c1 * 2**15 + self.c3 * dt // 2**8
-
-        # Second-order temperature compensation (datasheet).
-        if temp < 2000:
-            t2    = dt * dt // 2**31
-            f     = (temp - 2000) * (temp - 2000)
-            off2  = 5 * f // 2
-            sens2 = 5 * f // 4
-            if temp < -1500:
-                g     = (temp + 1500) * (temp + 1500)
-                off2  = off2 + 7 * g
-                sens2 = sens2 + 11 * g // 2
-            temp = temp - t2
-            off  = off - off2
-            sens = sens - sens2
-
-        p = (d1 * sens // 2**21 - off) // 2**15
-        return Sample(pressure=p, temperature=temp)
-
-    @I2cCommandClickPersonality.measure_loop(trigger="poll", sample_rate=10,
-                                   when=("osr", 1024))
-    def measure_osr1024(self):
-        self.send_command(0x54)      # convert D2 (temperature), OSR=1024
-        self.sleep_ms(3)              # max conversion 2.28 ms
-        d2 = self.read(0x00, 3)         # 24-bit temperature ADC
-        self.send_command(0x44)      # convert D1 (pressure), OSR=1024
-        self.sleep_ms(3)              # max conversion 2.28 ms
-        d1 = self.read(0x00, 3)         # 24-bit pressure ADC
-        # First-order compensation (datasheet).
-        dt   = d2 - self.c5 * 2**8
-        temp = 2000 + dt * self.c6 // 2**23
-        off  = self.c2 * 2**16 + self.c4 * dt // 2**7
-        sens = self.c1 * 2**15 + self.c3 * dt // 2**8
-
-        # Second-order temperature compensation (datasheet).
-        if temp < 2000:
-            t2    = dt * dt // 2**31
-            f     = (temp - 2000) * (temp - 2000)
-            off2  = 5 * f // 2
-            sens2 = 5 * f // 4
-            if temp < -1500:
-                g     = (temp + 1500) * (temp + 1500)
-                off2  = off2 + 7 * g
-                sens2 = sens2 + 11 * g // 2
-            temp = temp - t2
-            off  = off - off2
-            sens = sens - sens2
-
-        p = (d1 * sens // 2**21 - off) // 2**15
-        return Sample(pressure=p, temperature=temp)
-
-    @I2cCommandClickPersonality.measure_loop(trigger="poll", sample_rate=10,
-                                   when=("osr", 2048))
-    def measure_osr2048(self):
-        self.send_command(0x56)      # convert D2 (temperature), OSR=2048
-        self.sleep_ms(5)              # max conversion 4.54 ms
-        d2 = self.read(0x00, 3)         # 24-bit temperature ADC
-        self.send_command(0x46)      # convert D1 (pressure), OSR=2048
-        self.sleep_ms(5)              # max conversion 4.54 ms
-        d1 = self.read(0x00, 3)         # 24-bit pressure ADC
-        # First-order compensation (datasheet).
-        dt   = d2 - self.c5 * 2**8
-        temp = 2000 + dt * self.c6 // 2**23
-        off  = self.c2 * 2**16 + self.c4 * dt // 2**7
-        sens = self.c1 * 2**15 + self.c3 * dt // 2**8
-
-        # Second-order temperature compensation (datasheet).
-        if temp < 2000:
-            t2    = dt * dt // 2**31
-            f     = (temp - 2000) * (temp - 2000)
-            off2  = 5 * f // 2
-            sens2 = 5 * f // 4
-            if temp < -1500:
-                g     = (temp + 1500) * (temp + 1500)
-                off2  = off2 + 7 * g
-                sens2 = sens2 + 11 * g // 2
-            temp = temp - t2
-            off  = off - off2
-            sens = sens - sens2
-
-        p = (d1 * sens // 2**21 - off) // 2**15
-        return Sample(pressure=p, temperature=temp)
-
-    @I2cCommandClickPersonality.measure_loop(trigger="poll", sample_rate=10,
-                                   when=("osr", 4096),
-                                   default=True)
-    def measure_osr4096(self):
-        self.send_command(0x58)      # convert D2 (temperature), OSR=4096
-        self.sleep_ms(10)              # max conversion 9.04 ms
-        d2 = self.read(0x00, 3)         # 24-bit temperature ADC
-        self.send_command(0x48)      # convert D1 (pressure), OSR=4096
-        self.sleep_ms(10)              # max conversion 9.04 ms
-        d1 = self.read(0x00, 3)         # 24-bit pressure ADC
+    @I2cCommandClickPersonality.measure_loop(trigger="poll", sample_rate=10)
+    def measure(self):
+        self.convert(self.CMD_CONVERT_D2)   # temperature
+        d2 = self.read(0x00, 3)             # 24-bit temperature ADC
+        self.convert(self.CMD_CONVERT_D1)   # pressure
+        d1 = self.read(0x00, 3)             # 24-bit pressure ADC
         # First-order compensation (datasheet).
         dt   = d2 - self.c5 * 2**8
         temp = 2000 + dt * self.c6 // 2**23

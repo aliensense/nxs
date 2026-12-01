@@ -1,0 +1,43 @@
+sensor_$letter: $node_name@$addr {
+	compatible = "$compatible";
+	reg = <0x$addr>;
+	aliensense,passive;${passive?}
+	aliensense,modes = <${modes?}>;
+	aliensense,reg-bits = <${reg_bits?}>;
+	aliensense,val-bits = <${val_bits?}>;
+	clocks = <&bpmp 36>, <&bpmp 36>;
+	clock-names = "extperiph1", "pllp_grtba";
+	mclk = "extperiph1";
+	clock-frequency = <$clock_hz>;
+	assigned-clocks = <&bpmp 36>;${pinned?}
+	assigned-clock-parents = <&bpmp 102>;${pinned?}
+	assigned-clock-rates = <$clock_hz>;${pinned?}
+
+	devnode = "$devnode";
+	physical_w = "$physical_w";
+	physical_h = "$physical_h";
+	sensor_model = "$sensor_model";
+	post_crop_frame_drop = "0";
+	use_decibel_gain = "true";
+	delayed_gain = "false";
+	use_sensor_mode_id = "true";
+	$mode
+	aliensense-ctrl {${controls?}
+		#address-cells = <1>;${controls?}
+		#size-cells = <0>;${controls?}
+		$control${controls?}
+	};${controls?}
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		port@0 {
+			reg = <0>;
+			sensor_out_$letter: endpoint {
+				vc-id = <$vc>;
+				port-index = <$port_index>;
+				bus-width = <$lanes>;
+				remote-endpoint = <&sensor_csi_ch${ch}_in>;
+			};
+		};
+	};
+};

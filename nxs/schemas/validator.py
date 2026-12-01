@@ -75,13 +75,18 @@ def _equal(a: Any, b: Any) -> bool:
     """JSON equality: a boolean is never a number, containers compare by element."""
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
+        return _equal_containers(a, b)
+    return a == b
+
+
+def _equal_containers(a: Any, b: Any) -> bool:
+    """Two objects or two arrays compare by element; any other pair with a container differs."""
     if isinstance(a, dict) and isinstance(b, dict):
         return a.keys() == b.keys() and all(_equal(a[k], b[k]) for k in a)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
-        return False
-    return a == b
+    return False
 
 
 def _is_type(instance: Any, name: str) -> bool:
@@ -115,44 +120,78 @@ def _errors(root: Dict[str, Any], schema: Any, instance: Any, path: Path) -> Ite
         yield Error(path, f"False schema does not allow {instance!r}")
         return
     for key in schema:
-        if key == "$ref":
-            yield from _errors(root, _resolve(root, schema["$ref"]), instance, path)
-        elif key == "type":
-            names = [schema[key]] if isinstance(schema[key], str) else list(schema[key])
-            if not any(_is_type(instance, n) for n in names):
-                yield Error(path, f"{instance!r} is not of type "
-                                  f"{', '.join(repr(n) for n in names)}")
-        elif key == "enum" and not any(_equal(instance, e) for e in schema["enum"]):
-            yield Error(path, f"{instance!r} is not one of {schema['enum']!r}",
-                        allowed=schema["enum"])
-        elif key == "const" and not _equal(instance, schema["const"]):
-            yield Error(path, f"{schema['const']!r} was expected", allowed=[schema["const"]])
-        elif key in _STRING and isinstance(instance, str):
-            yield from _string(key, schema[key], instance, path)
-        elif key in _NUMBER and isinstance(instance, (int, float)) and not isinstance(instance, bool):
-            yield from _number(key, schema[key], instance, path)
-        elif key in _OBJECT and isinstance(instance, dict):
-            yield from _object(root, key, schema, instance, path)
-        elif key in _ARRAY and isinstance(instance, list):
-            yield from _array(root, key, schema[key], instance, path)
-        elif key == "allOf":
-            for sub in schema[key]:
-                yield from _errors(root, sub, instance, path)
-        elif key == "anyOf" and not any(_valid(root, s, instance) for s in schema[key]):
-            yield Error(path, f"{instance!r} is not valid under any of the given schemas")
-        elif key == "oneOf":
-            matched = [s for s in schema[key] if _valid(root, s, instance)]
-            if not matched:
-                yield Error(path, f"{instance!r} is not valid under any of the given schemas")
-            elif len(matched) > 1:
-                yield Error(path, f"{instance!r} is valid under each of "
-                                  f"{', '.join(repr(s) for s in matched[1:] + matched[:1])}")
-        elif key == "not" and _valid(root, schema[key], instance):
-            yield Error(path, f"{instance!r} should not be valid under {schema[key]!r}")
-        elif key == "if":
-            branch = "then" if _valid(root, schema[key], instance) else "else"
-            if branch in schema:
-                yield from _errors(root, schema[branch], instance, path)
+        yield from _keyword(root, schema, key, instance, path)
+
+
+def _keyword(root: Dict[str, Any], schema: Dict[str, Any], key: str, instance: Any,
+             path: Path) -> Iterator[Error]:
+    """One keyword's violations; a keyword of another instance type, or an annotation, has none."""
+    value = schema[key]
+    if key == "$ref":
+        yield from _errors(root, _resolve(root, value), instance, path)
+    elif key == "type":
+        yield from _type(value, instance, path)
+    elif key == "enum" and not any(_equal(instance, e) for e in value):
+        yield Error(path, f"{instance!r} is not one of {value!r}", allowed=value)
+    elif key == "const" and not _equal(instance, value):
+        yield Error(path, f"{value!r} was expected", allowed=[value])
+    elif key in _MANY:
+        yield from _many(root, key, value, instance, path)
+    elif key in ("not", "if"):
+        yield from _conditional(root, key, schema, instance, path)
+    else:
+        yield from _typed(root, key, schema, instance, path)
+
+
+def _type(value: Any, instance: Any, path: Path) -> Iterator[Error]:
+    names = [value] if isinstance(value, str) else list(value)
+    if not any(_is_type(instance, n) for n in names):
+        yield Error(path, f"{instance!r} is not of type "
+                          f"{', '.join(repr(n) for n in names)}")
+
+
+def _many(root: Dict[str, Any], key: str, value: List[Any], instance: Any,
+          path: Path) -> Iterator[Error]:
+    """`allOf`, `anyOf` and `oneOf` over their list of schemas."""
+    if key == "allOf":
+        for sub in value:
+            yield from _errors(root, sub, instance, path)
+    elif key == "anyOf" and not any(_valid(root, s, instance) for s in value):
+        yield Error(path, f"{instance!r} is not valid under any of the given schemas")
+    elif key == "oneOf":
+        yield from _one_of(root, value, instance, path)
+
+
+def _one_of(root: Dict[str, Any], value: List[Any], instance: Any, path: Path) -> Iterator[Error]:
+    matched = [s for s in value if _valid(root, s, instance)]
+    if not matched:
+        yield Error(path, f"{instance!r} is not valid under any of the given schemas")
+    elif len(matched) > 1:
+        yield Error(path, f"{instance!r} is valid under each of "
+                          f"{', '.join(repr(s) for s in matched[1:] + matched[:1])}")
+
+
+def _conditional(root: Dict[str, Any], key: str, schema: Dict[str, Any], instance: Any,
+                 path: Path) -> Iterator[Error]:
+    """`not`, and `if` with the `then` or `else` its verdict picks (none present checks nothing)."""
+    valid = _valid(root, schema[key], instance)
+    if key == "not" and valid:
+        yield Error(path, f"{instance!r} should not be valid under {schema[key]!r}")
+    elif key == "if":
+        yield from _errors(root, schema.get("then" if valid else "else", True), instance, path)
+
+
+def _typed(root: Dict[str, Any], key: str, schema: Dict[str, Any], instance: Any,
+           path: Path) -> Iterator[Error]:
+    """A keyword of one instance type checks an instance of that type alone."""
+    if key in _STRING and isinstance(instance, str):
+        yield from _string(key, schema[key], instance, path)
+    elif key in _NUMBER and _is_type(instance, "number"):
+        yield from _number(key, schema[key], instance, path)
+    elif key in _OBJECT and isinstance(instance, dict):
+        yield from _object(root, key, schema, instance, path)
+    elif key in _ARRAY and isinstance(instance, list):
+        yield from _array(root, key, schema[key], instance, path)
 
 
 _STRING = frozenset({"pattern", "minLength", "maxLength"})
@@ -160,6 +199,8 @@ _NUMBER = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum
 _OBJECT = frozenset({"properties", "required", "additionalProperties", "propertyNames",
                      "minProperties", "maxProperties", "dependentRequired"})
 _ARRAY = frozenset({"items", "minItems", "maxItems"})
+#: The object keywords that check members against a schema.
+_MEMBERS = frozenset({"properties", "additionalProperties", "propertyNames"})
 
 
 def _string(key: str, value: Any, instance: str, path: Path) -> Iterator[Error]:
@@ -186,38 +227,63 @@ def _number(key: str, value: Any, instance: Any, path: Path) -> Iterator[Error]:
 def _object(root: Dict[str, Any], key: str, schema: Dict[str, Any], instance: Dict[str, Any],
             path: Path) -> Iterator[Error]:
     value = schema[key]
-    if key == "properties":
-        for name, sub in value.items():
-            if name in instance:
-                yield from _errors(root, sub, instance[name], path + (name,))
+    if key in _MEMBERS:
+        yield from _members(root, key, schema, instance, path)
     elif key == "required":
         for name in value:
             if name not in instance:
                 yield Error(path, f"{name!r} is a required property")
+    elif key == "dependentRequired":
+        yield from _dependencies(value, instance, path)
+    else:
+        yield from _properties_count(key, value, instance, path)
+
+
+def _members(root: Dict[str, Any], key: str, schema: Dict[str, Any], instance: Dict[str, Any],
+             path: Path) -> Iterator[Error]:
+    """`properties`, `additionalProperties` and `propertyNames`: members against a schema."""
+    value = schema[key]
+    if key == "properties":
+        for name, sub in value.items():
+            if name in instance:
+                yield from _errors(root, sub, instance[name], path + (name,))
     elif key == "additionalProperties":
-        extra = [k for k in instance if k not in schema.get("properties", {})]
-        if value is False and extra:
-            names = sorted(extra, key=str)
-            yield Error(path, "Additional properties are not allowed ("
-                              f"{', '.join(repr(k) for k in names)} "
-                              f"{'was' if len(names) == 1 else 'were'} unexpected)")
-        elif value is not True and value is not False:
-            for name in extra:
-                yield from _errors(root, value, instance[name], path + (name,))
-    elif key == "propertyNames":
+        yield from _additional(root, schema, instance, path)
+    else:
         for name in instance:
             yield from _errors(root, value, name, path)
-    elif key == "minProperties" and len(instance) < value:
+
+
+def _additional(root: Dict[str, Any], schema: Dict[str, Any], instance: Dict[str, Any],
+                path: Path) -> Iterator[Error]:
+    value = schema["additionalProperties"]
+    extra = [k for k in instance if k not in schema.get("properties", {})]
+    if value is False and extra:
+        names = sorted(extra, key=str)
+        yield Error(path, "Additional properties are not allowed ("
+                          f"{', '.join(repr(k) for k in names)} "
+                          f"{'was' if len(names) == 1 else 'were'} unexpected)")
+    elif value is not True and value is not False:
+        for name in extra:
+            yield from _errors(root, value, instance[name], path + (name,))
+
+
+def _dependencies(value: Dict[str, List[str]], instance: Dict[str, Any],
+                  path: Path) -> Iterator[Error]:
+    for name, needs in value.items():
+        if name in instance:
+            for each in needs:
+                if each not in instance:
+                    yield Error(path, f"{each!r} is a dependency of {name!r}")
+
+
+def _properties_count(key: str, value: Any, instance: Dict[str, Any],
+                      path: Path) -> Iterator[Error]:
+    if key == "minProperties" and len(instance) < value:
         yield Error(path, f"{instance!r} should be non-empty" if value == 1
                     else f"{instance!r} does not have enough properties")
     elif key == "maxProperties" and len(instance) > value:
         yield Error(path, f"{instance!r} has too many properties")
-    elif key == "dependentRequired":
-        for name, needs in value.items():
-            if name in instance:
-                for each in needs:
-                    if each not in instance:
-                        yield Error(path, f"{each!r} is a dependency of {name!r}")
 
 
 def _array(root: Dict[str, Any], key: str, value: Any, instance: List[Any],

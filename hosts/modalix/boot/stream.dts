@@ -1,0 +1,18 @@
+
+	camera@$node {
+		compatible = "aliensense,nxs-csi2";
+		reg = <$reg>;
+		aliensense,deserializer;
+		aliensense,passive;${passive?}
+		aliensense,monochrome;${monochrome?}
+		aliensense,modes = ${modes?};
+		aliensense,rows = ${rows?};
+
+		port {
+			nxs_${port}_door_s$index: endpoint {
+				remote-endpoint = <&nxs_${port}_s$index>;
+				data-lanes = <$cells>;
+				link-frequencies = /bits/ 64 <$freq>;
+			};
+		};
+	};

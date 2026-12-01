@@ -1,0 +1,87 @@
+# One NXS Hub, two NXS Pods: two IMX900 NXS Pods on links A and B of the NXS Hub on CAM1, frame-synced,
+# an IAM20680 Click on NXS Pod A and an MS5611 Click on NXS Pod B, one gain for the pair.
+# Install: the NXS Hub on CAM1; an IMX900 NXS Pod on each link, the IAM20680 Click on link A's NXS Pod and
+# the MS5611 Click on link B's.
+# Guide: Multi-sensor dashboard on ROS 2.
+nxs: "1.3"
+nodes:
+  host:
+    type: jetson
+  nxs-hub-cam1:
+    type: maxim,max96792a
+    parameters:
+      csi_lanes: 2
+      sync_source: fsync
+  ser-cam1-a:
+    type: maxim,max96793
+  nxs-pod-cam1-a:
+    type: nxs-pod
+    parameters:
+      alias: 0x32
+      door: 0x33
+  camera-cam1-a:
+    type: framos,imx900
+    parameters:
+      mode: mode6_1920x1080_raw10
+  click-nxs-pod-cam1-a:
+    type: iam20680
+    parameters:
+      sample_rate: 250
+  ser-cam1-b:
+    type: maxim,max96793
+  nxs-pod-cam1-b:
+    type: nxs-pod
+    parameters:
+      alias: 0x34
+      door: 0x35
+  camera-cam1-b:
+    type: framos,imx900
+    parameters:
+      mode: mode6_1920x1080_raw10
+  click-nxs-pod-cam1-b:
+    type: ms5611
+  ros2:
+    type: ros2
+  enc-cam1-a:
+    type: encoder
+    parameters:
+      codec: jpeg
+  enc-cam1-b:
+    type: encoder
+    parameters:
+      codec: jpeg
+connections:
+  nxs-hub-cam1.csi:
+  - host.cam1
+  ser-cam1-a.gmsl:
+  - nxs-hub-cam1.gmsl.A
+  nxs-pod-cam1-a.ser:
+  - ser-cam1-a.csi
+  camera-cam1-a.csi:
+  - nxs-pod-cam1-a.head
+  click-nxs-pod-cam1-a.mikrobus:
+  - nxs-pod-cam1-a.mikrobus
+  ser-cam1-b.gmsl:
+  - nxs-hub-cam1.gmsl.B
+  nxs-pod-cam1-b.ser:
+  - ser-cam1-b.csi
+  camera-cam1-b.csi:
+  - nxs-pod-cam1-b.head
+  click-nxs-pod-cam1-b.mikrobus:
+  - nxs-pod-cam1-b.mikrobus
+  camera-cam1-a.gain:
+  - camera-cam1-b.gain_in
+  host.cam1.frames.A:
+  - ros2.frames
+  - enc-cam1-a.frames
+  enc-cam1-a.encoded:
+  - ros2.frames
+  host.cam1.frames.B:
+  - ros2.frames
+  - enc-cam1-b.frames
+  enc-cam1-b.encoded:
+  - ros2.frames
+  nxs-pod-cam1-a.samples:
+  - ros2.records
+  nxs-pod-cam1-b.samples:
+  - ros2.records

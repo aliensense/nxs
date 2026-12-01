@@ -2,8 +2,9 @@ NXS Runtime Library License
 
 Copyright 2026 Aliensense. All rights reserved except as granted below.
 
-The executor library of this package, nxs/_lib/libnxs.so (the "Library"),
-is licensed, not sold. Aliensense grants you a non-exclusive,
+The executor library of this package, nxs/_lib/libnxs.so, and the pod
+library beside it, nxs/_lib/libnxs-pod.so (together the "Library"), are
+licensed, not sold. Aliensense grants you a non-exclusive,
 non-transferable license to:
 
 1. install and run the Library, through the nxs tool or through a program

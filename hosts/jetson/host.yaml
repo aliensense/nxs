@@ -1,0 +1,136 @@
+# The Jetson host on the Orin Nano and Orin NX developer kit's carrier
+# (p3768): the node type a declaration names, the machine it claims, its two
+# camera connectors with the rows their receivers take and the facts their
+# overlay's templates take, the boot loader, the camera kernel package, the
+# operator's system files, the frame library and the encoders.
+host: jetson
+nxs: "1.3"
+product: Jetson
+# The carrier's compatible entries (JETSON_COMPATIBLE_P3768 of NVIDIA's
+# tegra234-p3767-0000-common.h), and the file of a Jetson Linux image.
+claim:
+  compatible: ["nvidia,p3768-0000+p3767-0000", "nvidia,p3768-0000+p3767-0001", "nvidia,p3768-0000+p3767-0003",
+               "nvidia,p3768-0000+p3767-0004", "nvidia,p3768-0000+p3767-0005",
+               "nvidia,p3768-0000+p3767-0000-super", "nvidia,p3768-0000+p3767-0001-super",
+               "nvidia,p3768-0000+p3767-0003-super", "nvidia,p3768-0000+p3767-0004-super",
+               "nvidia,p3768-0000+p3767-0005-super"]
+  file: /etc/nv_tegra_release
+# The stack is Jetson Linux, named `l4t` before its release.
+release: {file: /etc/nv_tegra_release, pattern: '^# R(\d+) \(release\), REVISION: (\d+\.\d+)', stack: l4t}
+serial: {file: /proc/device-tree/serial-number}
+model: {file: /proc/device-tree/model, default: Jetson}
+# Per connector its bus by the alias the access rule creates, the rows its
+# receiver takes, and its overlay's facts. CAM0 connects two lanes, CAM1
+# four. The capture stack numbers its sensors by module order: a port's
+# `module` is the one the mux overlay declares and takes the VC1 node,
+# `vc1_module` the one the overlay creates for the VC0 node. `sensor_addr`
+# and `vc1_sensor_addr` are the template addresses of a channel no declared
+# link rides. `enable_gpio` is the connector's camera-enable line,
+# TEGRA234_MAIN_GPIO(H, 6) and (AC, 0), and `enable_hog` the hog the
+# foundation overlay holds it low with. CAM0's carrier inverts its two data
+# lanes (NVIDIA's own imx219-A overlay says so), so its lane polarity is 6.
+connectors:
+  cam0:
+    bus: /dev/i2c-cam0
+    rows: {lanes: [2], rate: [100, 2400], vcs: 2, clock: [continuous, non-continuous], embedded: [0, 3],
+           pclk: [0, 0xFFFFFFFF], frame_gap: 44600, table_formats: 1, driver: [nxs, kernel]}
+    boot: {module: 1, i2c_bus: 10, mux: cam_i2cmux_i2c0, mux_path: i2c@0, node: b, sensor_addr: 0x1b,
+           badge: universal_centerright_aliensense, vi_port: 1, csi_ch: 1, port_index: 1, devnode: video0,
+           physical_w: "7.22", physical_h: "7.05", sinterface: serial_b, lane_polarity: 6, enable_gpio: 62,
+           enable_hog: som_gpio_cam0_rst, vc1_module: 2, vc1_position: bottomright, vc1_node: e,
+           vc1_sensor_addr: 0x1e, vc1_vi_port: 0, vc1_csi_ch: 0, vc1_endpoint_in: 0, vc1_endpoint_out: 1}
+  cam1:
+    bus: /dev/i2c-cam1
+    rows: {lanes: [2, 4], rate: [100, 2400], vcs: 2, clock: [continuous, non-continuous], embedded: [0, 3],
+           pclk: [0, 0xFFFFFFFF], frame_gap: 44600, table_formats: 1, driver: [nxs, kernel]}
+    boot: {module: 0, i2c_bus: 9, mux: cam_i2cmux_i2c1, mux_path: i2c@1, node: c, sensor_addr: 0x1c,
+           badge: universal_rear_aliensense, vi_port: 2, csi_ch: 2, port_index: 2, devnode: video1,
+           physical_w: "12.00", physical_h: "9.30", sinterface: serial_c, lane_polarity: 0, enable_gpio: 160,
+           enable_hog: som_gpio_cam1_rst, vc1_module: 3, vc1_position: topright, vc1_node: d,
+           vc1_sensor_addr: 0x1d, vc1_vi_port: 3, vc1_csi_ch: 3, vc1_endpoint_in: 6, vc1_endpoint_out: 7}
+# The bus ports by device name: the I²C adapters, the CAN interfaces, the
+# carrier's UARTs and each USB serial device by its udev name under
+# /dev/serial/by-id, the port an NXS Module on the USB answers on.
+buses: [i2c-*, can*, ttyTHS*, usb-*]
+# The port overlay: the port's fragments, each virtual channel's node from
+# one template, its modes, its pool's control table, and the tail a direct
+# port or a port behind an NXS Hub takes. The loader names the overlays
+# under its extlinux label, with the module's own base tree where the
+# label it copies names none.
+boot:
+  loader: boot
+  templates: {port: boot/port.dts, mode: boot/mode.dts, channel0: boot/channel.dts, channel1: boot/channel.dts,
+              control: boot/control.dts, ctrl: boot/ctrl.dts, enable: boot/enable.dts, second: boot/second.dts}
+  name: tegra234-p3767-camera-p3768-aliensense_universal-$port-${lanes}lane-${direct_word}overlay
+# The camera kernel package per Jetson Linux release, from its release
+# page, with the release's Python and ROS 2 distribution.
+system_package:
+  repository: aliensense/nxs-jetson
+  file: nxs-jetson_${release}_arm64.deb
+  releases:
+    "36.4.4": {python: "3.10", ros2: humble}
+    "39.2.1": {python: "3.12", ros2: jazzy}
+# The operator's system files: the camera buses by name with the capture
+# nodes and the door driver's node the operator's, the capture service's
+# stop, start and restart the operator's, the service's socket removed at
+# its stop, nxsd ordered after the service, and apport's report of the
+# service ignored (Ubuntu 24.04 reads report-ignore, 22.04 blacklist.d).
+# systemd reads both drop-ins at the daemon-reload of nxsd's unit.
+system:
+  files:
+    /etc/udev/rules.d/99-nxs-jetson.rules: system/access.rules
+    /etc/sudoers.d/nxs-capture: system/capture.sudoers
+    /etc/systemd/system/nvargus-daemon.service.d/nxs-socket.conf: system/argus-socket.conf
+    /etc/systemd/system/nxsd.service.d/nvargus.conf: system/nxsd-after.conf
+    /etc/apport/report-ignore/nxs-nvargus-daemon: system/apport-ignore
+    /etc/apport/blacklist.d/nxs-nvargus-daemon: system/apport-ignore
+    /etc/tmpfiles.d/nxs-tuning.conf: system/tuning.conf
+  modes: {/etc/sudoers.d/nxs-capture: "0440"}
+  commands:
+    - [udevadm, control, --reload]
+    - [udevadm, trigger, --subsystem-match=i2c-dev]
+    - [udevadm, trigger, --subsystem-match=misc, --sysname-match=nxs-door]
+    - [systemd-tmpfiles, --create, /etc/tmpfiles.d/nxs-tuning.conf]
+# The Argus frame library: a consumer's ring of 4 frames, a link owner's of
+# 8, the output's restart after 1000 ms with no first frame, and a lost
+# link's pipe taking the other link's stream, since nvargus-daemon stalls
+# the host's other sessions while it tears one down. Each link's capture
+# record states the ring, the lock file that takes the host's sessions one
+# at a time under the state store ($state), and its own path, which the
+# session's exposure loop reads at each step. A colour link's session makes
+# rgb8, else nv12, in the camera's order. A link of a synced pair runs the
+# ISP at unity gain with its filters off, so the pair's two images match.
+frames: {source: libnxs-argus.so, depth: 4, link_owner_depth: 8, restart_ms: 1000, stand_in: true,
+         encoding: {color: [rgb8, nv12], mono: [mono8]},
+         record: {frames_depth: 4, capture_turn: "$state/capture-turn.lock", record: true},
+         pair: {isp_gain_unity: 1, isp_filters_off: 1}}
+programs: [setup, boot, up, recover, view, install]
+# The encoders, one row per GStreamer element in the order compose tries
+# them: the codec, the chain after the session's device buffer, the session
+# encodings it takes there, and whether it encodes in hardware. An rgb8
+# session's device buffer is RGBA, which nvvidconv reads in device memory.
+encoders:
+  nvv4l2h264enc:
+    codec: h264
+    chain: "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h264enc bitrate={bitrate_bps}
+      iframeinterval={fps} idrinterval={fps} insert-sps-pps=1 ! h264parse config-interval=-1
+      ! video/x-h264,stream-format=byte-stream,alignment=au"
+    takes: [nv12, rgb8]
+    hardware: true
+  nvjpegenc:
+    codec: jpeg
+    chain: "nvvidconv ! video/x-raw(memory:NVMM),format=I420 ! nvjpegenc quality={jpeg_quality}"
+    takes: [nv12, rgb8]
+    hardware: true
+  x264enc:
+    codec: h264
+    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc tune=zerolatency
+      speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={fps} ! h264parse config-interval=-1
+      ! video/x-h264,stream-format=byte-stream,alignment=au"
+    takes: [nv12, rgb8, mono8]
+    hardware: false
+  jpegenc:
+    codec: jpeg
+    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! jpegenc quality={jpeg_quality}"
+    takes: [nv12, rgb8, mono8]
+    hardware: false

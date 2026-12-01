@@ -1,0 +1,62 @@
+{
+  "configById": {
+    "Image!nxscam0a": {
+      "imageMode": {
+        "imageTopic": "/nxs/cam0/A/image_raw/compressed"
+      }
+    },
+    "Image!nxscam0b": {
+      "imageMode": {
+        "imageTopic": "/nxs/cam0/B/image_raw/compressed"
+      }
+    },
+    "Parameters!nxs": {
+      "title": "Camera parameters"
+    },
+    "Plot!nxsrate": {
+      "title": "Delivered rate (fps)",
+      "paths": [
+        {
+          "value": "/studio_script/nxs_delivered_fps.links[:]{name==\"nxs/cam0/A\"}.delivered_fps",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "cam0/A"
+        },
+        {
+          "value": "/studio_script/nxs_delivered_fps.links[:]{name==\"nxs/cam0/B\"}.delivered_fps",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "cam0/B"
+        }
+      ],
+      "showLegend": true,
+      "isSynced": true
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {
+    "nxs-delivered-fps": {
+      "name": "nxs delivered rate",
+      "sourceCode": "import { Input } from \"./types\";\n\n// The delivered rate of each camera link, from the text value its node puts on /diagnostics.\ntype Output = { links: { name: string; delivered_fps: number }[] };\n\nexport const inputs = [\"/diagnostics\"];\nexport const output = \"/studio_script/nxs_delivered_fps\";\n\nexport default function script(event: Input<\"/diagnostics\">): Output {\n  const links = event.message.status\n    .filter((status) => status.name.startsWith(\"nxs/\"))\n    .map((status) => {\n      const value = status.values.find((pair) => pair.key === \"delivered_fps\");\n      return { name: status.name, delivered_fps: value ? Number(value.value) : 0 };\n    });\n  return { links };\n}\n"
+    }
+  },
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "direction": "row",
+    "first": {
+      "direction": "column",
+      "first": "Image!nxscam0a",
+      "second": "Image!nxscam0b",
+      "splitPercentage": 50
+    },
+    "second": {
+      "direction": "column",
+      "first": "Parameters!nxs",
+      "second": "Plot!nxsrate",
+      "splitPercentage": 65
+    },
+    "splitPercentage": 60
+  }
+}

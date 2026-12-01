@@ -1,0 +1,1 @@
+$operator ALL=(root) NOPASSWD: /usr/bin/systemctl stop nvargus-daemon.service, /usr/bin/systemctl start nvargus-daemon.service, /usr/bin/systemctl restart nvargus-daemon.service

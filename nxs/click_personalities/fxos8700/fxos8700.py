@@ -10,7 +10,7 @@ Pins: INT -> INT1 (accelerometer data ready); RST -> RST (active high).
 mikroE Click: https://www.mikroe.com/6dof-imu-3-click
 """
 
-from nxs import RegisterClickPersonality, Sample, SpiProfile
+from nxs.sensor import RegisterClickPersonality, Sample, SpiProfile
 
 
 class Fxos8700(RegisterClickPersonality):
@@ -27,6 +27,8 @@ class Fxos8700(RegisterClickPersonality):
     # ── Device ID ───────────────────────────────────────
     WHO_AM_I_REG = 0x0D
     WHO_AM_I_VALUES = [0xC7]           # 0xC7 = production silicon
+    # WHO_AM_I names the part.
+    PROBE_STRENGTH = "id"
 
     # ── I2C strap options ───────────────────────────────
     # SA1:SA0 straps; scanned on load, the first WHO_AM_I match is latched.
@@ -76,7 +78,7 @@ class Fxos8700(RegisterClickPersonality):
 
     def configure(self, config):
         # 1. Declare runtime parameters.
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
 
         sample_rate = config.get('sample_rate', 100)
         accel_fs = config.get('accel_fs', 4)

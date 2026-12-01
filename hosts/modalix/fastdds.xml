@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- nxs-modalix: the camera nodes' transports, shared memory first, UDPv4 beside it. -->
+<dds xmlns="http://www.eprosima.com">
+    <profiles>
+        <transport_descriptors>
+            <transport_descriptor>
+                <transport_id>nxs_shm</transport_id>
+                <type>SHM</type>
+                <segment_size>33554432</segment_size>
+            </transport_descriptor>
+            <transport_descriptor>
+                <transport_id>nxs_udp</transport_id>
+                <type>UDPv4</type>
+            </transport_descriptor>
+        </transport_descriptors>
+        <!-- The netmask filter sends a reader one copy, to its addresses on the board's
+             own subnet alone, instead of one copy to every address the reader announces. -->
+        <participant profile_name="nxs_camera_nodes" is_default_profile="true">
+            <rtps>
+                <ignore_non_matching_locators>true</ignore_non_matching_locators>
+                <netmask_filter>ON</netmask_filter>
+                <userTransports>
+                    <transport_id>nxs_shm</transport_id>
+                    <transport_id>nxs_udp</transport_id>
+                </userTransports>
+                <useBuiltinTransports>false</useBuiltinTransports>
+            </rtps>
+        </participant>
+        <!-- The filter requires these writer and reader defaults: Fast DDS refuses a writer
+             or a reader that does not ignore the addresses the filter drops. -->
+        <data_writer profile_name="nxs_writers" is_default_profile="true">
+            <ignore_non_matching_locators>true</ignore_non_matching_locators>
+        </data_writer>
+        <data_reader profile_name="nxs_readers" is_default_profile="true">
+            <ignore_non_matching_locators>true</ignore_non_matching_locators>
+        </data_reader>
+    </profiles>
+</dds>

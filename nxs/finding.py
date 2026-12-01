@@ -4,11 +4,15 @@
 """A finding: the sentence a person reads, with its parts apart for a program.
 The text is the place it names and the fact on one line, then one `  - `
 line per lawful alternative; `where`, `fact` and `alternatives` carry the
-same three things as data, beside the text itself."""
+same three things as data, beside the text itself. `InfeasibleConfig` is the
+refusal a law raises, in the same shape, `LockRefused` the refusal of a
+lock file of the store, and `I2CHandlerError` an I2C transfer a bus refused."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from nxs.records.fields import ContractError
 
 
 class Finding(str):
@@ -74,3 +78,74 @@ def as_data(findings: Iterable[Any]) -> List[Dict[str, Any]]:
     finding that names no place."""
     return [f.to_dict() if isinstance(f, Finding) else Finding.parse("", str(f)).to_dict()
             for f in findings]
+
+
+class InfeasibleConfig(ContractError):
+    """A requested configuration cannot work on this hardware: the fact on
+    one line, then one line per lawful alternative."""
+
+    def __init__(self, reason: str, alternatives: Optional[list[str]] = None, output: Optional[str] = None,
+                 link: Optional[str] = None):
+        self._reason = reason
+        self._alternatives = list(alternatives or [])
+        self._output = output
+        self._link = link
+        super().__init__("\n".join([reason, *(f"  - {alt}" for alt in self._alternatives)]))
+
+    @property
+    def link(self) -> Optional[str]:
+        """The link the refusal is about, by name; None for none."""
+        return self._link
+
+    @property
+    def output(self) -> Optional[str]:
+        """The output the refusal names, None for none."""
+        return self._output
+
+    @property
+    def reason(self) -> str:
+        return self._reason
+
+    @property
+    def alternatives(self) -> list[str]:
+        return list(self._alternatives)
+
+
+class I2CHandlerError(RuntimeError):
+    """An I2C transfer the bus refused, as the camera engine's handler raises it."""
+
+
+class LockRefused(Exception):
+    """A lock file of the store `open_lock` refuses, with the errno `libnxs`
+    answers (`StoreDir::open_shared`). It reads as the tool's refusals do:
+    the fact, the lock file and what is wrong with it, and the one command
+    that repairs it, which removes what stands at the refused name. It is
+    no `OSError`, so no handler of a file's or a bus's errors takes it for
+    one of theirs: a handler that means it names it."""
+
+    def __init__(self, code: int, lock: str, what: str, culprit: Optional[str] = None):
+        super().__init__(f"{lock}: {what}")
+        self._errno = code
+        self._fact = f"{lock}: {what}"
+        self._repair = f"rm {culprit or lock}"
+
+    def __str__(self) -> str:
+        return self._fact
+
+    @property
+    def errno(self) -> int:
+        """The errno `libnxs` answers for the same file."""
+        return self._errno
+
+    @property
+    def fact(self) -> str:
+        return self._fact
+
+    @property
+    def alternatives(self) -> Tuple[str, ...]:
+        return (self._repair,)
+
+    @property
+    def text(self) -> str:
+        """The refusal as the tool prints it: the fact, then its command."""
+        return f"{self._fact}\n  - {self._repair}"

@@ -1,1228 +1,61 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://aliensense.github.io/nxs-docs/schemas/surface.schema.json",
-  "title": "nxs --json surfaces (contract 2)",
-  "description": "Every document an `nxs … --json` verb emits, one definition per surface. Each carries `contract: 2`; a breaking change to any surface bumps the contract.",
+  "title": "nxs --json surfaces (release 1.3)",
+  "description": "Every document an `nxs … --json` command emits, one definition per surface, in the kernel's words: a rig, its roots, their resources and their nodes. Each carries `nxs`, the release it belongs to. Every object is open: a reader ignores a key it does not know.",
   "$defs": {
-    "contract": {
-      "const": 2
-    },
-    "field": {
+    "nxs": {"const": "1.3"},
+    "finding": {
+      "title": "one finding: the place it names, the fact, the lawful alternatives, and the sentence a person reads",
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "value",
-        "options"
-      ],
+      "required": ["where", "fact", "alternatives", "text"],
       "properties": {
-        "name": {
-          "type": "string"
-        },
-        "value": {
-          "type": [
-            "string",
-            "number",
-            "boolean"
-          ]
-        },
-        "options": {
-          "type": "array",
-          "items": {
-            "type": [
-              "string",
-              "number",
-              "boolean"
-            ]
-          }
-        },
-        "labels": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "unit": {
-          "type": "string"
-        }
+        "where": {"type": "string"},
+        "fact": {"type": "string"},
+        "alternatives": {"type": "array", "items": {"type": "string"}},
+        "text": {"type": "string"}
       }
     },
-    "stream": {
-      "title": "nxs stream --count N --json",
-      "description": "A finite, decoded read of a unit: the fields with their units, then --count samples in SI. What nxs mcp serves as samples.",
+    "refusal": {
+      "title": "a command refused under --json: the fact and the lawful alternatives",
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "personality",
-        "fields",
-        "samples"
-      ],
+      "required": ["nxs", "refused"],
       "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "personality": {
-          "type": "string"
-        },
-        "fields": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name"
-            ],
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "unit": {
-                "type": "string"
-              }
-            }
-          }
-        },
-        "samples": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "n",
-              "values"
-            ],
-            "properties": {
-              "n": {
-                "type": "integer"
-              },
-              "ts_us": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "values": {
-                "type": "object"
-              }
-            }
-          }
-        },
-        "rate_hz": {
-          "type": "number"
-        }
-      }
-    },
-    "tune": {
-      "title": "nxs tune --list/--set/--play --json",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "manifest",
-        "channels"
-      ],
-      "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "manifest": {
-          "type": "string"
-        },
-        "channels": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "kind",
-              "declared",
-              "presence",
-              "sections"
-            ],
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "kind": {
-                "enum": [
-                  "port",
-                  "link",
-                  "unit"
-                ]
-              },
-              "declared": {
-                "type": "boolean",
-                "description": "False for a node the platform carries or that answered, with no manifest entry yet; its DECLARE knobs write one."
-              },
-              "presence": {
-                "enum": [
-                  "present",
-                  "absent",
-                  "unknown"
-                ]
-              },
-              "note": {
-                "type": "string"
-              },
-              "sections": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "label",
-                    "kind",
-                    "fields"
-                  ],
-                  "properties": {
-                    "label": {
-                      "type": "string"
-                    },
-                    "kind": {
-                      "description": "declare: the knobs that declare the node; rows: one block's rows, its label the block it speaks for.",
-                      "enum": [
-                        "declare",
-                        "rows"
-                      ]
-                    },
-                    "unit": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "fields": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/$defs/field"
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "applied": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "channel",
-              "section",
-              "field",
-              "value"
-            ],
-            "properties": {
-              "channel": {
-                "type": "string"
-              },
-              "section": {
-                "type": "string"
-              },
-              "field": {
-                "type": "string"
-              },
-              "value": {
-                "type": [
-                  "string",
-                  "number",
-                  "boolean"
-                ]
-              }
-            }
-          }
-        },
-        "backup": {
-          "type": "string"
-        },
-        "findings": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/finding"
-          }
-        },
-        "played": {
-          "type": "boolean"
-        }
-      }
-    },
-    "scan": {
-      "title": "nxs probe --json (bare: config-free discovery)",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "buses",
-        "not_opened"
-      ],
-      "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "buses": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "bus",
-              "hubs",
-              "units",
-              "sensors"
-            ],
-            "properties": {
-              "bus": {
-                "type": "string"
-              },
-              "hubs": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "addr",
-                    "kind"
-                  ],
-                  "properties": {
-                    "addr": {
-                      "type": "integer"
-                    },
-                    "kind": {
-                      "type": "string"
-                    }
-                  }
-                }
-              },
-              "units": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "addr",
-                    "serial"
-                  ],
-                  "properties": {
-                    "addr": {
-                      "type": "integer"
-                    },
-                    "serial": {
-                      "type": "string"
-                    }
-                  }
-                }
-              },
-              "sensors": {
-                "type": "array",
-                "items": {
-                  "type": "integer"
-                }
-              }
-            }
-          }
-        },
-        "not_opened": {
-          "description": "The leaf buses the sweep could not open, so did not sweep, each with the reason (`Permission denied` names the i2c group the user lacks).",
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "bus",
-              "reason"
-            ],
-            "properties": {
-              "bus": {
-                "type": "string"
-              },
-              "reason": {
-                "type": "string"
-              }
-            }
-          }
-        }
-      }
-    },
-    "ack": {
-      "enum": [
-        "present",
-        "no ACK"
-      ]
-    },
-    "link_ack": {
-      "description": "A link's serializer or head as the walk found it: present, silent, or not read because the hub reports the link unlocked or did not answer its lock probe.",
-      "enum": [
-        "present",
-        "no ACK",
-        "link not locked",
-        "link lock not read"
-      ]
-    },
-    "presence": {
-      "title": "the presence walk of a port (nxs <port> status --json, presence)",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "port",
-        "bus",
-        "ok",
-        "walked",
-        "links"
-      ],
-      "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "error": {
-          "type": "string",
-          "description": "Why the probe stopped before the walk: the bus could not be opened or locked, or the hub cannot be identified."
-        },
-        "held": {
-          "type": "boolean",
-          "description": "Another nxs run held the bus lock past the wait (nxsd while it brings the ports up after boot): status stopped its remaining reads, what the walk read before stands, and a hub it did not reach is not absent."
-        },
-        "port": {
-          "type": "string"
-        },
-        "bus": {
-          "type": "string"
-        },
-        "ok": {
-          "type": "boolean"
-        },
-        "hub": {
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "refused": {
           "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "present"
-          ],
+          "required": ["fact", "alternatives"],
           "properties": {
-            "present": {
-              "type": "boolean"
-            },
-            "id": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "verified": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            }
+            "fact": {"type": "string"},
+            "alternatives": {"type": "array", "items": {"type": "string"}}
           }
-        },
-        "walked": {
-          "type": "boolean"
-        },
-        "links": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "sen",
-              "units"
-            ],
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "ser": {
-                "$ref": "#/$defs/link_ack"
-              },
-              "sen": {
-                "$ref": "#/$defs/link_ack"
-              },
-              "sen_addr": {
-                "description": "The address the head was probed at: its host alias while the port is up, its own address before the first on maps it.",
-                "type": "integer"
-              },
-              "mapped": {
-                "description": "True when the head answered at its host alias (the port is up).",
-                "type": "boolean"
-              },
-              "units": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "addr",
-                    "state"
-                  ],
-                  "properties": {
-                    "addr": {
-                      "type": "integer"
-                    },
-                    "state": {
-                      "$ref": "#/$defs/ack"
-                    },
-                    "strap": {
-                      "type": "integer",
-                      "description": "The address the pod straps, sought when its alias is silent."
-                    },
-                    "answers_at": {
-                      "type": "integer",
-                      "description": "Where a pod silent at its alias answered: the hub lost its aliases, and `nxs switch` maps them."
-                    },
-                    "personalities": {
-                      "type": "array",
-                      "description": "The personalities the unit holds, read after the walk, every one the same shape: the one it measures with (`sensor`) and the one a camera run executes (`camera`, with its slot, compatible, mode values and its unit door's state). A kind the unit does not hold is not listed.",
-                      "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": [
-                          "kind",
-                          "name",
-                          "text"
-                        ],
-                        "properties": {
-                          "kind": {
-                            "enum": ["click", "cam"]
-                          },
-                          "text": {
-                            "type": "string"
-                          },
-                          "name": {
-                            "type": "string"
-                          },
-                          "slot": {
-                            "type": "integer"
-                          },
-                          "compatible": {
-                            "type": "string"
-                          },
-                          "modes": {
-                            "type": "object",
-                            "additionalProperties": {
-                              "type": "integer"
-                            }
-                          },
-                          "run": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": [
-                              "state",
-                              "error",
-                              "values"
-                            ],
-                            "properties": {
-                              "state": {
-                                "type": "string"
-                              },
-                              "error": {
-                                "type": "integer"
-                              },
-                              "values": {
-                                "type": "object",
-                                "additionalProperties": {
-                                  "type": "integer"
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    },
-                    "error": {
-                      "type": "string"
-                    }
-                  }
-                }
-              },
-              "sensor": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "declared",
-                  "detected",
-                  "detail",
-                  "ok",
-                  "text"
-                ],
-                "properties": {
-                  "declared": {
-                    "type": "string"
-                  },
-                  "detected": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "detail": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "ok": {
-                    "type": "boolean"
-                  },
-                  "text": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "csi_lanes": {
-          "type": "integer"
-        },
-        "dt_lanes": {
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      }
-    },
-    "status": {
-      "title": "nxs <port> status --json",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "port",
-        "bus",
-        "sync",
-        "ok",
-        "sections"
-      ],
-      "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "port": {
-          "type": "string"
-        },
-        "bus": {
-          "type": "string"
-        },
-        "sync": {
-          "type": "string"
-        },
-        "ok": {
-          "type": "boolean"
-        },
-        "sections": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "title",
-              "results",
-              "derived"
-            ],
-            "properties": {
-              "title": {
-                "type": "string"
-              },
-              "results": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "name",
-                    "text",
-                    "raw",
-                    "ok"
-                  ],
-                  "properties": {
-                    "name": {
-                      "type": "string"
-                    },
-                    "text": {
-                      "type": "string"
-                    },
-                    "raw": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "ok": {
-                      "type": [
-                        "boolean",
-                        "null"
-                      ]
-                    },
-                    "desc": {
-                      "type": "string"
-                    }
-                  }
-                }
-              },
-              "derived": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        },
-        "verdict": {
-          "description": "Declared against actual: one line for the port and one per declared link; ok when every declared link is up on a ready capture stack.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "ok",
-            "lines"
-          ],
-          "properties": {
-            "ok": {
-              "type": "boolean"
-            },
-            "lines": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          }
-        },
-        "sync_live": {
-          "description": "The live synced pair recorded by the last up/trigger (null when no port state is recorded).",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "source": {
-              "enum": [
-                "free_run",
-                "fsync"
-              ]
-            },
-            "fps": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "links": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              },
-              "description": "What each link does under the trigger (fsync, or free_run with the reason)."
-            },
-            "pulse_exposure": {
-              "type": "boolean",
-              "description": "The trigger pulse sets the synced links' exposure: the pulse's low time at one pulse per frame plus the sensor's trigger offset (absent when it sets none)."
-            },
-            "trigger_vmax": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "integer"
-              },
-              "description": "The trigger frame each synced link runs, in lines."
-            },
-            "ae": {
-              "description": "Who sets the exposure and the gain of the port's camera links: under frame sync the leader's capture session decides the pair's gain and the follower's head takes it (follow), a declared gain locks every named link (locked), or each capture session runs its own loop (per_link, with the reason).",
-              "oneOf": [
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "mode",
-                    "leader",
-                    "follower"
-                  ],
-                  "properties": {
-                    "mode": {
-                      "const": "follow"
-                    },
-                    "leader": {
-                      "type": "string"
-                    },
-                    "follower": {
-                      "type": "string"
-                    }
-                  }
-                },
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "mode",
-                    "gain_db",
-                    "links"
-                  ],
-                  "properties": {
-                    "mode": {
-                      "const": "locked"
-                    },
-                    "gain_db": {
-                      "type": "number",
-                      "minimum": 0
-                    },
-                    "links": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      },
-                      "minItems": 1
-                    }
-                  }
-                },
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "mode",
-                    "reason"
-                  ],
-                  "properties": {
-                    "mode": {
-                      "const": "per_link"
-                    },
-                    "reason": {
-                      "type": "string"
-                    }
-                  }
-                }
-              ]
-            }
-          },
-          "required": [
-            "source"
-          ]
-        },
-        "verified": {
-          "description": "The delivery check that last passed on the port, after `on`, `set sync` or `set fps` (null when none holds: a new boot, a sync or rate change, a link marked unknown or parked clears it).",
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": false,
-          "required": [
-            "at",
-            "rates"
-          ],
-          "properties": {
-            "at": {
-              "type": "number",
-              "description": "When the check ran, in seconds since the epoch."
-            },
-            "rates": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "number"
-              },
-              "description": "The rate each link delivered, in fps, by the buffers' timestamps."
-            }
-          }
-        },
-        "ae": {
-          "description": "Who decides the gain of the port's camera links: the part the record names (sync_live.ae), and for a followed pair whether nxsd copies the leader's gain now (following: the follower's heartbeat says so and is at most 3 s old), the heartbeat's age in seconds, the gain it copies and the reason a follower its faults stopped gives (null when the record names no part).",
-          "oneOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "mode",
-                "leader",
-                "follower",
-                "gain_db",
-                "following",
-                "heartbeat_age_s"
-              ],
-              "properties": {
-                "mode": {
-                  "const": "follow"
-                },
-                "leader": {
-                  "type": "string"
-                },
-                "follower": {
-                  "type": "string"
-                },
-                "gain_db": {
-                  "type": [
-                    "number",
-                    "null"
-                  ],
-                  "minimum": 0
-                },
-                "following": {
-                  "type": "boolean"
-                },
-                "heartbeat_age_s": {
-                  "type": [
-                    "number",
-                    "null"
-                  ],
-                  "minimum": 0
-                },
-                "reason": {
-                  "type": "string"
-                }
-              }
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "mode",
-                "gain_db",
-                "links",
-                "following",
-                "heartbeat_age_s"
-              ],
-              "properties": {
-                "mode": {
-                  "const": "locked"
-                },
-                "gain_db": {
-                  "type": "number",
-                  "minimum": 0
-                },
-                "links": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  },
-                  "minItems": 1
-                },
-                "following": {
-                  "const": false
-                },
-                "heartbeat_age_s": {
-                  "type": "null"
-                }
-              }
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "mode",
-                "reason",
-                "following",
-                "heartbeat_age_s"
-              ],
-              "properties": {
-                "mode": {
-                  "const": "per_link"
-                },
-                "reason": {
-                  "type": "string"
-                },
-                "following": {
-                  "const": false
-                },
-                "heartbeat_age_s": {
-                  "type": "null"
-                }
-              }
-            }
-          ]
-        },
-        "presence": {
-          "description": "The presence walk the status began with: the hub, each link's chain and unit.",
-          "$ref": "#/$defs/presence"
-        }
-      }
-    },
-    "map_check": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["contract", "unit", "camera_door", "ok", "naks", "checks"],
-      "properties": {
-        "contract": {"$ref": "#/$defs/contract"},
-        "unit": {"type": ["string", "null"], "description": "The unit the map belongs to, null for a smart camera, which serves the map alone."},
-        "camera_door": {"type": "integer", "description": "The camera door's I\u00b2C address, one above the unit door's."},
-        "ok": {"type": "boolean"},
-        "naks": {"type": "integer", "description": "NAKs the device answered while it mastered its own bus, each repeated after the wait."},
-        "checks": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "ok", "detail"],
-            "properties": {
-              "name": {"type": "string"},
-              "ok": {"type": "boolean"},
-              "detail": {"type": "string"}
-            }
-          }
-        }
-      }
-    },
-    "tree": {
-      "title": "nxs status --json (bare: the declaration against the rig)",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "manifest",
-        "ok",
-        "declaration",
-        "ports",
-        "units"
-      ],
-      "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "manifest": {
-          "type": "string"
-        },
-        "ok": {
-          "type": "boolean"
-        },
-        "declaration": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "in_tune",
-            "findings",
-            "unplaced"
-          ],
-          "properties": {
-            "in_tune": {
-              "type": "boolean"
-            },
-            "findings": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/finding"
-              }
-            },
-            "unplaced": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/finding"
-              }
-            }
-          }
-        },
-        "personalities": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "dir",
-            "shipped",
-            "installed"
-          ],
-          "properties": {
-            "dir": {
-              "type": "string"
-            },
-            "shipped": {
-              "type": "integer",
-              "description": "The sealed personalities the assets put in the store."
-            },
-            "installed": {
-              "type": "integer",
-              "description": "The personalities installed beside them (nxs personality install)."
-            }
-          }
-        },
-        "ports": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "bus",
-              "findings"
-            ],
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "bus": {
-                "type": "string"
-              },
-              "hub": {
-                "type": "string"
-              },
-              "hub_node": {
-                "type": "string",
-                "description": "The hub node's name in the declaration."
-              },
-              "driver": {
-                "type": "string",
-                "description": "Who runs the hub from this host: `nxs`, `kernel`, or `module` when a module masters the hub's bus and this host takes its stream alone."
-              },
-              "owner": {
-                "type": "string",
-                "description": "The node that masters the hub's bus when this host does not."
-              },
-              "findings": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/finding"
-                }
-              },
-              "presence": {
-                "$ref": "#/$defs/presence"
-              },
-              "error": {
-                "type": "string"
-              }
-            }
-          }
-        },
-        "units": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "routes",
-              "ok",
-              "findings"
-            ],
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "routes": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "ok": {
-                "type": "boolean"
-              },
-              "findings": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/finding"
-                }
-              },
-              "route": {
-                "type": "string"
-              },
-              "serial": {
-                "type": "string"
-              },
-              "fw": {
-                "type": "string"
-              },
-              "personality": {
-                "type": "string"
-              },
-              "vm": {
-                "type": "string"
-              },
-              "sync": {
-                "type": "string"
-              },
-              "cal": {
-                "type": "string"
-              },
-              "drift": {
-                "type": "string"
-              },
-              "samples": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "outputs": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "deviations": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                }
-              },
-              "rides": {
-                "type": "string",
-                "description": "`<port>/<link>` when the unit rides a camera link: it is that link's node."
-              },
-              "held": {
-                "type": "boolean",
-                "description": "The unit was not read: its port's bus stayed another run's past the wait (nxsd while it brings the ports up after boot), and a unit not reached is not absent."
-              }
-            }
-          }
-        },
-        "graph": {
-          "$ref": "#/$defs/graph"
         }
       }
     },
     "graph": {
-      "title": "the declaration as its graph: every node against the rig, and every connection (nxs status --json, graph)",
+      "title": "the declaration as its graph: every node against the rig, and every connection (nxs describe --json, graph)",
       "description": "A read-only view, the one an editor of the declaration renders. A node's state is what the rig answers for it: present, absent, or unknown where nothing read it.",
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "nodes",
-        "connections"
-      ],
+      "required": ["nodes", "connections"],
       "properties": {
         "nodes": {
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "kind",
-              "type",
-              "parameters",
-              "state",
-              "findings"
-            ],
+            "required": ["name", "type", "parameters", "state", "findings"],
             "properties": {
-              "name": {
-                "type": "string"
-              },
-              "kind": {
-                "enum": ["host", "hub", "unit", "camera", "click", "module"],
-                "description": "The kind its type's description gives the node."
-              },
-              "type": {
-                "type": "string"
-              },
+              "name": {"type": "string"},
+              "type": {"type": "string"},
               "parameters": {
                 "type": "object",
                 "description": "The rows and the identity pins the node declares, each in the row's display form."
               },
-              "state": {
-                "enum": ["present", "absent", "unknown"]
-              },
+              "state": {"enum": ["present", "absent", "unknown"]},
               "port": {
                 "type": "string",
                 "description": "The host's camera connector the node's chain feeds."
               },
-              "findings": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/finding"
-                }
-              }
+              "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}
             }
           }
         },
@@ -1230,53 +63,565 @@
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "from",
-              "to"
-            ],
+            "required": ["from", "to"],
             "properties": {
-              "from": {
+              "from": {"type": "string", "description": "The source port, <node>.<port>."},
+              "to": {"type": "string", "description": "The port it feeds, <node>.<port>."}
+            }
+          }
+        }
+      }
+    },
+    "rig": {
+      "title": "nxs describe --json (bare: the declaration against the rig)",
+      "type": "object",
+      "required": ["nxs", "ok", "declaration", "resident", "roots", "findings"],
+      "properties": {
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "ok": {"type": "boolean"},
+        "declaration": {
+          "type": "object",
+          "required": ["path", "sha256", "differs"],
+          "properties": {
+            "path": {"type": "string"},
+            "sha256": {
+              "type": ["string", "null"],
+              "description": "The declaration's sha256, null where it reads no file."
+            },
+            "differs": {
+              "type": "boolean",
+              "description": "Whether the declaration differs from the one the current generation recorded."
+            },
+            "in_tune": {
+              "type": ["boolean", "null"],
+              "description": "true: every declared part read and no finding; false: a finding among what was read; null: no finding and a part not read (NOT JUDGED)."
+            },
+            "unread": {
+              "type": "array",
+              "items": {"type": "string"},
+              "description": "The parts the tree did not read, by their findings' group: ports.<port> for a port whose bus another run held or whose bring-up nxsd runs, nxs_pods.<name> for an NXS Pod on a bus left held."
+            }
+          }
+        },
+        "resident": {"type": "boolean", "description": "Whether nxsd runs and holds the roots."},
+        "roots": {"type": "object", "additionalProperties": {"$ref": "#/$defs/root_reading"}},
+        "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+        "generation": {"type": "integer", "minimum": 1},
+        "subsystems": {
+          "type": "object",
+          "description": "Each subsystem line of the current declaration by its name, absent where it has none. A reader that does not know the key ignores it.",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["type", "nodes", "ports"],
+            "properties": {
+              "type": {"type": "string"},
+              "nodes": {"type": "array", "items": {"type": "string"}, "description": "The inner nodes by their expanded names."},
+              "ports": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Each outward port by the expanded inner end it shows."}
+            }
+          }
+        },
+        "nodes": {
+          "type": "object",
+          "description": "Each declared node no root reaches whose block reads it now, by its name, absent where none does: its type, its block's report and the lines `nxs describe` prints under its name.",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["type", "lines"],
+            "properties": {
+              "type": {"type": "string"},
+              "report": {"type": "object", "description": "The node's own fields as its block read them."},
+              "lines": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "graph": {"$ref": "#/$defs/graph"},
+        "holder": {"type": "string", "description": "The process that holds the roots, where another does."},
+        "personalities": {
+          "type": "object",
+          "required": ["dir", "shipped", "installed"],
+          "properties": {
+            "dir": {"type": "string"},
+            "shipped": {
+              "type": "integer",
+              "description": "The sealed personalities the assets put in the store."
+            },
+            "installed": {
+              "type": "integer",
+              "description": "The personalities installed beside them (nxs install)."
+            }
+          }
+        },
+        "clock": {
+          "type": "object",
+          "required": ["synchronized"],
+          "description": "The host's system clock, absent where timedatectl answers nothing.",
+          "properties": {
+            "synchronized": {
+              "type": "boolean",
+              "description": "Whether the system clock follows a time source, as timedatectl reports it. Every stamp the host publishes is on that clock."
+            }
+          }
+        },
+        "data_plane": {
+          "type": "object",
+          "required": ["idle"],
+          "description": "The running nxsd's NXS Pod data plane where it idles, absent otherwise.",
+          "properties": {
+            "idle": {
+              "type": "string",
+              "description": "Why it idles: no NXS Pod serves output descriptors, so nothing is bridged until a reload."
+            }
+          }
+        },
+        "nxs_pods": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "routes", "ok", "findings"],
+            "properties": {
+              "name": {"type": "string"},
+              "routes": {"type": "array", "items": {"type": "string"}},
+              "ok": {"type": "boolean"},
+              "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+              "route": {"type": "string"},
+              "serial": {"type": "string"},
+              "fw": {"type": "string"},
+              "personality": {"type": "string"},
+              "vm": {"type": "string"},
+              "sync": {"type": "string"},
+              "cal": {"type": "string"},
+              "drift": {"type": "string"},
+              "samples": {"type": ["integer", "null"]},
+              "outputs": {"type": "array", "items": {"type": "string"}},
+              "deviations": {"type": "object", "additionalProperties": {"type": "string"}},
+              "rides": {
                 "type": "string",
-                "description": "The source port, <node>.<port>."
+                "description": "`<port>/<link>` when the NXS Pod rides a camera link: it is that link's node."
               },
-              "to": {
-                "type": "string",
-                "description": "The port it feeds, <node>.<port>."
+              "held": {
+                "type": "boolean",
+                "description": "The NXS Pod was not read: its port's bus stayed another run's past the wait (nxsd while it brings the ports up after boot), and an NXS Pod not reached is not absent."
+              }
+            }
+          }
+        },
+        "devices": {
+          "type": "array",
+          "description": "Each declared Cyphal device as it answers: its route, its unique ID and software version, and each declared register it holds at another value among its deviations.",
+          "items": {
+            "type": "object",
+            "required": ["name", "type", "routes", "ok", "findings"],
+            "properties": {
+              "name": {"type": "string"},
+              "type": {"type": "string"},
+              "routes": {"type": "array", "items": {"type": "string"}},
+              "ok": {"type": "boolean"},
+              "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+              "route": {"type": "string"},
+              "serial": {"type": "string"},
+              "fw": {"type": "string"},
+              "drift": {"type": "string"},
+              "deviations": {"type": "object", "additionalProperties": {"type": "string"}},
+              "error": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "root": {
+      "title": "nxs describe <port> --json",
+      "allOf": [
+        {"$ref": "#/$defs/root_reading"},
+        {"type": "object", "required": ["nxs"], "properties": {"nxs": {"$ref": "#/$defs/nxs"}}}
+      ]
+    },
+    "root_reading": {
+      "description": "A root as a reading finds it: its owner, its state, each resource and each node. The rig document carries each root without `nxs`.",
+      "type": "object",
+      "required": ["root", "owner", "here", "ok", "state", "resources", "nodes", "consumers", "findings"],
+      "properties": {
+        "root": {"type": "string", "description": "The root's name, its port."},
+        "owner": {
+          "type": "string",
+          "description": "The node that owns the root: the host's node, or the node that masters the NXS Hub's bus when this host does not."
+        },
+        "here": {"type": "boolean", "description": "Whether this host owns the root."},
+        "ok": {"type": "boolean"},
+        "state": {
+          "enum": ["none", "up", "degraded", "refused", "reboot", "parked"],
+          "description": "none: no resource is recorded; up: every resource up; degraded: some up; refused: none up; reboot: the root waits for a reboot; parked: every resource parked."
+        },
+        "resources": {"type": "object", "additionalProperties": {"$ref": "#/$defs/resource"}},
+        "nodes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/root_node"}},
+        "consumers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/consumer"}},
+        "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+        "generation": {"type": "integer", "minimum": 1},
+        "image_crc": {"type": "integer", "minimum": 0},
+        "bringing_up": {
+          "type": "object",
+          "description": "nxsd has the root's bring-up under way: since when and the step its record names. Nothing read the root's nodes.",
+          "properties": {"since_ms": {"type": "integer", "minimum": 0}, "step": {"type": "string"}}
+        },
+        "ended": {
+          "type": "object",
+          "properties": {
+            "age_ms": {"type": "integer", "minimum": 0},
+            "rc": {"type": "integer"},
+            "step": {"type": "string"},
+            "refusal": {"type": "string"}
+          }
+        },
+        "held": {
+          "type": "boolean",
+          "description": "Another nxs run held the bus lock past the wait (nxsd while it brings the ports up after boot): describe stopped its remaining reads, what the probe read before stands, and an NXS Hub it did not reach is not absent."
+        },
+        "error": {
+          "type": "string",
+          "description": "Why the probe stopped before it reached the links: the bus could not be opened or locked, or the NXS Hub cannot be identified."
+        },
+        "csi_lanes": {"type": "integer"},
+        "dt_lanes": {"type": ["integer", "null"]}
+      }
+    },
+    "resource": {
+      "description": "A resource of the root: a link of the port Context, by its state and why it is down.",
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": {"enum": ["up", "down", "parked"]},
+        "since_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How long the resource has been in its state."
+        },
+        "runs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The runs of the resource's recovery since the root's last bring-up."
+        },
+        "next_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "When the next recovery runs, null where none is due."
+        },
+        "refusal": {
+          "type": ["string", "null"],
+          "description": "Why the resource is down, null while it is not."
+        }
+      }
+    },
+    "root_node": {
+      "description": "A node of the root as the last reading found it: its type, whether it answered, and its values by name.",
+      "type": "object",
+      "required": ["type", "state", "values"],
+      "properties": {
+        "type": {"type": "string"},
+        "state": {
+          "enum": ["read", "silent", "none"],
+          "description": "read: it answered; silent: it was probed and did not; none: nothing read it."
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": {"type": "integer"},
+          "description": "The values the node holds, by name, in their rows' units."
+        },
+        "age_ms": {"type": "integer", "minimum": 0},
+        "resource": {"type": "string", "description": "The resource the node rides, a link of the port."},
+        "report": {
+          "type": "object",
+          "description": "The node's own fields as the reading found them.",
+          "properties": {
+            "fault": {
+              "type": "object",
+              "required": ["error", "reason"],
+              "description": "A camera whose door reads FAULT: the errno its last commit ended with, as the block's record keeps it, and the reason the host reads it as.",
+              "properties": {
+                "error": {"type": "integer", "minimum": 1},
+                "reason": {"type": "string"}
               }
             }
           }
         }
       }
     },
-    "describe": {
-      "title": "nxs describe <type> --json: a node type's description",
-      "description": "What a node of the type offers an editor, from its description alone: its kind, its ports with their types and directions, the identity pins it takes, and its rows with the values each admits in the form a declaration writes. A personality's rows come from its records, a hub's ports from its program's PORTS record, a host's connectors from its plugin, a unit's ports from the contract.",
+    "consumer": {
+      "description": "A consumer of the root by its name: the phase it is in and whether its frames are open.",
       "type": "object",
-      "additionalProperties": false,
-      "required": ["contract", "type", "kind", "name", "product", "live", "pins", "ports", "parameters"],
+      "required": ["phase", "open"],
       "properties": {
-        "contract": {"$ref": "#/$defs/contract"},
+        "phase": {"type": "string"},
+        "open": {"type": "boolean"},
+        "pid": {"type": "integer"},
+        "count": {"type": "integer"},
+        "starts": {"type": "integer"},
+        "exit": {"type": ["integer", "null"]},
+        "error": {"type": "string"},
+        "holder": {"type": "string"},
+        "resource": {"type": "string"}
+      }
+    },
+    "node": {
+      "title": "nxs describe <node> --json",
+      "type": "object",
+      "required": ["nxs", "node", "type", "declared", "programs"],
+      "properties": {
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "node": {
+          "type": "string",
+          "description": "The node's name, or the route an NXS Pod the transport flags address answers on."
+        },
         "type": {"type": "string"},
-        "kind": {"enum": ["host", "hub", "unit", "camera", "click", "module"]},
+        "declared": {"type": "object", "description": "The values the declaration states for the node, by row."},
+        "programs": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/program"},
+          "description": "The programs the node offers by hand (nxs <node> run <program>)."
+        },
+        "root": {"type": "string", "description": "The root the node belongs to."},
+        "resource": {"type": "string", "description": "The resource the node rides, a link of its root."},
+        "state": {
+          "enum": ["read", "silent", "none"],
+          "description": "read: it answered; silent: it was probed and did not; none: nothing read it."
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": {"type": "integer"},
+          "description": "The values the node holds, by name, in their rows' units."
+        },
+        "age_ms": {"type": "integer", "minimum": 0},
+        "report": {
+          "anyOf": [
+            {"$ref": "#/$defs/camera_report"},
+            {"$ref": "#/$defs/pod_report"},
+            {"$ref": "#/$defs/block_report"}
+          ]
+        },
+        "lines": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "The lines the block of a node no root reaches says of it, read now."
+        },
+        "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}
+      }
+    },
+    "program": {
+      "type": "object",
+      "required": ["name", "brief", "runs"],
+      "properties": {
+        "name": {"type": "string"},
+        "brief": {"type": "string"},
+        "runs": {
+          "enum": ["root", "tool"],
+          "description": "root: the schedule the root's graph image carries; tool: the tool runs it."
+        }
+      }
+    },
+    "camera_report": {
+      "description": "A camera node's own fields: the modes and rates its laws offer on its link, and its parameters.",
+      "type": "object",
+      "required": ["sensor", "csi_lanes", "nxs_hub", "modes", "parameters", "trigger_modes"],
+      "properties": {
+        "sensor": {"type": "string"},
+        "serializer": {"type": "string", "description": "The link's serializer, where the link has one."},
+        "csi_lanes": {"type": "integer"},
+        "nxs_hub": {"type": "string"},
+        "cameras": {
+          "enum": [1, 2],
+          "description": "How many cameras the port's declared links make: one, or the pair."
+        },
+        "sync_pairs": {
+          "type": "array",
+          "description": "On a pair, per mode the port runs under frame sync: the lowest and the highest whole rate it takes.",
+          "items": {
+            "type": "object",
+            "required": ["mode", "token", "fps_floor", "fps_ceiling"],
+            "properties": {
+              "mode": {"type": "string"},
+              "token": {"type": "string"},
+              "fps_floor": {"type": "number"},
+              "fps_ceiling": {"type": "number"},
+              "fps_floor_row": {
+                "type": ["string", "null"],
+                "description": "The host's row that raises the floor above the lowest synced rate, `host.cam0_frame_gap`; null where none does."
+              }
+            }
+          }
+        },
+        "modes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "width", "height", "data_type", "lanes", "rate_mbps", "fps_ceiling"],
+            "properties": {
+              "name": {"type": "string"},
+              "width": {"type": "integer"},
+              "height": {"type": "integer"},
+              "data_type": {"type": "string"},
+              "lanes": {"type": "integer"},
+              "rate_mbps": {"type": "integer"},
+              "fps_ceiling": {"type": ["number", "null"]},
+              "sensor_mode": {
+                "type": ["integer", "null"],
+                "description": "The mode's index in the table the port boots; null for a mode the table carries no row for, or on an NXS Hub without a capture table."
+              },
+              "token": {
+                "type": "string",
+                "description": "The mode as `set mode=` takes it: WxH, or WxH-rawN when two depths share a geometry."
+              },
+              "runs_alone": {
+                "type": "boolean",
+                "description": "On a pair, true for a mode the pair's program does not carry: it runs one camera alone on the port, with no range, line or sync pair listed here."
+              },
+              "capture_row": {
+                "type": ["boolean", "null"],
+                "description": "Whether the table the port boots carries the mode's row (one pixel format per table); false for a mode that boots on no node, with no range or line listed; null on an NXS Hub without a capture table."
+              },
+              "fps_floor": {"type": ["number", "null"]},
+              "fps_floor_row": {
+                "type": ["string", "null"],
+                "description": "The host's row that raises the floor above the camera's own, `host.cam0_frame_gap` on a Jetson: the lowest rate the row takes whole. Null where none does, or for a mode the port does not run."
+              },
+              "fps_guaranteed": {
+                "type": ["number", "null"],
+                "description": "The rate at which the mode runs the datasheet's recommended frame at the port's line; a slower rate stretches the frame past it, where the datasheet guarantees no imaging characteristics. Null for a part whose table sets its frame, or a mode the port does not run."
+              },
+              "line_time_ns": {
+                "type": ["integer", "null"],
+                "description": "The line period the mode runs in this port, in nanoseconds."
+              },
+              "line_source": {
+                "type": ["string", "null"],
+                "enum": ["datasheet", "found", null],
+                "description": "Where the line comes from: the datasheet (the sensor's own line, or the deserializer's pair line law on a pair), or found (the longer line the delivery check of `up` found a pair needs on this rig); null for a mode without a line."
+              },
+              "offered": {
+                "type": "boolean",
+                "description": "True when the NXS Pod program carries the mode; false for a mode served by a bench capture alone."
+              }
+            }
+          }
+        },
+        "parameters": {"type": "array", "items": {"type": "string"}},
+        "trigger_modes": {"type": "array", "items": {"type": "string"}},
+        "rows": {
+          "type": "array",
+          "description": "Each row of the camera's description in its order, in the form `nxs <port>/<link> set` takes it, with its value and its range in effect at the link's camera door.",
+          "items": {
+            "type": "object",
+            "required": ["name", "kind", "unit", "type", "value", "read_only", "note"],
+            "properties": {
+              "name": {"type": "string"},
+              "kind": {"enum": ["apply", "run", "gate"]},
+              "unit": {"type": "string", "description": "The unit a set takes: `us`, `fps`, `mdB`, `ns`; empty for a named row."},
+              "type": {
+                "enum": ["integer", "double", "string"],
+                "description": "string: the row takes and reads its names (`values`); double: the rate in frames a second; integer: a whole number in `unit`."
+              },
+              "minimum": {"type": "number", "description": "A range row's lowest value in effect: the door's MIN, the rate's the lawful floor of the mode the door runs."},
+              "maximum": {"type": "number", "description": "A range row's highest value in effect: the door's MAX, the rate's the lawful ceiling of the mode the door runs."},
+              "step": {"type": "number", "description": "A range row's step in effect, the door's STEP."},
+              "values": {
+                "type": "array",
+                "items": {"type": ["string", "integer"]},
+                "description": "A list row's values: its names for a string row, else its whole numbers."
+              },
+              "value": {
+                "type": ["number", "string", "null"],
+                "description": "The row's LIVE cell, read once by the document; null where the door was not read."
+              },
+              "read_only": {"type": "boolean", "description": "True for a row no run of the tool sets: the device's, the run state, a row another step sets, the mode and the declaration's rows."},
+              "reason": {"type": "string", "description": "Why a read-only row takes no set, where `read_only` is true."},
+              "note": {
+                "type": "string",
+                "description": "The fact line `nxs <port>/<link> set <row>=<value>` prints now whatever the value; empty where the refusal reads the value or the set takes it."
+              },
+              "control": {
+                "type": "object",
+                "required": ["name", "factor"],
+                "description": "The capture node's control the row stands on; absent where none does, or where it does not scale the row by one factor.",
+                "properties": {
+                  "name": {"type": "string", "description": "The control as its driver names it."},
+                  "factor": {"type": "number", "description": "The row's value in `unit` for one unit of the control."}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "pod_report": {
+      "description": "An NXS Pod's own fields: its serial, firmware and personality, and its parameters at their current values.",
+      "type": "object",
+      "required": ["serial", "firmware", "personality"],
+      "properties": {
+        "serial": {"type": ["string", "null"]},
+        "firmware": {"type": ["string", "null"]},
+        "personality": {"type": ["string", "null"]},
+        "parameters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "current", "default", "unit", "values"],
+            "properties": {
+              "name": {"type": "string"},
+              "current": {},
+              "default": {},
+              "unit": {"type": "string"},
+              "values": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "block_report": {
+      "description": "A block's description at its place in the declaration: its product, its ports, its pins and its rows with the values each admits there.",
+      "type": "object",
+      "required": ["product", "pins", "ports", "parameters"],
+      "properties": {
         "name": {"type": "string", "description": "The model its compatible names."},
         "product": {"type": "string", "description": "The product name the block carries, empty for none."},
-        "live": {"type": "boolean", "description": "False for a unit described from the contract alone, its rows unread."},
+        "live": {
+          "type": "boolean",
+          "description": "False for an NXS Pod described from the contract alone, its rows unread."
+        },
         "pins": {
           "type": "array",
-          "items": {"enum": ["address", "serial", "firmware"]},
-          "description": "The identity fields a declaration asserts on the block."
+          "items": {
+            "enum": ["address", "serial", "firmware", "node_id", "required", "chromacity", "host_address"]
+          },
+          "description": "The identity fields a declaration asserts on the block; node_id is the node-ID a Cyphal device answers at, required a camera whose link must lock, chromacity the part on a camera's head, host_address the address a bare head behind an NXS Hub answers the host at."
         },
         "ports": {
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
             "required": ["name", "type", "direction"],
             "properties": {
               "name": {"type": "string"},
-              "type": {"enum": ["csi", "gmsl", "i2c", "cyphal-can", "cyphal-serial", "usb", "uart", "head", "click"]},
+              "type": {
+                "enum": [
+                  "csi",
+                  "gmsl",
+                  "i2c",
+                  "cyphal-can",
+                  "cyphal-serial",
+                  "usb",
+                  "uart",
+                  "csi-sensor",
+                  "click",
+                  "value",
+                  "connector",
+                  "gpio",
+                  "frames",
+                  "records"
+                ],
+                "description": "What the port connects to: a value port carries a value the executor copies, a connector stands for one cable or board connector, every other type is a wire."
+              },
               "direction": {"enum": ["input", "output", "bus"]},
+              "members": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "A connector's members, the lines its cable carries: the block's ports named <connector>.<member>, each listed among the ports."
+              },
               "feeds": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -1295,7 +640,6 @@
           "description": "The ports a host offers by its devices' names, one entry per form: an I²C adapter i2c-<N>, a CAN interface can<N>, a serial device tty<name> or a /dev/serial/by-id/ name, with the row each attribute takes.",
           "items": {
             "type": "object",
-            "additionalProperties": false,
             "required": ["name", "type", "direction"],
             "properties": {
               "name": {"type": "string"},
@@ -1309,551 +653,342 @@
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
             "required": ["name", "kind", "default", "applicable"],
             "properties": {
               "name": {"type": "string"},
-              "kind": {"enum": ["apply", "run", "gate", "trigger"]},
-              "id": {"type": "string", "description": "The standard id of the row, absent for a row offered by name."},
+              "kind": {"enum": ["apply", "run", "gate"]},
+              "id": {
+                "type": "string",
+                "description": "The standard id of the row, absent for a row offered by name."
+              },
               "unit": {"type": "string"},
-              "values": {"type": "array", "items": {"type": "string"}, "description": "The values admitted, in display form."},
+              "values": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "The values admitted, in display form."
+              },
               "minimum": {"type": "string"},
               "maximum": {"type": "string"},
               "step": {"type": "string"},
               "default": {"type": "string"},
               "read_only": {"type": "boolean"},
-              "applicable": {"type": "boolean", "description": "False for a row no declaration sets, with the finding that says why."},
+              "applicable": {
+                "type": "boolean",
+                "description": "False for a row no declaration sets, with the finding that says why."
+              },
               "finding": {"type": "string"}
+            }
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "description": "What the block publishes: a Cyphal device's subjects, each with the type it carries as its unit.",
+          "items": {
+            "type": "object",
+            "required": ["name", "unit"],
+            "properties": {"name": {"type": "string"}, "unit": {"type": "string"}}
+          }
+        },
+        "readouts": {
+          "type": "array",
+          "description": "The values the block serves that fit no row, read-only: a Cyphal device's string, array and immutable registers, each with its value as text.",
+          "items": {
+            "type": "object",
+            "required": ["name", "value"],
+            "properties": {"name": {"type": "string"}, "value": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "type": {
+      "title": "nxs describe <type> --json",
+      "allOf": [
+        {"$ref": "#/$defs/block_report"},
+        {
+          "type": "object",
+          "required": ["nxs", "type", "product", "pins", "ports", "parameters", "programs"],
+          "properties": {
+            "nxs": {"$ref": "#/$defs/nxs"},
+            "type": {"type": "string"},
+            "programs": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/program"},
+              "description": "The programs a node of the type offers by hand wherever it stands."
+            },
+            "values": {"type": "object"},
+            "description": {"type": "object", "description": "The block's own fields."}
+          }
+        }
+      ]
+    },
+    "generations": {
+      "title": "nxs describe --generations --json: each kept generation, the oldest first",
+      "type": "object",
+      "required": ["nxs", "generations"],
+      "properties": {
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "generations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["generation", "current", "date", "declaration", "roots"],
+            "properties": {
+              "generation": {"type": "integer", "minimum": 1},
+              "current": {"type": "boolean"},
+              "date": {"type": "string", "description": "When compose recorded it, UTC, ISO 8601."},
+              "declaration": {"type": "string", "description": "The sha256 of the declaration compose read."},
+              "roots": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "Each root's verdict at its last activation, by root."
+              },
+              "release": {"type": "string", "description": "The release that recorded it."},
+              "firmware": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "The firmware build each NXS Pod is flashed to, by NXS Pod."
+              },
+              "rows": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": {"type": "array", "items": {"type": "string"}}
+                },
+                "description": "The rows the generation holds a graph image of beside the declared one, by port and camera link: the images nxsd's modes resident activates."
+              }
             }
           }
         }
       }
     },
-    "caps": {
-      "title": "nxs <port> caps --json",
+    "stream": {
+      "title": "nxs <nxs-pod> run view --count N --json",
+      "description": "A finite, decoded read of an NXS Pod: the fields with their units, then --count samples in SI. The MCP tool run returns it for an NXS Pod's view --count N --json.",
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "port",
-        "link",
-        "sensor",
-        "csi_lanes",
-        "hub",
-        "modes",
-        "knobs",
-        "trigger_modes"
-      ],
+      "required": ["nxs", "personality", "fields", "samples"],
       "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "port": {
-          "type": "string"
-        },
-        "link": {
-          "type": "string"
-        },
-        "sensor": {
-          "type": "string"
-        },
-        "serializer": {
-          "type": "string",
-          "description": "The link's serializer, where the link has one."
-        },
-        "csi_lanes": {
-          "type": "integer"
-        },
-        "hub": {
-          "type": "string"
-        },
-        "cameras": {
-          "enum": [
-            1,
-            2
-          ],
-          "description": "How many cameras the port's declared links make: one, or the pair."
-        },
-        "sync_pairs": {
-          "type": "array",
-          "description": "On a pair, per mode the port runs under frame sync: the lowest and the highest whole rate it takes.",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "mode",
-              "token",
-              "fps_floor",
-              "fps_ceiling"
-            ],
-            "properties": {
-              "mode": {
-                "type": "string"
-              },
-              "token": {
-                "type": "string"
-              },
-              "fps_floor": {
-                "type": "number"
-              },
-              "fps_ceiling": {
-                "type": "number"
-              }
-            }
-          }
-        },
-        "modes": {
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "personality": {"type": "string"},
+        "fields": {
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "width",
-              "height",
-              "data_type",
-              "lanes",
-              "rate_mbps",
-              "fps_ceiling"
-            ],
+            "required": ["name"],
+            "properties": {"name": {"type": "string"}, "unit": {"type": "string"}}
+          }
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["n", "values"],
             "properties": {
-              "name": {
-                "type": "string"
-              },
-              "width": {
-                "type": "integer"
-              },
-              "height": {
-                "type": "integer"
-              },
-              "data_type": {
-                "type": "string"
-              },
-              "lanes": {
-                "type": "integer"
-              },
-              "rate_mbps": {
-                "type": "integer"
-              },
-              "fps_ceiling": {
-                "type": [
-                  "number",
-                  "null"
-                ]
-              },
-              "sensor_mode": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "description": "The mode's index in the table the port boots; null for a mode the table carries no row for, or on a hub without a capture table."
-              },
-              "token": {
-                "type": "string",
-                "description": "The mode as `on --mode` takes it: WxH, or WxH-rawN when two depths share a geometry."
-              },
-              "runs_alone": {
-                "type": "boolean",
-                "description": "On a pair, true for a mode the pair's program does not carry: it runs one camera alone on the port, with no range, line or sync pair listed here."
-              },
-              "capture_row": {
-                "type": [
-                  "boolean",
-                  "null"
-                ],
-                "description": "Whether the table the port boots carries the mode's row (one pixel format per table); false for a mode that boots on no node, with no range or line listed; null on a hub without a capture table."
-              },
-              "fps_floor": {
-                "type": [
-                  "number",
-                  "null"
-                ]
-              },
-              "fps_guaranteed": {
-                "type": [
-                  "number",
-                  "null"
-                ],
-                "description": "The rate at which the mode runs the datasheet's recommended frame at the port's line; a slower rate stretches the frame past it, where the datasheet guarantees no imaging characteristics. Null for a part whose table sets its frame, or a mode the port does not run."
-              },
-              "line_time_ns": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "description": "The line period the mode runs in this port, in nanoseconds."
-              },
-              "line_source": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "enum": [
-                  "datasheet",
-                  "found",
-                  null
-                ],
-                "description": "Where the line comes from: the datasheet (the sensor's own line, or the deserializer's pair line law on a pair), or found (the longer line the delivery check of `on` found a pair needs on this rig); null for a mode without a line."
-              },
-              "offered": {
-                "type": "boolean",
-                "description": "True when the unit program carries the mode; false for a mode served by a bench capture alone."
-              }
+              "n": {"type": "integer"},
+              "ts_us": {"type": ["integer", "null"]},
+              "values": {"type": "object"}
             }
           }
         },
-        "knobs": {
+        "rate_hz": {"type": "number"}
+      }
+    },
+    "scan": {
+      "title": "nxs describe --json (bare, where no declaration is: config-free discovery)",
+      "type": "object",
+      "required": ["nxs", "buses", "not_opened"],
+      "properties": {
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "buses": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "object",
+            "required": ["bus", "nxs_hubs", "nxs_pods", "sensors"],
+            "properties": {
+              "bus": {"type": "string"},
+              "nxs_hubs": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["addr", "id"],
+                  "properties": {
+                    "addr": {"type": "integer"},
+                    "id": {
+                      "type": "integer",
+                      "description": "The device id the deserializer answered with."
+                    },
+                    "compatible": {
+                      "type": "string",
+                      "description": "The deserializer an NXS Hub installed here claims for the id; absent where none does."
+                    }
+                  }
+                }
+              },
+              "nxs_pods": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["addr", "serial"],
+                  "properties": {"addr": {"type": "integer"}, "serial": {"type": "string"}}
+                }
+              },
+              "sensors": {"type": "array", "items": {"type": "integer"}}
+            }
           }
         },
-        "trigger_modes": {
+        "not_opened": {
+          "description": "The leaf buses the sweep could not open, so did not sweep, each with the reason (`Permission denied` names the i2c group the user lacks).",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "object",
+            "required": ["bus", "reason"],
+            "properties": {"bus": {"type": "string"}, "reason": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "map_check": {
+      "type": "object",
+      "required": ["nxs", "door", "doors", "ok", "checks"],
+      "properties": {
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "door": {"type": "integer", "description": "The I²C address of the door the check proved."},
+        "doors": {
+          "type": "array",
+          "items": {"type": "integer"},
+          "description": "The doors of the same device found beside it, one address up or down with the same serial."
+        },
+        "ok": {"type": "boolean"},
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "ok", "detail", "word"],
+            "properties": {
+              "name": {"type": "string"},
+              "ok": {"type": "boolean"},
+              "detail": {"type": "string"},
+              "word": {
+                "enum": ["required", "constant", "absent"],
+                "description": "The word of the cells the check proves: required, constant or absent."
+              },
+              "skipped": {
+                "type": "boolean",
+                "description": "The door's state left the check nothing to judge, the reason in detail: the power-up state of a door configured before the check."
+              }
+            }
           }
         }
       }
     },
     "oracle": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "ok",
-        "detail"
-      ],
+      "required": ["name", "ok", "detail"],
       "properties": {
-        "name": {
-          "type": "string"
-        },
-        "ok": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "detail": {
-          "type": "string"
-        }
+        "name": {"type": "string"},
+        "ok": {"type": ["boolean", "null"]},
+        "detail": {"type": "string"}
       }
     },
     "certify_link": {
       "title": "one link's certification report",
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "port",
-        "link",
-        "sensor",
-        "mode",
-        "ok",
-        "oracles"
-      ],
+      "required": ["nxs", "port", "link", "sensor", "mode", "ok", "oracles"],
       "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
-        },
-        "port": {
-          "type": "string"
-        },
-        "link": {
-          "type": "string"
-        },
-        "sensor": {
-          "type": "string"
-        },
-        "mode": {
-          "type": "string"
-        },
-        "ok": {
-          "type": "boolean"
-        },
-        "oracles": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/oracle"
-          }
-        }
-      }
-    },
-    "finding": {
-      "title": "one finding: the place it names, the fact, the lawful alternatives, and the sentence a person reads",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "where",
-        "fact",
-        "alternatives",
-        "text"
-      ],
-      "properties": {
-        "where": {
-          "type": "string"
-        },
-        "fact": {
-          "type": "string"
-        },
-        "alternatives": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "text": {
-          "type": "string"
-        }
-      }
-    },
-    "refusal": {
-      "title": "a verb refused under --json: the fact and the lawful alternatives",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "refused"
-      ],
-      "properties": {
-        "refused": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "fact",
-            "alternatives"
-          ],
-          "properties": {
-            "fact": {
-              "type": "string"
-            },
-            "alternatives": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          }
-        }
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "port": {"type": "string"},
+        "link": {"type": "string"},
+        "sensor": {"type": "string"},
+        "mode": {"type": "string"},
+        "ok": {"type": "boolean"},
+        "oracles": {"type": "array", "items": {"$ref": "#/$defs/oracle"}}
       }
     },
     "generate": {
-      "title": "nxs generate --json: the walk as data and what was written",
+      "title": "nxs generate --json: the probe as data and what was written",
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract",
-        "manifest",
-        "dry_run",
-        "hardware",
-        "seeded",
-        "kept",
-        "ports",
-        "units"
-      ],
+      "required": ["nxs", "manifest", "dry_run", "rig", "roots", "nodes", "resources", "findings", "hardware", "seeded",
+                   "kept", "undeclared", "mismatched", "devices"],
       "properties": {
-        "contract": {
-          "$ref": "#/$defs/contract"
+        "nxs": {"$ref": "#/$defs/nxs"},
+        "manifest": {"type": "string"},
+        "dry_run": {"type": "boolean"},
+        "rig": {
+          "type": "object",
+          "description": "The declaration the scan read and whether the run wrote it.",
+          "required": ["path", "written"],
+          "properties": {"path": {"type": "string"}, "written": {"type": "boolean"}}
         },
-        "manifest": {
-          "type": "string"
-        },
-        "dry_run": {
-          "type": "boolean"
-        },
-        "hardware": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "seeded": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "kept": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "migrated": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Where the earlier declaration, api 2 or the 1.0 form, is kept when generate wrote it again in api 3."
-        },
-        "undeclared": {
+        "roots": {
           "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "ports": {
-          "type": "array",
+          "description": "Each root the scan read: its name, its owner and the nodes of its tree.",
           "items": {
             "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "name",
-              "bus",
-              "links"
-            ],
-            "description": "A port lists the nodes that answered on it; `unanswered` is a node the wiring or the platform names that did not.",
+            "required": ["root", "owner", "nodes"],
             "properties": {
-              "name": {
-                "type": "string"
-              },
-              "bus": {
-                "type": "string"
-              },
-              "csi_lanes": {
-                "type": "integer"
-              },
-              "hub": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "compatible",
-                  "addr"
-                ],
-                "properties": {
-                  "compatible": {
-                    "type": "string"
-                  },
-                  "addr": {
-                    "type": "integer"
-                  }
-                }
-              },
-              "unanswered": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "kind",
-                  "compatible",
-                  "addr"
-                ],
-                "properties": {
-                  "kind": {
-                    "enum": [
-                      "hub"
-                    ]
-                  },
-                  "compatible": {
-                    "type": "string"
-                  },
-                  "addr": {
-                    "type": "integer"
-                  }
-                }
-              },
-              "links": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "name",
-                    "sensor"
-                  ],
-                  "properties": {
-                    "name": {
-                      "type": "string"
-                    },
-                    "window": {
-                      "type": "integer"
-                    },
-                    "locked": {
-                      "type": "boolean"
-                    },
-                    "ser": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "compatible",
-                        "present"
-                      ],
-                      "properties": {
-                        "compatible": {
-                          "type": "string"
-                        },
-                        "present": {
-                          "type": "boolean"
-                        }
-                      }
-                    },
-                    "sensor": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "compatible",
-                        "identity"
-                      ],
-                      "properties": {
-                        "compatible": {
-                          "type": "string"
-                        },
-                        "identity": {
-                          "type": "string"
-                        }
-                      }
-                    },
-                    "unit": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "addr"
-                      ],
-                      "properties": {
-                        "addr": {
-                          "type": "integer"
-                        },
-                        "serial": {
-                          "type": "string"
-                        },
-                        "fw": {
-                          "type": "string"
-                        },
-                        "personality": {
-                          "type": "string",
-                          "description": "The personality the pod runs, by the name it reports, as a unit on a bare bus carries it."
-                        }
-                      }
-                    },
-                    "unwalked": {
-                      "type": "string",
-                      "description": "Why the walk did not reach the link (a kernel-owned hub selects its own windows): the link is the declaration's word."
-                    }
-                  }
-                }
-              }
+              "root": {"type": "string"},
+              "owner": {"type": "string"},
+              "nodes": {"type": "array", "items": {"type": "string"}}
             }
           }
         },
-        "units": {
+        "nodes": {
           "type": "array",
+          "description": "Each node of the declaration as the scan leaves it, and whether a scan law found it answering.",
           "items": {
             "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "route"
-            ],
+            "required": ["node", "type", "parameters", "found"],
             "properties": {
-              "route": {
-                "type": "string"
-              },
-              "serial": {
-                "type": "string"
-              },
-              "fw": {
-                "type": "string"
-              },
-              "personality": {
-                "type": "string"
-              }
+              "node": {"type": "string"},
+              "type": {"type": "string"},
+              "parameters": {"type": "object"},
+              "found": {"type": "boolean"}
+            }
+          }
+        },
+        "resources": {
+          "type": "array",
+          "description": "Each held port of a root's hold, by its root, its node and its port.",
+          "items": {
+            "type": "object",
+            "required": ["root", "node", "port"],
+            "properties": {"root": {"type": "string"}, "node": {"type": "string"}, "port": {"type": "string"}}
+          }
+        },
+        "findings": {
+          "type": "array",
+          "description": "Each line of the scan, and each mismatch with its edit as its alternative.",
+          "items": {"$ref": "#/$defs/finding"}
+        },
+        "hardware": {"type": ["string", "null"]},
+        "seeded": {"type": ["string", "null"]},
+        "kept": {"type": ["string", "null"]},
+        "undeclared": {"type": "array", "items": {"type": "string"}},
+        "mismatched": {
+          "type": "array",
+          "description": "Each link whose head the scan named and the kept declaration types otherwise.",
+          "items": {
+            "type": "object",
+            "required": ["link", "node", "declared", "answers"],
+            "properties": {
+              "link": {"type": "string"},
+              "node": {"type": "string"},
+              "declared": {"type": "string"},
+              "answers": {"type": "string"}
+            }
+          }
+        },
+        "devices": {
+          "type": "array",
+          "description": "The Cyphal devices a link's heartbeat named, each read whole: its route, the name its GetInfo serves, its unique ID and its software version, and whether the kept declaration names it.",
+          "items": {
+            "type": "object",
+            "required": ["route", "type", "serial", "declared"],
+            "properties": {
+              "route": {"type": "string"},
+              "type": {"type": "string"},
+              "serial": {"type": "string"},
+              "fw": {"type": "string"},
+              "declared": {"type": "boolean"}
             }
           }
         }

@@ -1,0 +1,71 @@
+# The Jetson rig's declaration (a p3767 Orin Nano on JetPack 7.2.1): an NXS Hub on cam0 with an
+# NXS Pod and an IMX900 head on each link. A compose of it on a booted board changes no boot.
+nxs: "1.3"
+nodes:
+  host:
+    type: jetson
+  nxs-hub-cam0:
+    type: maxim,max96792a
+    parameters:
+      csi_lanes: 2
+  ser-cam0-a:
+    type: maxim,max96793
+  nxs-pod-cam0-a:
+    type: nxs-pod
+    parameters:
+      alias: 0x32
+      door: 0x33
+      serial: '203733413841500500440065'
+  camera-cam0-a:
+    type: framos,imx900
+    parameters:
+      fps: 24
+  ser-cam0-b:
+    type: maxim,max96793
+  nxs-pod-cam0-b:
+    type: nxs-pod
+    parameters:
+      alias: 0x34
+      door: 0x35
+      serial: '203733413841500500470026'
+  camera-cam0-b:
+    type: framos,imx900
+    parameters:
+      fps: 30
+      mode: mode6_1920x1080_raw10
+      chromacity: color
+  ros2:
+    type: ros2
+  enc-cam0-a:
+    type: encoder
+    parameters:
+      codec: jpeg
+  enc-cam0-b:
+    type: encoder
+    parameters:
+      codec: jpeg
+connections:
+  nxs-hub-cam0.csi:
+  - host.cam0
+  ser-cam0-a.gmsl:
+  - nxs-hub-cam0.gmsl.A
+  nxs-pod-cam0-a.ser:
+  - ser-cam0-a.csi
+  camera-cam0-a.csi:
+  - nxs-pod-cam0-a.head
+  ser-cam0-b.gmsl:
+  - nxs-hub-cam0.gmsl.B
+  nxs-pod-cam0-b.ser:
+  - ser-cam0-b.csi
+  camera-cam0-b.csi:
+  - nxs-pod-cam0-b.head
+  host.cam0.frames.A:
+  - ros2.frames
+  - enc-cam0-a.frames
+  enc-cam0-a.encoded:
+  - ros2.frames
+  host.cam0.frames.B:
+  - ros2.frames
+  - enc-cam0-b.frames
+  enc-cam0-b.encoded:
+  - ros2.frames

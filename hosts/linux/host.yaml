@@ -1,0 +1,45 @@
+# A Linux host no other package claims: its camera connectors are the bus
+# aliases the machine's own rules name, each taking the rows any CSI
+# connection takes, and its frames the camera family's plain V4L2 session,
+# which serves a colour link's raw mosaic in RGGB and a monochrome one's top
+# 8 bits. Its system file gives those buses, the kernel door driver's node
+# and the capture nodes to the operator.
+host: linux
+nxs: "1.3"
+fallback: true
+# Each connector carries the two links of an NXS Hub, a stream place each.
+discover: {pattern: "/dev/i2c-cam*",
+           rows: {lanes: [1, 2, 4], rate: [80, 2500], vcs: 2, phases: [rggb], driver: [nxs, kernel]}}
+# The I²C adapters, the CAN interfaces and the serial devices, by name.
+buses: [i2c-*, can*, tty*]
+system:
+  files: {/etc/udev/rules.d/99-nxs-linux.rules: system/access.rules}
+  commands:
+    - [udevadm, control, --reload]
+    - [udevadm, trigger, --subsystem-match=i2c-dev]
+    - [udevadm, trigger, --subsystem-match=misc, --sysname-match=nxs-door]
+    - [udevadm, trigger, --subsystem-match=video4linux]
+# The node's eight buffers less the four that stay queued, a consumer's and a
+# link owner's alike. Each link's capture record states the depth. The host
+# layer's `up` writes it at the link's capture node: the one a declaration
+# pins in the link's row `<output>_node`, else the one the driver of the
+# subdevice at the stream's address registers.
+frames: {source: v4l2-raw, depth: 4, link_owner_depth: 4, encoding: {color: [bayer_rggb8], mono: [mono8]},
+         record: {frames_depth: 4}}
+programs: [up, view, install]
+# The encoders, one row per GStreamer element in the order compose tries
+# them: the codec, the chain after the session's buffer, the session
+# encodings it takes there, and whether it encodes in hardware.
+encoders:
+  x264enc:
+    codec: h264
+    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc tune=zerolatency
+      speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={fps} ! h264parse config-interval=-1
+      ! video/x-h264,stream-format=byte-stream,alignment=au"
+    takes: [nv12, rgb8, mono8]
+    hardware: false
+  jpegenc:
+    codec: jpeg
+    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! jpegenc quality={jpeg_quality}"
+    takes: [nv12, rgb8, mono8]
+    hardware: false

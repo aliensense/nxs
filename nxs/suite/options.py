@@ -1,17 +1,21 @@
 # Copyright (c) 2026 Aliensense.
 # SPDX-License-Identifier: Apache-2.0
 
-"""What a block's rows offer a declaration at this point of the graph: the
+"""What a block's parameters offer a declaration at this point of the graph: the
 values each row takes from its description, narrowed by the block's own
-code through one hook, and the refusal for a value outside them. The
-panel, `check`, `status` and the save ask the same function."""
+`options(view)` and by the provider registered for its compatible, and the
+refusal for a value outside them. `check`, `describe` and the seed writer
+ask the same function."""
 
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+import math
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from nxs import blocks
 from nxs._generated_constants import NxsDriverImage
+from nxs.blocks import Peer
 from nxs.description import Description, display, named_values, offered, present, unit_of
 
 ParamKind = NxsDriverImage.ParamKind
@@ -37,44 +41,79 @@ class Option:
         return True
 
 
-@dataclasses.dataclass(frozen=True)
-class Peer:
-    """A block wired to one of this block's ports: its node name, the port
-    of its own, its description and its declared values by row name."""
-
-    node: str
-    port: str
-    description: Description
-    declared: Mapping[str, int] = dataclasses.field(default_factory=dict)
+def common_span(spans: Sequence[Tuple[int, int, int]]) -> Optional[Tuple[int, int, int]]:
+    """The values every span `(lo, hi, step)` admits, as one span. Each
+    span's grid runs from its own low end, so the common grid steps by the
+    steps' least common multiple, from its first value inside the
+    narrowest ends. None for no span, and where no value lies on every
+    grid between those ends."""
+    spans = [(int(lo), int(hi), max(1, int(step))) for lo, hi, step in spans]
+    if not spans:
+        return None
+    base, modulus = spans[0][0], spans[0][2]
+    for first, _hi, step in spans[1:]:
+        shared = math.gcd(modulus, step)
+        if (first - base) % shared:
+            return None
+        # The multiple of the grid so far that lands on this span's grid too.
+        reduced = step // shared
+        turns = ((first - base) // shared * pow(modulus // shared, -1, reduced) % reduced
+                 if reduced > 1 else 0)
+        base, modulus = base + modulus * turns, modulus * reduced
+    lo, hi = max(span[0] for span in spans), min(span[1] for span in spans)
+    start = lo + (base - lo) % modulus
+    if start > hi:
+        return None
+    return start, start + (hi - start) // modulus * modulus, modulus
 
 
 @dataclasses.dataclass(frozen=True)
 class BlockView:
     """One block as the hook sees it: its description, the served values its
-    declaration states by row name, its peers by its own port, `rig`, the
-    view of any other node of the graph by name (None for a block seen
-    alone), and `topology`, the camera port the block's chain shapes as the
-    camera laws take it (None off a camera chain, and where the host
-    cannot shape the port)."""
+    declaration states by parameter name, its peers by its own port, and
+    `declaration`, the camera port the block's chain shapes as the camera laws
+    take it (None off a camera chain, and where the host cannot shape the
+    port). A hook reads another block as a `Peer` through a connection
+    (`peer_view`, `along`). `rig`, the view of any other node by name, is
+    the loader's (None for a block seen alone)."""
 
     description: Description
     declared: Mapping[str, int] = dataclasses.field(default_factory=dict)
     peers: Mapping[str, Tuple[Peer, ...]] = dataclasses.field(default_factory=dict)
     node: str = ""
     rig: Optional[Callable[[str], "BlockView"]] = None
-    topology: Optional[Callable[[], Any]] = None
+    declaration: Optional[Callable[[], Any]] = None
 
     def port(self):
         """The camera port the block's chain shapes, None without one."""
-        return self.topology() if self.topology is not None else None
+        return self.declaration() if self.declaration is not None else None
 
-    def peer_view(self, port: str) -> Optional["BlockView"]:
-        """The view of the one block wired to `port`, None without one or
-        without a rig."""
+    def peer_view(self, port: str) -> Optional[Peer]:
+        """The block connected to `port`, the first where several are, None
+        without one."""
         peers = self.peers.get(port) or ()
-        if not peers or self.rig is None:
-            return None
-        return self.rig(peers[0].node)
+        return peers[0] if peers else None
+
+    def along(self, port: str, next_port: Callable[[Description], str], hops: int) -> Tuple[Peer, ...]:
+        """The blocks a chain of connections reaches from `port`, `hops` at
+        most: the block connected to `port`, then at each block the one connected to
+        the port `next_port` names on its description, no block twice. The
+        loader schedules the connections; the hook takes each block as a `Peer`."""
+        out: List[Peer] = []
+        seen = {self.node}
+        view: Optional[BlockView] = self
+        name = port
+        for _hop in range(hops):
+            peer = next((p for p in view.peers.get(name, ()) if p.node not in seen), None)
+            if peer is None:
+                break
+            out.append(peer)
+            seen.add(peer.node)
+            view = self.rig(peer.node) if self.rig is not None else None
+            if view is None:
+                break
+            name = next_port(view.description)
+        return tuple(out)
 
     def value(self, row: str) -> int:
         """The served value declared for a row, else the row's default."""
@@ -82,18 +121,21 @@ class BlockView:
 
 
 Provider = Callable[[BlockView], Mapping[str, Option]]
-#: The hook: a block's own options by its compatible, else by its kind word.
+#: The hook: a block's own options by its compatible.
 _PROVIDERS: Dict[str, Provider] = {}
 
 
-def register(key: str, provider: Provider) -> None:
-    """Register the options a block's code narrows: `key` is the block's
-    compatible (`acme,des1`) or its kind word (`host`)."""
-    _PROVIDERS[key] = provider
+def register(compatible: str, provider: Provider) -> None:
+    """Register the options a block's code narrows, by the block's
+    compatible: an NXS Hub's deserializer (`acme,des1`), a sensor's, or a host
+    package's name."""
+    _PROVIDERS[compatible] = provider
 
 
 def provider_for(description: Description) -> Optional[Provider]:
-    return _PROVIDERS.get(description.type) or _PROVIDERS.get(description.kind)
+    """The provider the block's code registered by its compatible, None
+    for a block whose description alone states its options."""
+    return _PROVIDERS.get(description.type)
 
 
 def static_options(view: BlockView) -> Dict[str, Option]:
@@ -112,10 +154,28 @@ def static_options(view: BlockView) -> Dict[str, Option]:
     return out
 
 
+class BlockUnfound(LookupError):
+    """The block of a view's type cannot be found: the claim of its type
+    raised (`blocks.find`), as a pack whose hooks do not load makes it. Its
+    text is the raised text, and `problem` what was raised."""
+
+    def __init__(self, problem: Exception):
+        super().__init__(str(problem))
+        self.problem = problem
+
+
 def options_for(view: BlockView) -> Dict[str, Option]:
     """Every row's option here: the static ones, each overridden by the
-    block's own provider where it has one."""
+    options of the block an installed package offers for the type
+    (`blocks.find`), then by the provider registered for it. BlockUnfound
+    where the claim of the type raised."""
     out = static_options(view)
+    try:
+        block = blocks.find(view.description.type)
+    except Exception as exc:        # noqa: BLE001 (a claimed refusal is whatever its resolver raised)
+        raise BlockUnfound(exc) from exc
+    if block is not None:
+        out.update(block.options(view))
     provider = provider_for(view.description)
     if provider is not None:
         out.update(provider(view))
@@ -136,7 +196,9 @@ def judge(view: BlockView, options: Mapping[str, Option], name: str, raw: int) -
     if option.admits(raw):
         return None
     unit = unit_of(row)
-    shown = f"{display(row, raw)}{' ' + unit if unit and not row.present.labels else ''}"
+    # A row named by its unit (a camera's `fps`) states the unit once, after the values offered.
+    stated = unit and unit != name and not present(row).labels
+    shown = f"{display(row, raw)}{' ' + unit if stated else ''}"
     why = f"; {option.finding}" if option.finding else ""
     return f"{name} {shown} is not offered: {offered(row, option.values, option.span)}{why}"
 
@@ -165,5 +227,5 @@ def nearest(row, option: Optional[Option], raw: int, count: int = 2) -> List[str
     return [f"{row.name}: {display(row, v)}" for v in picks]
 
 
-__all__ = ["BlockView", "Option", "Peer", "Provider", "judge", "nearest", "options_for",
-           "provider_for", "register", "static_options"]
+__all__ = ["BlockUnfound", "BlockView", "Option", "Peer", "Provider", "common_span", "judge", "nearest",
+           "options_for", "provider_for", "register", "static_options"]

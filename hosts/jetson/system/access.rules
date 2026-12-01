@@ -1,0 +1,8 @@
+# aliensense: the camera connectors' buses by name, each the operator's. The
+# cam mux branches are matchable only by adapter name; the i2c-* wildcard
+# absorbs the parent's enumeration number, however many digits it has.
+SUBSYSTEM=="i2c-dev", ATTR{name}=="i2c-*-mux (chan_id 0)", SYMLINK+="i2c-cam0", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="i2c-dev", ATTR{name}=="i2c-*-mux (chan_id 1)", SYMLINK+="i2c-cam1", OWNER="$operator", MODE="0600"
+# The kernel door driver's node and the capture nodes, the operator's.
+SUBSYSTEM=="misc", KERNEL=="nxs-door", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="video4linux", OWNER="$operator", MODE="0600"

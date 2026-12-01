@@ -1,6 +1,6 @@
 # NXS — Click Personality Reference
 
-Applies to: NXS v1.1 · image format 1.1 · `nxs` tool 1.1.x
+Applies to: NXS v1.3 · image format 1.3 · `nxs` tool 1.3.x
 
 | Document set | |
 |---|---|
@@ -8,17 +8,18 @@ Applies to: NXS v1.1 · image format 1.1 · `nxs` tool 1.1.x
 | [Interface Description](nxs-host-interface.md) | transports, register map, commands, procedures |
 | [Integration & Operation Manual](nxs-integration-manual.md) | design-in, host setup, workflows |
 | **Click Personality Reference** (this document) | authoring personalities for unsupported sensors |
-| [Cam Personality Reference](nxs-cam-personalities.md) | describing camera chains for `nxs cam` |
+| [Cam Personality Reference](nxs-cam-personalities.md) | describing camera chains for the camera ports |
 | [MCP Tool Reference](nxs-mcp.md) | operating and configuring through an AI agent |
 | [FAQ](https://aliensense.github.io/nxs-docs/hardware/faq/) | frequently asked questions |
+| [NXS Device Interface](nxs-device-interface.md) | what a device serves at its doors, and how a host drives it |
 | [Glossary](nxs-glossary.md) | one word for each thing |
 | [Technical Specifications](nxs-specifications.md) | capability summary tables |
 
 ## 1. The authoring model
 
-An NXS personality is a Python class that *describes* a sensor: its identification, its configuration registers, its parameters, its sampling loop and its output fields. The `nxs` tool traces the class and compiles it to a bytecode image, which the virtual machine on the unit executes. The personality never runs as Python on the unit. Authoring is therefore datasheet transcription. Register addresses, conversion formulas and timing move from the sensor datasheet into a declarative class.
+An NXS personality is a Python class that *describes* a sensor: its identification, its configuration registers, its parameters, its sampling loop and its output fields. The `nxs` tool traces the class and compiles it to a bytecode image, which the virtual machine on the NXS Pod executes. The personality never runs as Python on the NXS Pod. Authoring is therefore datasheet transcription. Register addresses, conversion formulas and timing move from the sensor datasheet into a declarative class.
 
-The input is a datasheet and the output is a constrained, verifiable artifact, so the primary authoring flow is **AI-assisted**. A coding agent receives the sensor datasheet, and this guide is the specification the agent follows. The specification is the class shape, the DSL contract and the validation gates below. The `nxs-generate-click-personality` skill shipped with the product is the reference implementation of that flow. A personality written by hand against the same contract is supported in the same way. The compiler and the validation contract do not distinguish the two.
+The input is a datasheet and the output is a constrained, verifiable artifact, so the primary authoring flow is **AI-assisted**. A coding agent receives the sensor datasheet, and this guide is the specification the agent follows. The specification is the class shape, the DSL contract and the validation gates below. The `nxs-generate-personality` skill shipped with the product is the reference implementation of that flow. A personality written by hand against the same contract is supported in the same way. The compiler and the validation contract do not distinguish the two.
 
 Whichever path produced the personality, **the validation contract (§3) is the acceptance gate**. A personality is trusted because it passed verification, not because of how it was written. The shipped personalities are generated artifacts, and they are regenerated rather than edited. An author's own personality may be written either way.
 
@@ -27,9 +28,10 @@ The click personalities regenerated from their datasheets by the shipped skill c
 ## 2. A complete personality
 
 ```python
-from nxs import RegisterClickPersonality, Sample
+from nxs.sensor import RegisterClickPersonality, Sample
 
 class MySensor(RegisterClickPersonality):
+    PROBE_STRENGTH = "id"
     WHO_AM_I_REG = 0x0F
     WHO_AM_I_VALUES = [0x6A]
     I2C_ADDRS = [0x6B, 0x6A]
@@ -49,10 +51,10 @@ class MySensor(RegisterClickPersonality):
         assert who in self.WHO_AM_I_VALUES
 
     def configure(self, config):
-        self.declare_param("sample_rate", values=[50, 100, 250, 500],
-                           default=250, unit="Hz")
-        self.declare_param("accel_fs", values=[2, 4, 8, 16],
-                           default=8, unit="g")
+        self.declare_parameter("sample_rate", values=[50, 100, 250, 500],
+                               default=250, unit="Hz")
+        self.declare_parameter("accel_fs", values=[2, 4, 8, 16],
+                               default=8, unit="g")
 
         sample_rate = config.get('sample_rate', 250)
         accel_fs = config.get('accel_fs', 8)
@@ -84,24 +86,30 @@ class MySensor(RegisterClickPersonality):
 Compile and run it exactly like a shipped personality:
 
 ```sh
-nxs upload ./my_sensor.py --param sample_rate=250
-nxs stream --count 5
+nxs run upload ./my_sensor.py --param sample_rate=250
+nxs run view --count 5
 ```
 
 ## 3. The validation contract
 
 Every personality, generated or hand-written, is verified against the device before it is trusted:
 
-1. **Identity.** Declare `WHO_AM_I_REG` + `WHO_AM_I_VALUES` from the datasheet. The compiler auto-emits an identity prologue into the bytecode. The wrong sensor then halts the VM with a mismatch error, which `nxs status` shows, instead of streaming garbage. The assert in `probe()` runs at compile (trace) time against the seeded responses, not on the device. A sensor with no identity register must declare `WHO_AM_I_VALUES = []` with a `WHO_AM_I_SKIP_REASON`.
+1. **Identity.** Declare `WHO_AM_I_REG` + `WHO_AM_I_VALUES` from the datasheet. The compiler auto-emits an identity prologue into the bytecode. The wrong sensor then halts the VM with a mismatch error, which `nxs describe <nxs-pod>` shows, instead of streaming garbage. The assert in `probe()` runs at compile (trace) time against the seeded responses, not on the device. A sensor with no identity register must declare `WHO_AM_I_VALUES = []` with a `WHO_AM_I_SKIP_REASON`.
 
    Values the datasheet lists are normal evidence. A set derived from a fixed-bits claim ("bits n:m vary, the rest read 0") is weak. Silicon ships with "fixed" bits set. Corroborate such a set against a vendor or kernel reference driver. Never include `0x00` or `0xFF` without justification, because they also match empty reads and false-accept a wrong die. On a multi-die package whose primary's product code is factory-variable, put the hard identity on the die with a fixed WHO_AM_I (the companion check).
-2. **Parameters against the datasheet.** Every `declare_param` value set matches a datasheet table (full-scale ranges, ODR dividers, oversampling ratios). Every config-dependent register write carries its `param=` tag, so runtime `set` works without re-upload.
+2. **Parameters against the datasheet.** Every `declare_parameter` value set matches a datasheet table (full-scale ranges, ODR dividers, oversampling ratios). Every config-dependent register write carries its `param=` tag, so runtime `set` works without re-upload.
 3. **Units are canonical and enforced.** Fields whose names infer an SI semantic inherit their canonical unit at compile time. Such names are `accel_*`, `gyro_*`, `mag_*`, `temp`, `pressure`, `angle`, `voltage` and more. The units are `m/s^2`, `rad/s`, `tesla`, `kelvin` and `pascal`, and a conflicting declared unit is a compile error.
 
    The full recognized set, with each name's SI unit and standard subject, is the canonical-units table in §4.4, single-sourced from `constants/field_semantics.yaml`. Temperature is kelvin: fold the datasheet's Celsius zero point into the field's `offset` (+273.15). Fields with no SI semantic must declare a unit (`''` for unitless).
 4. **Independent decode.** Stream from the device. Recompute at least one field by hand from the datasheet formula, raw counts × datasheet sensitivity. Compare the result against the device-served decode. The two derivations must agree. This check catches transposed scales that all other gates miss.
 5. **Physical plausibility.** A stationary accelerometer reads ≈ 9.81 m/s² on one axis. Ambient temperature is ≈ 293–300 K, ambient pressure ≈ 101 kPa, and Earth's magnetic field ≈ 25–65 µT.
 6. **Parameter round-trip.** `set` a full-scale range live. Check that the streamed magnitude stays the same for the same physical stimulus, because the scale retunes with the parameter.
+
+**Probe strength.** A personality declares what its `probe()` can know in `PROBE_STRENGTH`, and the image header carries it ([Interface Description §10.1](nxs-host-interface.md)). An `id` probe asserts a register that names the part, the WHO_AM_I of item 1. A `signature` probe asserts datasheet reset values that no other shipped personality's part shares. A `presence` probe asserts an acknowledge alone. The NXS Pod serves the verdict of the sampling personality's probe in `PROBE` at its NXS Pod door. A pass reads IDENTIFIED, CONSISTENT or ANSWERS by its strength, and a failed assertion reads MISMATCH.
+
+`WHO_AM_I_VALUES`, a companion's `who_am_i_values` and a `poll()` for a value are the probe's register assertions. A stream personality's response match is a handshake and asserts no register value. The compiler refuses a missing strength, an `id` or `signature` probe that asserts no register value, and a `presence` probe that asserts one. `nxs personality check` prints the strength and the values the probe asserts.
+
+`nxs personality check` refuses a `signature` that passes on the part of another shipped personality of the same door, since it then identifies neither part. Every read of the probe holds there: two polls of one register both hold, and the WHO_AM_I values are alternatives of one read. A read is compared at its own device and width, so a companion's register is another device's. A value asserted under a mask is compared on the bits both masks read, and a companion's prints at its address, `0x0F at 0x0C = 0x49`.
 
 ## 4. DSL reference
 
@@ -112,11 +120,11 @@ Every personality, generated or hand-written, is verified against the device bef
 | `RegisterClickPersonality` | register-mapped I²C/SPI (IMUs, magnetometers) | `read`, `write`, `write_modify`, `read_burst`, `xfer` |
 | `I2cCommandClickPersonality` | command-response I²C (barometers) | `send_command`, then `sleep_ms` and `read` as on a `RegisterClickPersonality` |
 | `StreamClickPersonality` | UART streams (GNSS/NMEA) | `write`, `read`, `read_until`, `set_baud` |
-| `CamPersonality` | CSI image sensors on a camera pod (§4.14) | `write`, `write_table`, `poll`, `select`, `sleep_ms` |
+| `CamPersonality` | CSI image sensors on a camera NXS Pod (§4.14) | `write`, `write_table`, `poll`, `select`, `sleep_ms` |
 
 ### 4.2 The facts file (`<personality>.yaml`)
 
-A click personality ships as two files: the Python module (measurement logic) and a sibling facts file carrying its parameter table. The facts file is the machine-readable capability sheet, and the compiler writes it into the image's PARAMS and PRESENTATION records. `nxs describe`, `nxs status` and `nxs tune` read a click personality's rows from its compiled image.
+A click personality ships as two files: the Python module (measurement logic) and a sibling facts file carrying its parameter table. The facts file is the machine-readable capability sheet, and the compiler writes it into the image's `PARAMS` and `PRESENTATION` records. `nxs describe` reads a click personality's parameters from its compiled image, by its type or on the NXS Pod that runs it.
 
 ```yaml
 meta:
@@ -127,37 +135,37 @@ params:
   - {name: accel_fs, type: enum, values: [2, 4, 8, 16], default: 8, unit: g, kind: run}
 ```
 
-`nxs personality check` and the compiler share one loader, which judges the table and names the file. Parameter names are unique, an enum default is one of its values, and a range is `[min, max]` in that order with its default inside it. A list of labels counts the row's values, and an id is a `ParamId` name.
+`nxs personality check` and the compiler share one loader, which judges the table and names the file. Parameter names are unique, an enum default is one of its values, and a range is `[min, max]` in that order with its default inside it. A list of labels counts the parameter's values, and an id is a `ParamId` name.
 
-Three optional keys of an entry say how a host reads the row:
+Three optional keys of an entry say how a host reads the parameter:
 
-- `show` names the unit a value shows in and the power of ten that scales it. A row served in millidecibels shows in decibels with `{unit: dB, exponent: -3}`.
+- `show` names the unit a value shows in and the power of ten that scales it. A parameter served in millidecibels shows in decibels with `{unit: dB, exponent: -3}`.
 - `labels` names each value, an enum's in the order of its values and a range's from its min. A label takes 31 printable ASCII characters at most, and no two are alike.
-- `id` names the row's standard id by its `ParamId` name. A row without one is a custom row the host offers by name.
+- `id` names the parameter's standard id by its `ParamId` name. A parameter without one is a custom parameter the host offers by name.
 
-A row without `show` reads in its own unit at exponent 0.
+A parameter without `show` reads in its own unit at exponent 0.
 
 `configure()` registers the whole table with one call:
 
 ```python
-self.declare_params_from_descriptor()
+self.declare_parameters_from_facts()
 ```
 
-Explicit `declare_param` calls remain valid alongside it for computed cases: a value set derived at configure time, or a parameter gated on the requested trigger. The split changes nothing on the wire. The compiled image is byte-identical to one built from explicit declarations, and the SDK pins that equivalence with image fixtures.
+Explicit `declare_parameter` calls remain valid alongside it for computed cases: a value set derived at configure time, or a parameter gated on the requested trigger. The split changes no byte: the compiled image is byte-identical to one built from explicit declarations, and the SDK pins that equivalence with image fixtures.
 
-### 4.3 `declare_param(name, values, default, param_type="enum", unit="", kind="run", id=0, show=None, labels=None, public=True)`
+### 4.3 `declare_parameter(name, values, default, param_type="enum", unit="", kind="run", id=0, show=None, labels=None, public=True)`
 
-Declares a runtime-settable parameter (name ≤ 15 characters, unit ≤ 6). `param_type="enum"`: `values` is the allowed set, ≤ 16 entries, or ≤ 8 when a value passes 65535. Every value is a whole number from 0 up. `param_type="range"`: `values` is `[min, max]`, validated inclusively on each set. A range parameter must be `kind="apply"`, because a range has no bytecode patch site that a re-run of `configure()` would re-apply. The firmware rejects a range of another kind at load.
+Declares a runtime-settable parameter (name ≤ 15 characters, unit ≤ 6). `param_type="enum"`: `values` is the allowed set of whole numbers from 0 up, ≤ 16 entries. Nine or more where a value passes 65535 ride a `ROW_VALUES` record. `param_type="range"`: `values` is `[min, max]`, validated inclusively on each set. A range parameter must be `kind="apply"`, because a range has no bytecode patch site that a re-run of `configure()` would re-apply. The firmware rejects a range of another kind at load.
 
-Three keyword arguments say how a host reads the row, the arguments the facts file's keys set (§4.2). `id` is the row's standard id by its number in the registry, `0`, a custom row, when absent ([Interface Description §4.5](nxs-host-interface.md)). An id names one row of the image, and `8`, `STREAM`, is the compiler's own. `show=Show(unit, exponent)` names the unit a value shows in, 6 printable ASCII characters at most, and its power of ten, from -128 to 127. `labels` names each value under the facts file's rules. The compiler names the values of the rows it adds: `bus` by its buses, `reset_active` as `low` and `high`, and `stream` as `off` and `on`.
+Three keyword arguments say how a host reads the parameter, the arguments the facts file's keys set (§4.2). `id` is the parameter's standard id by its number in the registry, `0`, a custom parameter, when absent ([Interface Description §4.5](nxs-host-interface.md)). An id names one parameter of the image, and `8`, `STREAM`, is the compiler's own. `show=Show(unit, exponent)` names the unit a value shows in, 6 printable ASCII characters at most, and its power of ten, from -128 to 127. `labels` names each value under the facts file's rules. The compiler names the values of the parameters it adds: `bus` by its buses, `reset_active` as `low` and `high`, and `stream` as `off` and `on`.
 
-`public` concerns a hub or a host program alone. Every parameter of a click personality is a row of its PARAMS record. A hub program's parameter is a run parameter its walks stage, and `public=True` makes it a row the graph sets by name. A hub or host program declares a row that no phase reads with `declare_row()`, which takes the same arguments but `public` ([Cam Personality Reference §2.1](nxs-cam-personalities.md)).
+`public` concerns an NXS Hub personality or a host program alone. Every parameter of a click personality is a row of its `PARAMS` record. An NXS Hub personality's parameter is a run parameter its schedules stage, and `public=True` gives it a row the graph sets by name. Such a program also declares a parameter that no entry reads, which the declaration sets and the schedule stages into the run parameters ([Cam Personality Reference §2.1](nxs-cam-personalities.md)).
 
-Both shapes are validated at compile time, the declared default and any config override included, and are runtime-settable via `nxs set`. `kind="run"` re-runs `configure()` on set, which is correct for sensor config registers. `kind="apply"` applies without a restart, for values a running consumer reads continuously. Every parameter is visible to hosts with its allowed set or bounds and default (`nxs caps`, `GetParamInfo`).
+Both shapes are validated at compile time, the declared default and any config override included, and are runtime-settable via `nxs <nxs-pod> set`. `kind="run"` re-runs `configure()` on set, which is correct for sensor config registers. `kind="apply"` applies without a restart, for values a running consumer reads continuously. Every parameter is visible to hosts with its allowed set or bounds and default (`nxs describe <nxs-pod>`, `GetParamInfo`).
 
-A personality declares up to 16 parameters, counting those the compiler adds: `bus` on a register personality, `reset_active`, the two of `drive_pwm` and `stream`. The `stream` row closes every click's table: id 8 `STREAM` of kind GATE, `0` standby and `1` sampling, default `0`. Every click image carries its parameters as the PARAMS record, one 64-byte row each, in declaration order ([Interface Description §4.5](nxs-host-interface.md)). A row holds the name, the unit, the standard id, the kind, the values or the range, and the default. A declared row carries the id it names, 0 for a custom row, and kind RUN or APPLY. A range row's step is 1.
+A personality declares up to 16 parameters, counting those the compiler adds: `bus` on a register personality, `reset_active`, the two of `drive_pwm` and `stream`. The `stream` parameter closes every click's table: id 8 `STREAM` of kind GATE, `0` standby and `1` sampling, default `0`. Every click image carries its parameters as the `PARAMS` record, one 64-byte row each, in declaration order ([Interface Description §4.5](nxs-host-interface.md)). A row holds the name, the unit, the standard id, the kind, the values or the range, and the default. A declared row carries the id it names, 0 for a custom row, and kind RUN or APPLY. A range row's step is 1.
 
-The PRESENTATION record beside the rows holds an entry per row: the unit a value shows in, the exponent and the value names ([Interface Description §10.1](nxs-host-interface.md)). The unit door serves the same rows with their values and ranges ([Interface Description §6.4](nxs-host-interface.md)).
+The PRESENTATION record beside the rows holds an entry per row: the unit a value shows in, the exponent and the value names ([Interface Description §10.1](nxs-host-interface.md)). The NXS Pod door serves the same rows with their values and ranges ([Interface Description §6.4](nxs-host-interface.md)).
 
 `nxs personality records <path>` prints the records, each row on a line of its own. For the personality of §2:
 
@@ -166,7 +174,7 @@ nxs personality records ./my_sensor.py
 ```
 
 ```
-my_sensor: 5 records, 609 B trailer
+my_sensor: probe id, 5 records, 609 B trailer
   IDENTITY (6)  64 B at 4..68
   PARAMS (13)  256 B at 71..327
     0 sample_rate CUSTOM RUN {50, 100, 250, 500} Hz, default 250
@@ -186,11 +194,11 @@ my_sensor: 5 records, 609 B trailer
     0 out CLICK OUTPUT
 ```
 
-The IDENTITY head names the personality at the first address it answers on. The OUTPUTS rows are the output fields of §4.4. The PORTS row is the board's one output, `out`, a click port that a unit's `click` socket takes ([Interface Description §10.1](nxs-host-interface.md)).
+The IDENTITY head names the personality at the first address it answers on. The OUTPUTS rows are the output fields of §4.4. The PORTS row is the board's one output, `mikrobus`, a click port that an NXS Pod's `mikrobus` socket takes ([Interface Description §10.1](nxs-host-interface.md)).
 
-The compiler enforces the parameter contract, so a `set` is never a silent no-op. A param is declared before its `param=` tag, and the tagged value is in the declared set. A param patches at most `MAX_PATCH_SITES` bytecode sites, and a setting written to two registers owns two. A direct `write` still binds one register to one param, but read-modify-write sites do not clobber and may share.
+The compiler enforces the parameter contract, so a `set` is never a silent no-op. A parameter is declared before its `param=` tag, and the tagged value is in the declared set. A parameter patches at most `MAX_PATCH_SITES` bytecode sites, and a parameter written to two registers owns two. A direct `write` still binds one register to one parameter, but read-modify-write sites do not clobber and may share.
 
-The set of patch sites must not change between values. A `run` enum that patches no bytecode is rejected. So is an `apply` param that no runtime consumer reads. The runtime consumers are the PWM pair, an output `scale_param`, and the unit for a row whose id it reads, `MOUNT_ORIENTATION`. Patch width follows the write: one byte for `write`, four for `set_baud` and a `write_modify` field, `n` for `stage(size=n)`. Every value must fit it.
+The set of patch sites must not change between values. A `run` enum that patches no bytecode is rejected. So is an `apply` parameter that no runtime consumer reads. The runtime consumers are the PWM pair, an output `scale_param`, and the NXS Pod for a parameter whose id it reads, `MOUNT_ORIENTATION`. Patch width follows the write: one byte for `write`, four for `set_baud` and a `write_modify` field, `n` for `stage(size=n)`. Every value must fit it.
 
 Filter bandwidth is a runtime parameter whenever the part has one. Declare the values as physical cutoff frequencies in Hz (never register codes), map each to its code in a lookup table, and tag the write. Codes that change the internal base rate the rate divider divides are excluded. Such a code re-times every declared `sample_rate` value rather than selecting a filter.
 
@@ -211,11 +219,11 @@ Each field: `{'name', 'scale', 'offset'?, 'unit'?, 'type'?, 'byte_order'?, 'scal
 
 Omit `unit` for these fields: the compiler inherits the canonical unit and rejects a conflicting declaration. Matching is by exact name, case-insensitive, after alias folding. The full semantic names (`temperature`, `frequency`, `mass`, `distance`, `flow`) infer the same semantics as their table entries. So do the aliases `temp`, `freq`, `weight`, `range` and `flow_rate`. Names outside that set are *generic*: they stream with full self-description (name, type, scale/offset, declared unit) but claim no standard subject. `scale_param` names a declared parameter whose live value multiplies the base `scale` on-device, the idiom for runtime-tunable full-scale ranges.
 
-The same semantics select per-unit calibration. Fields carrying the `accel_*`, `gyro_*`, and `mag_*` semantics form the three calibration vector buckets. The `angle` semantic carries the encoder zero-offset ([Interface Description §6.9](nxs-host-interface.md)). Declaring the semantic is the entire opt-in. The correction applies in the SI tier, so the personality's sample layout, scales, and raw stream are untouched.
+The same semantics select per NXS Pod calibration. Fields carrying the `accel_*`, `gyro_*`, and `mag_*` semantics form the three calibration vector buckets. The `angle` semantic carries the encoder zero-offset ([Interface Description §6.9](nxs-host-interface.md)). Declaring the semantic is the entire opt-in. The correction applies in the SI tier, so the personality's sample layout, scales, and raw stream are untouched.
 
 Every click image carries its output fields as the OUTPUTS record, one 64-byte row each in declaration order ([Interface Description §6.6](nxs-host-interface.md)). A row holds the name, the unit, the semantic, the type, the count, the position, the scale and the offset. A field with a `scale_param` carries its scale at the parameter's compiled value. A field's unit takes 6 characters at most, the row's `UNIT`.
 
-Fields are packed sequentially by default. `'at': N` places a field at an explicit byte position within the sample. That is the binary-record idiom, where fields map onto scattered offsets inside a captured frame and the gaps (headers, reserved bytes, checksums) carry no fields. Explicit placement is all-or-none per personality. Overlapping fields, a field past the sample buffer, or more fields than the descriptor table holds are compile errors. Every descriptor carries its resolved byte position on the wire, so hosts decode each field at its declared offset rather than accumulating widths.
+Fields are packed sequentially by default. `'at': N` places a field at an explicit byte position within the sample. That is the binary-record idiom, where fields map onto scattered offsets inside a captured frame and the gaps (headers, reserved bytes, checksums) carry no fields. Explicit placement is all-or-none per personality. Overlapping fields, a field past the sample buffer, or more fields than the descriptor table holds are compile errors. Every descriptor carries its resolved byte position in the sample, so hosts decode each field at its declared offset rather than accumulating widths.
 
 ### 4.5 `@measure_loop(trigger=...)`
 
@@ -223,21 +231,21 @@ Fields are packed sequentially by default. `'at': N` places a field at an explic
 
 Hardcoded `poll` is for parts with no such pin and for bus-paced protocols (UART streams, command-response conversions). On a poll-paced personality a declared `sample_rate` with no rate register patches the loop's sleep interval, so `set sample_rate` retunes the cadence with no register write.
 
-A **fixed-sync part** (data-ready at a fixed hardware rate, no divider register) additionally declares `drdy_base_hz=<sync Hz>` on the decorator. The compiled drdy loop then paces by dividing the sync at the source. The unit counts hardware edges in the interrupt and wakes the loop every `base/rate`-th edge. The delivered spacing is therefore exact against the sensor's own clock, even while a read burst spans many edges. Every declared `sample_rate` value must divide the base exactly (compile error otherwise). The same declaration paces poll mode via the sleep interval: one parameter, both modes.
+A **fixed-sync part** (data-ready at a fixed hardware rate, no divider register) additionally declares `drdy_base_hz=<sync Hz>` on the decorator. The compiled drdy loop then paces by dividing the sync at the source. The NXS Pod counts hardware edges in the interrupt and wakes the loop every `base/rate`-th edge. The delivered spacing is therefore exact against the sensor's own clock, even while a read burst spans many edges. Every declared `sample_rate` value must divide the base exactly (compile error otherwise). The same declaration paces poll mode via the sleep interval: one parameter, both modes.
 
 The body reads raw bytes and returns them, or `Sample(field=value)` for computed values, where on-device compensation runs in 64-bit fixed point. Returning `None` skips the tick.
 
 The body executes on-device. `configure()`, by contrast, is traced at compile time against mock reads, so a value read in `configure()` is a placeholder. A runtime conditional on it is rejected and belongs here in `measure()`. A register read-modify-write is `write_modify` (§4.8), whose read happens on-device at load.
 
-The body compiles to VM bytecode and resolves integer **literals** (write registers/masks as hex with a naming comment) and **UPPER_CASE class-level integer constants**. `self.CMD_X` is the home for computed wire words. Any other `self.*` value is rejected, except `configure()`-bound coefficients.
+The body compiles to VM bytecode and resolves integer **literals** (write registers/masks as hex with a naming comment) and **UPPER_CASE class-level integer constants**. `self.CMD_X` is the home for computed command words. Any other `self.*` value is rejected, except `configure()`-bound coefficients.
 
 Reads come in two shapes. `read_burst(reg, count[, into=off])` *places* bytes in the sample buffer at `into` (default 0). A second bank takes a distinct `into=`, and an overlap is a compile error. `read(reg, width[, signed=, endian=])` returns a *value* into a register: unsigned big-endian by default, `signed=True` for signed fields and `endian="little"` for little-endian parts. Value-reads stage off the sample buffer, so they never corrupt placed data. `sleep_ms(n)` and `sleep_us(n)` pace conversions and inter-word gaps.
 
 Control flow supports `if`/`elif`/`else` and the integer comparisons `== != < > <= >=`. Loops and function calls other than the `self.*` verbs are rejected at compile time.
 
-A personality whose protocols need *different framing bytecode*, which a runtime parameter cannot patch, declares one measure loop per protocol. Each loop is tagged `when=("<config key>", <value>)`, with exactly one marked `default=True`. `compile(config)` picks the variant the config names. An unknown value, mixed tagged/untagged loops, or a missing default are compile errors. `configure()` branches on the same key in plain Python, and the key is a compile-time configuration, not a runtime parameter. Switching protocols means uploading the other configuration, or storing both in personality-store slots and cycling.
+A personality whose protocols need *different framing bytecode*, which a runtime parameter cannot patch, declares one measure loop per protocol. Each loop is tagged `when=("<config key>", <value>)`, with exactly one marked `default=True`. `compile(config)` picks the variant the config names. An unknown value, mixed tagged/untagged loops, or a missing default are compile errors. `configure()` branches on the same key in plain Python, and the key is a compile-time configuration, not a runtime parameter. Switching protocols means uploading the other configuration, since the NXS Pod's `CLICK` socket keeps one image.
 
-**Acquisition timestamps.** Samples are stamped with their acquisition instant automatically. A drdy loop stamps the delivered data-ready edge, and a pass nothing armed stamps its commit instant. One verb arms the bound for data that predates its delivery. `stamp_frame()`, placed at a stream loop's frame-sync point, stamps the RX backlog's first-byte arrival. That arrival equals the frame's own first byte only while the loop drains and stamps every pass.
+**Acquisition timestamps.** Samples are stamped with their acquisition instant automatically. A drdy loop stamps the delivered data-ready edge, and a pass nothing armed stamps its commit instant. One DSL verb arms the bound for data that predates its delivery. `stamp_frame()`, placed at a stream loop's frame-sync point, stamps the RX backlog's first-byte arrival. That arrival equals the frame's own first byte only while the loop drains and stamps every pass.
 
 ### 4.6 Data path: one burst per sample
 
@@ -248,29 +256,29 @@ t_pass ≈ 9 × (N + 8) / f_i2c      # status gate + addressing + N-byte burst
 t_pass ≈ 8 × (N + 4) / f_spi      # the same pass over SPI
 ```
 
-`N` is the sample size in bytes. Add about 200 µs per bus transaction for the unit's own overhead, and the full length of every staging sleep. Compare the pass with the sample period.
+`N` is the sample size in bytes. Add about 200 µs per bus transaction for the NXS Pod's own overhead, and the full length of every staging sleep. Compare the pass with the sample period.
 
-Some parts hold one coherent output set while a burst is on the wire (shadowed or latched output registers, block data update). Such a part reads a whole sample at any phase, and the pass has the full period: `t_pass ≤ period`. A part that rewrites its outputs under the burst needs 3× headroom: `t_pass ≤ period/3`. A declared rate that misses its bound on a declared bus is removed from the `sample_rate` values. Poll-paced parts run the same check with conversion sleeps included and no 3× headroom.
+Some parts hold one coherent output set while a burst is on the bus (shadowed or latched output registers, block data update). Such a part reads a whole sample at any phase, and the pass has the full period: `t_pass ≤ period`. A part that rewrites its outputs under the burst needs 3× headroom: `t_pass ≤ period/3`. A declared rate that misses its bound on a declared bus is removed from the `sample_rate` values. Poll-paced parts run the same check with conversion sleeps included and no 3× headroom.
 
-Worked: a status read and a 14-byte sample on the socket's I²C bus, 330 kHz on the wire, take about 1.0 ms. A part with a coherent output set holds 1000 Hz. A part without one stops at 250 Hz.
+Worked: a status read and a 14-byte sample on the socket's I²C bus at 330 kHz take about 1.0 ms. A part with a coherent output set holds 1000 Hz. A part without one stops at 250 Hz.
 
 The on-chip FIFO stays disabled. A measure body is one fixed burst per wake, so it can neither drain a backlog nor filter a batch. Read one frame at a time, a FIFO adds bus transactions to every pass. A frame it queues behind a late pass is published under a later edge's stamp.
 
-The runner re-executes a measure op whose bus transaction was refused, after a bus check and a short back-off. Measure-section ops must therefore be safe to repeat. The samples inside the back-off are lost, and the unit counts them (`io_err_count`, `drdy_coalesced_count`, Interface Description §12.1).
+The runner re-executes a measure op whose bus transaction was refused, after a bus check and a short back-off. Measure-section ops must therefore be safe to repeat. The samples inside the back-off are lost, and the NXS Pod counts them (`io_err_count`, `drdy_coalesced_count`, Interface Description §13.1).
 
 **Binary-record streams.** A UART part that emits framed binary records publishes *typed fields at their record offsets* instead of a string blob. Such a record is sync bytes, a fixed header, little-endian payload fields and a trailing Fletcher checksum. The fields then carry SI semantics and project onto the standard subjects. The shape: sync with `read_until`, which consumes the sync bytes so the record lands at offset 0. Capture the fixed-length record with `read_n`. Gate the header with `match(...)`, the mismatch count of the leading bytes against constants.
 
 Verify the checksum with `verify_checksum(ChecksumFletcher(), start_off, length, ck_off)`, the RX counterpart of `compute_checksum`. It compares the recomputed bytes against the received ones at `ck_off`. Then commit the fixed-length record with `store_sample()`, which publishes the declared `set_sample_size`. A variable-length record read with `read_until` commits with `store_sample_n()` instead. Both gates return a count usable in `if`, and a nonzero means drop the record and resync on the next pass.
 
 ```python
-from nxs import StreamClickPersonality, ClickPersonality
-from nxs.compiler import ChecksumFletcher
+from nxs.sensor import ChecksumFletcher, ClickPersonality, StreamClickPersonality
 
 
 class BinaryRecSensor(StreamClickPersonality):
     """Fictional framed-binary protocol: sync A5 5A, 4-byte header
     (class 0x02, id 0x11, len 24 LE), 24-byte payload, 2-byte
     Fletcher checksum — 30 bytes buffered per record."""
+    PROBE_STRENGTH = "presence"
 
     def configure(self, config):
         self.set_baud(115200)
@@ -297,12 +305,12 @@ class BinaryRecSensor(StreamClickPersonality):
 
 ### 4.7 Literal SPI words: `xfer(word, width=2)`
 
-Some SPI parts place *computed* bits inside the command word itself, and a parity bit over rw+address is the classic case. Their words therefore do not decompose into `FRAME` fields. Every such word is a compile-time constant. Compute it with plain Python at class definition time, store it as an UPPER_CASE class constant, and clock it verbatim with `x = self.xfer(word)`. The word's bytes go on the wire MSB-first with one chip-select assertion per word. The response loads unsigned MSB-first at the full `width` (1, 2, or 4 bytes, default 2).
+Some SPI parts place *computed* bits inside the command word itself, and a parity bit over rw+address is the classic case. Their words therefore do not decompose into `FRAME` fields. Every such word is a compile-time constant. Compute it with plain Python at class definition time, store it as an UPPER_CASE class constant, and clock it verbatim with `x = self.xfer(word)`. The word's bytes go on the bus MSB-first with one chip-select assertion per word. The response loads unsigned MSB-first at the full `width` (1, 2, or 4 bytes, default 2).
 
 In statement position the response is discarded. That is the pipeline-priming idiom for parts whose response to word N arrives during word N+1. `xfer` requires `BUSES = ('spi',)`. Response checks are ordinary `measure()` arithmetic: parity folds as two-statement shift/xor steps, error flags as masked gates, each violation dropping the sample with `return None`.
 
 ```python
-from nxs import RegisterClickPersonality, Sample, SpiProfile
+from nxs.sensor import RegisterClickPersonality, Sample, SpiProfile
 
 
 def _read_word(addr):
@@ -313,6 +321,7 @@ def _read_word(addr):
 
 
 class ParityEncoder(RegisterClickPersonality):
+    PROBE_STRENGTH = "presence"
     BUSES = ('spi',)
     PINS = {}
     SPI_PROFILE = SpiProfile(max_hz=10_000_000, mode=1)
@@ -322,8 +331,8 @@ class ParityEncoder(RegisterClickPersonality):
     CMD_POSITION = _read_word(0x3FFF)
 
     def configure(self, config):
-        self.declare_param("sample_rate", values=[10, 50, 100, 250],
-                           default=100, unit="Hz")
+        self.declare_parameter("sample_rate", values=[10, 50, 100, 250],
+                               default=100, unit="Hz")
         self.set_output([
             # 14-bit angle: the scale divisor is the count space
             # (2^14 = 16384), never the maximum code (16383).
@@ -360,7 +369,7 @@ Cross-check every computed word against the datasheet's worked examples with a m
 
 ### 4.8 On-device read-modify-write: `write_modify(reg, set_bits=…, clear_bits=…, param=…)`
 
-Some registers carry undocumented factory state in their reserved bits, and their datasheets mandate "read the whole register first, change the desired bits only". A traced `configure()` read cannot satisfy that, because it is a compile-time mock. Hardcoding a full-register value zeroes bits the datasheet never documented. `write_modify` performs the read-modify-write **on-device at load**. It reads `reg` through the personality's `FRAME`, clears `clear_bits`, sets `set_bits`, and writes the result back with the frame CRC recomputed at runtime. The modified value never exists in the compiled image, so no unit's factory bits are baked into another's configuration.
+Some registers carry undocumented factory state in their reserved bits, and their datasheets mandate "read the whole register first, change the desired bits only". A traced `configure()` read cannot satisfy that, because it is a compile-time mock. Hardcoding a full-register value zeroes bits the datasheet never documented. `write_modify` performs the read-modify-write **on-device at load**. It reads `reg` through the personality's `FRAME`, clears `clear_bits`, sets `set_bits`, and writes the result back with the frame CRC recomputed at runtime. The modified value never exists in the compiled image, so no NXS Pod's factory bits are baked into another's configuration.
 
 ```python
 self.write(0x19, 0x0055)                     # fixed unlock word — plain write
@@ -371,21 +380,22 @@ self.write_modify(0x14, set_bits=code, clear_bits=0b111,   # runtime-tunable fie
 
 Available in `probe()`/`configure()` on personalities with a `FRAME` whose trailing 8-bit CRC covers all preceding fields (both `standard` and `input-lsb` feedback). A call with neither `set_bits` nor `clear_bits` is rejected.
 
-A `param=` tag makes the RMW field runtime-tunable: the OR `set_bits` immediate becomes a bytecode rewrite site. `nxs set` rewrites it and reloads, re-running the RMW with the reserved bits read fresh. Pass `clear_bits` as the **whole field mask**, the same for every value, so only the OR immediate varies (a single stable site). The compiler rejects `set_bits` outside `clear_bits`. A field split across two registers tags each `write_modify` with the same param and owns two sites. Without `param=`, `set_bits` and `clear_bits` must be disjoint.
+A `param=` tag makes the RMW field runtime-tunable: the OR `set_bits` immediate becomes a bytecode rewrite site. `nxs <nxs-pod> set` rewrites it and reloads, re-running the RMW with the reserved bits read fresh. Pass `clear_bits` as the **whole field mask**, the same for every value, so only the OR immediate varies (a single stable site). The compiler rejects `set_bits` outside `clear_bits`. A field split across two registers tags each `write_modify` with the same parameter and owns two sites. Without `param=`, `set_bits` and `clear_bits` must be disjoint.
 
 ### 4.9 Companion I²C devices: `I2C_COMPANIONS` + `dev=`
 
-A multi-die package exposes two independent I²C targets on one bus: a primary die (strap-scanned via `I2C_ADDRS`) plus a companion die at a fixed address. Their register maps often overlap by number. Address topology assigns the roles. The strap-selectable die is the primary, and only the primary is scanned. The fixed-address die is the companion, and a companion has exactly one fixed address. That holds regardless of which die carries the stronger identity register.
+A multi-die package exposes two independent I²C targets on one bus: a primary die (strap-scanned via `I2C_ADDRS`) plus a companion die at a fixed address. Their register maps often overlap by number. The address layout assigns the roles. The strap-selectable die is the primary, and only the primary is scanned. The fixed-address die is the companion, and a companion has exactly one fixed address. That holds regardless of which die carries the stronger identity register.
 
 One package is one personality. The companion is declared class-level and reached per access with the `dev=` keyword on `read`/`write`/`read_burst`, in `probe()`, `configure()`, and `measure()`. Each access is bracketed: the compiled program retargets to the companion, performs the access, and restores the primary. The bus therefore always rests at the primary. Every companion carries its own identity anchor, checked at probe time with a distinct error code (`0xC1`, the primary's is `0xC0`), or a documented `who_am_i_skip_reason`.
 
 Requires `BUSES = ('i2c',)`. A `param=`-tagged write is keyed per die, so register numbers may overlap across dies.
 
 ```python
-from nxs import RegisterClickPersonality, Sample
+from nxs.sensor import RegisterClickPersonality, Sample
 
 
 class TwoDieCombo(RegisterClickPersonality):
+    PROBE_STRENGTH = "id"
     BUSES = ('i2c',)
     I2C_ADDRS = [0x30, 0x31]
     WHO_AM_I_REG = 0x00
@@ -420,11 +430,11 @@ class TwoDieCombo(RegisterClickPersonality):
 
 ### 4.10 `read_analog(ch)` and `drive_pwm(freq, duty)`
 
-`read_analog(ch)` samples the mikroBUS AN pad and returns the raw ADC count (u16), usable in expressions. Publish it through a named output field, `return Sample(voltage=raw)`, not a positional `Sample(raw)`. Unlike `read_burst`, `read_analog` stages its bytes off the sample buffer, so a positional commit ships empty bytes. `drive_pwm(freq=..., duty=...)`, called in `configure()`, drives the mikroBUS PWM pad and declares two `apply` range parameters, `pwm_freq` at 500–25000 Hz and `pwm_duty` at 0–100 %. They are retunable at runtime via `nxs set` with no restart. The arguments are the initial drive applied when the personality loads.
+`read_analog(ch)` samples the mikroBUS AN pad and returns the raw ADC count (u16), usable in expressions. Publish it through a named output field, `return Sample(voltage=raw)`, not a positional `Sample(raw)`. Unlike `read_burst`, `read_analog` stages its bytes off the sample buffer, so a positional commit ships empty bytes. `drive_pwm(freq=..., duty=...)`, called in `configure()`, drives the mikroBUS PWM pad and declares two `apply` range parameters, `pwm_freq` at 500–25000 Hz and `pwm_duty` at 0–100 %. They are retunable at runtime via `nxs <nxs-pod> set` with no restart. The arguments are the initial drive applied when the personality loads.
 
 ### 4.11 Communication profiles and reset
 
-A personality may declare up to 3 communication profiles, for example an I²C profile and an SPI profile with its framing. The unit picks the profile matching the wired bus at upload: one personality, either bus, no recompile. `RESET_ACTIVE = "high" | "low"` declares the sensor's reset polarity, and the unit pulses the mikroBUS RST line accordingly at bind.
+A personality may declare up to 3 communication profiles, for example an I²C profile and an SPI profile with its framing. The NXS Pod picks the profile matching the connected bus at upload: one personality, either bus, no recompile. `RESET_ACTIVE = "high" | "low"` declares the sensor's reset polarity, and the NXS Pod pulses the mikroBUS RST line accordingly at bind.
 
 A `FRAME` may declare the protocol's integrity fields: an in-frame CRC (`crc=`, both `standard` and `input-lsb` feedback styles) and/or a return-status field (`status_ok=(field, ok_value)`). Every harvested measure response is then verified on-device. The CRC is recomputed and compared against the received byte, and the status field is mask-compared against the ok value. A mismatching frame (corruption, or an unprepared response) drops that tick instead of publishing. Sustained failure produces no samples and surfaces through the sample watchdog as a VM error.
 
@@ -435,15 +445,15 @@ Declare every integrity field the datasheet defines. The covered window, the CRC
 The compiler enforces these limits with named errors:
 
 - bytecode ≤ 4096 bytes
-- serialized image ≤ 6144 bytes (header + metadata + bytecode, aggregate)
-- descriptor trailer ≤ 4096 bytes
+- serialized image ≤ 8192 bytes (header + metadata + bytecode, aggregate)
+- descriptor trailer ≤ 8192 bytes
 - ≤ 16 output fields
 - sample ≤ 128 bytes (≤ 124 when the loop also uses a value-read, which stages in the last 4 bytes)
 - class, parameter, output and port names ≤ 15 characters, a parameter unit and an output unit ≤ 6
 - parameter units ≤ 6 bytes
 - ≤ 16 parameters, counting those the compiler adds, the `stream` row among them
 - ≤ 16 ports
-- ≤ 16 values per parameter, ≤ 8 when a value passes 65535
+- ≤ 16 values per parameter. Nine or more where a value passes 65535 ride a `ROW_VALUES` record
 - a value label ≤ 31 characters, a `show` unit ≤ 6
 - ≤ 2 patch sites per parameter
 - ≤ 3 profiles
@@ -453,9 +463,9 @@ One interface constraint sits outside the compiler. A sample above 110 bytes is 
 
 ### 4.13 Sensor-class conventions
 
-Parameter names are canonical across personalities, so hosts script one vocabulary. Rate is `sample_rate`. On a UART stream personality, whose poll cadence is personality-pinned, the receiver's own epoch rate is `rate`. Full-scale is `accel_fs` / `gyro_fs` / `mag_fs`. Filter bandwidth is `accel_bw` / `gyro_bw`, or `filter_hz` for a single joint knob. A magnetometer's independent rate and resolution are `mag_odr` / `mag_res`.
+Parameter names are canonical across personalities, so hosts script one vocabulary. Rate is `sample_rate`. On a UART stream personality, whose poll cadence is personality-pinned, the receiver's own epoch rate is `rate`. Full-scale is `accel_fs` / `gyro_fs` / `mag_fs`. Filter bandwidth is `accel_bw` / `gyro_bw`, or `filter_hz` for a single joint parameter. A magnetometer's independent rate and resolution are `mag_odr` / `mag_res`.
 
-A sensor whose outputs ride its frame declares the `orientation` row as its facts file's last entry. Accelerometers, gyroscopes and magnetometers are such sensors. The row names the mount rotation of the sensor's frame, a range of the 24 rotation codes of [Interface Description §6.9](nxs-host-interface.md). Its values are applied in place, it carries the id `MOUNT_ORIENTATION`, and its labels are the codes' names in code order. The unit reads the row by its id and composes its value onto the calibration, so `nxs set orientation ROLL_90` turns the frame live. No other personality declares it:
+A sensor whose outputs ride its frame declares the `orientation` parameter as its facts file's last entry. Accelerometers, gyroscopes and magnetometers are such sensors. The parameter names the mount rotation of the sensor's frame, a range of the 24 rotation codes of [Interface Description §6.9](nxs-host-interface.md). Its values are applied in place, it carries the id `MOUNT_ORIENTATION`, and its labels are the codes' names in code order. The NXS Pod reads the parameter by its id and composes its value onto the calibration, so `nxs <nxs-pod> set orientation=ROLL_90` turns the frame live. No other personality declares it:
 
 ```yaml
   - name: orientation
@@ -481,10 +491,10 @@ A barometer publishes `pressure` in pascal and its compensation `temperature` in
 
 ### 4.14 Cam personalities
 
-A cam personality compiles the same way, from its `.py`, its `.yaml` and its register tables, into an image of kind CAMERA ([Interface Description §10.1](nxs-host-interface.md)). The unit runs it on the pod-side bus for every commit of its rows and halts, while the click personality keeps running ([Interface Description §6.11](nxs-host-interface.md)). The YAML is the digitized datasheet. It holds the identity and I²C address, the register and value widths, the register vocabulary, and the modes with their geometry and timing. It also holds the law family (`sony_imx`, `native`, or `generic` for a table-only part) with its parameters, and the capture facts the device tree needs. The Python file is the behaviour, on a fictional part:
+A cam personality compiles the same way, from its `.py`, its `.yaml` and its register tables, into an image whose execution model is `ENTRIES` ([Interface Description §10.1](nxs-host-interface.md)). The NXS Pod runs it on the NXS Pod side bus per commit of its rows and halts, while the click personality keeps running ([Interface Description §6.11](nxs-host-interface.md)). The YAML is the digitized datasheet. It holds the identity and I²C address, the register and value widths, the register vocabulary, and the modes with their geometry and timing. It also holds the law family (`sony_imx`, `native`, or `generic` for a table-only part) with its parameters, and the capture facts the device tree needs. The Python file is the behaviour, on a fictional part:
 
 ```python
-from nxs import CamPersonality, I2cProfile
+from nxs.camera import CamPersonality, I2cProfile
 
 INIT = [(0x0100, 0x0000), (0x0101, 0x0010), (0x0102, 0x0003)]
 MODE_720P = [(0x0200, 0x0500), (0x0201, 0x02D0), (0x0202, 0x0640)]
@@ -492,6 +502,7 @@ MODE_1080P = [(0x0200, 0x0780), (0x0201, 0x0438), (0x0202, 0x08CA)]
 
 
 class Wide16(CamPersonality):
+    PROBE_STRENGTH = "id"
     I2C_ADDRS = [0x36]
     I2C_PROFILE = I2cProfile(addr_bytes=2, data_width=2, byte_order="big")
     TICKS_PER_US = 37
@@ -500,10 +511,10 @@ class Wide16(CamPersonality):
         self.poll(0x0000, 0xFFFF, 0x1616, timeout_ms=200, poll_ms=10)
 
     def configure(self, config):
-        self.declare_param("mode", values=[0, 1], default=0)      # 720p, 1080p
-        self.declare_param("trigger", values=[0, 1], default=0)   # freerun, fast
-        self.declare_param("line_time", values=[9000, 40000], default=9805,
-                           param_type="range", unit="ns", kind="apply")
+        self.declare_parameter("mode", values=[0, 1], default=0)      # 720p, 1080p
+        self.declare_parameter("trigger", values=[0, 1], default=0)   # freerun, fast
+        self.declare_parameter("line_time", values=[9000, 40000], default=9805,
+                               param_type="range", unit="ns", kind="apply")
         self.write_table(INIT)
         self.select("mode", {
             0: lambda: self.write_table(MODE_720P),
@@ -522,7 +533,7 @@ class Wide16(CamPersonality):
 
 `select_grouped()` takes groups of values (`{frozenset({a, b}): block, …}`) and emits each block once, every value of a group jumping into it. That is the shape of an action that shares a tail with the whole program. It is also the shape of a dispatch whose register is free again inside its blocks, so nested dispatches cost the blocks nothing.
 
-A value the program computes from a staged parameter is a run value. `param()` reads it, `write_wide()` writes a result to a register and `store_param()` records what the run achieved. Parameter values are integers on the wire. The descriptor trailer the compiler writes from the YAML maps each mode's name to its value, and the tool stages by name from it ([Interface Description §6.11](nxs-host-interface.md)). There is no measure loop, and configure ends in `HALT`.
+A value the program computes from a staged parameter is a run value. `param()` reads it, `write_wide()` writes a result to a register and `store_param()` records what the run achieved. Parameter values travel as integers. The descriptor trailer the compiler writes from the YAML maps each mode's name to its value, and the tool stages by name from it ([Interface Description §6.11](nxs-host-interface.md)). There is no measure loop, and configure ends in `HALT`.
 
 - `poll(reg, mask, value, timeout_ms, poll_ms=20, ne=False, soft=False, dev=None)`: read until the masked value matches (with `ne`, until it differs) or the deadline passes. A NAK counts as not yet. A timeout faults the run, or with `soft` sets the run's soft-miss flag and continues. `dev` polls a declared companion.
 - `check(reg, value, mask=0xFF, dev=None)`: one read of a byte register, faulting the run with `MISMATCH` unless the masked value matches. It is a write's read-back.
@@ -531,25 +542,25 @@ A value the program computes from a staged parameter is a run value. `param()` r
 - `param(name)`: the value staged for a declared parameter in this run, as a run value. An enum parameter reads as its integer. `+ - * //` with another run value or an integer build an expression in unsigned 32-bit arithmetic. The compiler carries the interval the declared ranges allow through every intermediate. It refuses an operation that can leave 0..2³²−1 or divide by zero. `>>` and `&` with an integer take a field out of a packed value.
 - `write_wide(reg, value, width, byte_order="big")`: writes the low `width` bytes (1 to 4) of a run value to the consecutive registers from `reg`. A value that can exceed the width is refused.
 - `store_param(name, value)`: records a run value as the parameter's value, and the host reads it back once the run ends ([Interface Description §6.11](nxs-host-interface.md)). It may sit outside the staged range by the program's rounding.
-- `I2cProfile(addr_bytes=2)` lifts the 8-bit register cap. `data_width` (1, 2, or 4) and `byte_order` frame every value the program moves.
+- `I2cProfile(addr_bytes=2)` lifts the 8-bit register cap. `data_width` (1, 2, or 4) and `byte_order` frame every value the program moves. A `write` takes a value as wide as `data_width` whole, in `byte_order`, and a parameter patches one byte.
 
-The class carries behaviour only. Exposure, frame rate, and bandwidth laws run on the host from the family the YAML names. A deployed robot holds the compiled image and not the source, so a host-side hook on a camera class is a compile error. The compiler prints the budget with the image: bytes per block, the dispatch overhead per `select()`, and the descriptor trailer against its cap. The `nxs-generate-cam-personality` skill and the [Cam Personality Reference](nxs-cam-personalities.md) carry the YAML schema and the worked example.
+The class carries behaviour only. Exposure, frame rate, and bandwidth laws run on the host from the family the YAML names. A deployed robot holds the compiled image and not the source, so a host-side hook on a camera class is a compile error. The compiler prints the budget with the image: bytes per block, the dispatch overhead per `select()`, and the descriptor trailer against its cap. The cam reference of the `nxs-generate-personality` skill and the [Cam Personality Reference](nxs-cam-personalities.md) carry the YAML schema and the worked example.
 
 ## 5. Compile, upload, persist
 
 ```sh
-nxs upload ./my_sensor/my_sensor.py
-nxs store save 0
-nxs upload ./my_sensor/my_sensor.py -o my_sensor.nxs
-nxs personality install ./my_sensor
+nxs run upload ./my_sensor/my_sensor.py
+nxs personality check ./my_sensor/my_sensor.py -o my_sensor.nxs
+nxs install ./my_sensor
+nxs compose
 ```
 
-`upload` compiles, uploads, and runs. `store save 0` persists the personality to auto-load at boot, and `-o` compiles to an artifact for fleet provisioning. A cam personality (§4.14) takes the camera form, `nxs <port> <link> upload <name>`. The upload saves the image into a store slot on the link's pod, and the camera verbs run it from there. The sensor runner never runs it, so no `store save` follows.
+The `upload` program compiles, uploads, and runs, and it saves nothing to the NXS Pod's store. `nxs compose` persists the personality: it saves the one a click node of the declaration names into the NXS Pod's store, which loads it at boot. `nxs personality check` with `-o` compiles to an artifact for fleet provisioning, with no device. A cam personality (§4.14) lands on the NXS Pod that rides the link, `nxs <nxs-pod> run upload <name>`. The upload saves the image into that NXS Pod's `CAMERA` socket, replacing the one it held, and the port's schedules run it from there. The sensor runner never runs it.
 
-`personality install` copies the click personality into the personality store, `/opt/aliensense/personalities/<name>/`. There a click node's `type: my_sensor` in suite.yaml and `nxs upload my_sensor` resolve it before the shipped set. The store is root-owned, so the copy goes through `sudo`, which asks for the password at a terminal. `nxs personality check` judges the click personality first. A bare `nxs status` counts the shipped and the installed personalities on its `personalities:` line.
+`nxs install <directory>` copies the click personality into the personality store, `/opt/aliensense/personalities/<name>/`. There a click node's `type: my_sensor` in suite.yaml and `nxs <nxs-pod> run upload my_sensor` resolve it before the shipped set. The store is root-owned, so the copy goes through `sudo`, which asks for the password at a terminal. `nxs personality check` judges the click personality first. A bare `nxs describe` counts the shipped and the installed personalities on its `personalities:` line.
 
 A compiled `.nxs` artifact is bound to the image format it was built for. After a product-MINOR firmware update, rebuild artifacts with the matching tool. The tool refuses a stale artifact and prints the rebuild command.
 
 ## 6. Stability
 
-The DSL surface in §4 is a public API from product version 1.0. Additions (new verbs, new canonical semantics) arrive in MINOR or PATCH releases and never invalidate an existing personality source. A change that would break compiled images is a product-MINOR event, an image format event. A change that would break personality *sources* is a product-MAJOR event. Versioning model: [Device Reference §5](nxs-device-reference.md).
+The DSL surface in §4 is a public API from product version 1.0. A click personality imports its names from `nxs.sensor` alone, and a cam personality from `nxs.camera`. Additions (new DSL verbs, new canonical semantics) arrive in MINOR or PATCH releases and never invalidate an existing personality source. A change that would break compiled images is a product-MINOR event, an image format event. A change that would break personality *sources* is a product-MAJOR event. Versioning model: [Device Reference §5](nxs-device-reference.md).

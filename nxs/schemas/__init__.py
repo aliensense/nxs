@@ -3,7 +3,7 @@
 
 """Shipped JSON Schema contracts: one per YAML the tool reads and a `$defs`
 bundle for every ``--json`` document. Schemas describe shape only; timing and
-feasibility laws stay in code and speak through ``nxs status``."""
+feasibility laws stay in code and speak through ``nxs describe``."""
 
 from __future__ import annotations
 
@@ -19,17 +19,12 @@ from . import validator
 SUITE = "suite"
 CLICK_PERSONALITY = "click-personality"
 CAM_PERSONALITY = "cam-personality"
-CAM_OVERLAY = "cam-overlay"
 BLOB = "blob"
-HUB = "hub"
-EXPERIMENTAL = "experimental"
-TOPOLOGY = "topology"
+NXS_HUB = "nxs-hub"
+CARRIER = "carrier"
 SURFACE = "surface"
 
-#: Contract version stamped into every ``--json`` document. 2: a finding is
-#: an object (where, fact, alternatives, text), and a verb refused under
-#: ``--json`` prints a `refusal` document.
-CONTRACT = 2
+from nxs.version import RELEASE  # noqa: E402,F401  (the release every --json document names)
 
 _DIR = Path(__file__).parent
 _CACHE: Dict[str, Dict[str, Any]] = {}

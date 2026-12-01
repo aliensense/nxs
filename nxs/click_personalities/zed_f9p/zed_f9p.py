@@ -4,22 +4,21 @@ ZED-F9P personality for NXS VM.
 u-blox ZED-F9P multi-band RTK GNSS receiver (module ZED-F9P-05B); ZED-F9P Integration
     Manual and Interface Description (UBX-NAV-PVT layout, UBX-CFG-VALSET keys).
 Bus: UART1, 38400 baud (fixed); UBX binary by default, NMEA variant; CFG-VALSET to the RAM layer.
-Config: protocol binary|nmea (binary), compile-time. Params: rate 1|2|5|10 Hz (1), CFG-RATE-MEAS.
+Config: protocol binary|nmea (binary), compile-time. Parameters: rate 1|2|5|10 Hz (1), CFG-RATE-MEAS.
 Outputs: UBX-NAV-PVT fields (see UbxNavPvtDriver), or nmea (string, 96 bytes).
 Pins: INT -> TIMEPULSE (PPS). AN -> TXD_READY, RST -> RTK LED (not reset), PWM -> RESET_N: unused.
 mikroE Click: https://www.mikroe.com/gnss-rtk-click (MIKROE-4456)
 """
 
-from nxs import StreamClickPersonality
-from nxs.compiler import ChecksumFletcher
+from nxs.sensor import ChecksumFletcher, StreamClickPersonality
 
-from nxs.click_personalities._ubx_nav_pvt import (UbxNavPvtDriver, UBX_CLS_CFG,
+from nxs.click_personalities._ubx import (UbxNavPvtDriver, UBX_CLS_CFG,
                                       UBX_ID_VALSET, K_MSGOUT_PVT_UART1,
                                       K_RATE_MEAS, ubx_frame, valset_body,
                                       valset_frame)
 
 # F9 CFG-MSGOUT keys (group 0x2091, per-port output rate, U1) for the NMEA
-# sentences this personality routes; the shared rate/PVT keys are in _ubx_nav_pvt.
+# sentences this personality routes; the shared rate/PVT keys are in _ubx.
 _KEY_MSGOUT_GGA_UART1 = 0x209100BB  # U1, NMEA-GGA out on UART1
 _KEY_MSGOUT_GLL_UART1 = 0x209100CA  # U1, NMEA-GLL
 _KEY_MSGOUT_GSA_UART1 = 0x209100C0  # U1, NMEA-GSA
@@ -39,6 +38,8 @@ class ZedF9p(UbxNavPvtDriver):
     # host baud change the poll loop cannot make.
     DEFAULT_BAUD = 38400
     PINS = {'pps': 'mkbus_int'}
+    # The UBX-ACK-ACK answers every receiver of the protocol: no register names the part.
+    PROBE_STRENGTH = "presence"
 
     RATES = {1: 1000, 2: 500, 5: 200, 10: 100}   # Hz -> meas period [ms]
 
@@ -60,7 +61,7 @@ class ZedF9p(UbxNavPvtDriver):
 
     def configure(self, config):
         protocol = config.get('protocol', 'binary')
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
 
         # UART part: the personality pins the VM poll cadence; the receiver's
         # own epoch rate keeps the `rate` name.

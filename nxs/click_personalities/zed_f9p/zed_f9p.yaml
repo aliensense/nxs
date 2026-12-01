@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../../schemas/click-personality.schema.json
 # ZED-F9P personality for NXS VM.
-# Parameter capabilities; order fixes the wire's param
+# Parameter capabilities; order fixes the wire's parameter
 # indices, so entries never reorder.
 meta:
   personality: zed_f9p

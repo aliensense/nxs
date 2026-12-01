@@ -4,15 +4,14 @@ NEO-M9N personality for NXS VM.
 u-blox NEO-M9N GNSS receiver (M9 platform, UBX-M9140); datasheet UBX-19014285,
     M9 SPG 4.04 interface description UBX-21022436 (protocol v32).
 Bus: UART1, 38400 baud (fixed); UBX binary by default, NMEA variant; CFG-VALSET to the RAM layer.
-Config: protocol binary|nmea (binary), compile-time. Params: rate 1|5|10|25 Hz (1), CFG-RATE-MEAS.
+Config: protocol binary|nmea (binary), compile-time. Parameters: rate 1|5|10|25 Hz (1), CFG-RATE-MEAS.
 Outputs: UBX-NAV-PVT fields (see UbxNavPvtDriver), or nmea (string, 82 bytes).
 Pins: INT -> TIMEPULSE (1PPS); AN -> D_SEL (UART select). RST -> RESET_N, PWM -> EXTINT: unused.
 mikroE Click: https://www.mikroe.com/gnss-7-click
 """
 
-from nxs import StreamClickPersonality
-from nxs.compiler import ChecksumFletcher
-from nxs.click_personalities._ubx_nav_pvt import (UbxNavPvtDriver, K_MSGOUT_PVT_UART1,
+from nxs.sensor import ChecksumFletcher, StreamClickPersonality
+from nxs.click_personalities._ubx import (UbxNavPvtDriver, K_MSGOUT_PVT_UART1,
                                       K_RATE_MEAS, valset_frame)
 
 
@@ -26,12 +25,15 @@ class NeoM9n(UbxNavPvtDriver):
     # since a runtime change would desync the fixed-baud probe handshake.
     DEFAULT_BAUD = 38400
 
+    # The UBX-ACK-ACK answers every receiver of the protocol: no register names the part.
+    PROBE_STRENGTH = "presence"
+
     # CFG-RATE-MEAS period = 1000 // rate_hz ms; capped at 25 Hz for
     # multi-constellation use (30 Hz single-GNSS maximum).
     RATES = [1, 5, 10, 25]
 
     # ── M9-specific config-database key IDs (L-typed protocol enables;
-    #    the shared rate/MSGOUT keys live in _ubx_nav_pvt).
+    #    the shared rate/MSGOUT keys live in _ubx).
     _K_UART1OUT_UBX  = 0x10740001   # L  (enable UBX output on UART1)
     _K_UART1OUT_NMEA = 0x10740002   # L  (enable NMEA output on UART1)
 
@@ -50,7 +52,7 @@ class NeoM9n(UbxNavPvtDriver):
     def configure(self, config):
         protocol = config.get('protocol', 'binary')
 
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
         rate_hz = config.get('rate', 1)
         meas_rate_ms = 1000 // rate_hz
 
@@ -58,7 +60,7 @@ class NeoM9n(UbxNavPvtDriver):
         config['sample_rate'] = 100
         config['trigger'] = 'poll'
 
-        # ── Message routing per protocol (fixed writes, no runtime param) ──
+        # ── Message routing per protocol (fixed writes, no runtime parameter) ──
         if protocol == 'binary':
             # Enable UBX + NAV-PVT on UART1, silence all NMEA so the sync
             # search never wades through foreign sentences.

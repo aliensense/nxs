@@ -1,0 +1,34 @@
+# Copyright (c) 2026 Aliensense.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The facts of a sensor module that belong to this host and to no sensor,
+# keyed by the model the camera block's description names (`imx335` for
+# `framos,imx335`), the sensor a vendor's ISP file is for. A cam personality
+# names neither.
+#
+# `tuning` is the vendor's ISP override for the capture stack: where the
+# vendor publishes it (`override_url`) and its digest (`sha256`). The tuning
+# build fetches it once and folds it into the capture stack's tuning for the
+# sensor's modes.
+#
+# `lane_polarity` is the lane swap between the module and the connector,
+# the `lane_polarity` of the sensor's mode blocks. A connector that inverts
+# its lanes overrides it (its `lane_polarity` in `host.yaml`), and on one
+# that inverts none a module without one gets no property (`slots`).
+
+imx335:
+  # The vendor's ISP override for this sensor (tuned behind a 650 nm
+  # IR-cut filter, with the shading of the vendor's kit lens).
+  tuning:
+    override_url: https://raw.githubusercontent.com/framosimaging/framos-jetson-drivers/l4t-r36.4.4/isp/IMX335_IRC650.isp
+    sha256: e99ff7d031b7a9e98a1b1ebe4cc5ff9730515abfc00355212da036981cedaa68
+  # The FRAMOS table's explicit default, written so the generated table
+  # matches the shipped one.
+  lane_polarity: 0
+
+imx900:
+  # The vendor's ISP override for this sensor (tuned behind a 650 nm
+  # IR-cut filter).
+  tuning:
+    override_url: https://raw.githubusercontent.com/framosimaging/framos-jetson-drivers/l4t-r36.4.4/isp/IMX900_IRC650.isp
+    sha256: 090d6922452e1bfb831cd486bb72e6acc329a300146aceccbc07cbe9cf9e34c2

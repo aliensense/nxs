@@ -1,0 +1,36 @@
+# A bare head: an IMX900 head behind its serializer on link A of the NXS Hub on CAM0, with no NXS Pod.
+# The host runs the head's image through the NXS Hub's window.
+# Install: the NXS Hub on CAM0; an IMX900 head behind a serializer on link A.
+# Guide: Camera head without an NXS Pod.
+nxs: "1.3"
+nodes:
+  host:
+    type: jetson
+  nxs-hub-cam0:
+    type: maxim,max96792a
+    parameters:
+      csi_lanes: 2
+  ser-cam0-a:
+    type: maxim,max96793
+  camera-cam0-a:
+    type: framos,imx900
+    parameters:
+      mode: mode6_1920x1080_raw10
+  ros2:
+    type: ros2
+  enc-cam0-a:
+    type: encoder
+    parameters:
+      codec: jpeg
+connections:
+  nxs-hub-cam0.csi:
+  - host.cam0
+  ser-cam0-a.gmsl:
+  - nxs-hub-cam0.gmsl.A
+  camera-cam0-a.csi:
+  - ser-cam0-a.csi
+  host.cam0.frames.A:
+  - ros2.frames
+  - enc-cam0-a.frames
+  enc-cam0-a.encoded:
+  - ros2.frames

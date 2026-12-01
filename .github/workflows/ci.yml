@@ -26,14 +26,14 @@ jobs:
 
       - name: Smoke test
         run: |
-          python -c "import nxs, nxs.compiler, nxs.client"
+          python -c "import nxs, nxs.personality.dsl, nxs.personality.client"
           nxs --version
 
       - name: Build wheel
         run: python -m build --wheel
 
   # The base install carries no Cyphal stack and no serial port: the I2C
-  # verbs must run from it, and the Cyphal ones must refuse by name.
+  # commands must run from it, and the Cyphal ones must refuse by name.
   base-install:
     runs-on: ubuntu-latest
 
@@ -49,9 +49,9 @@ jobs:
 
       - name: Smoke test
         run: |
-          python -c "import nxs, nxs.cli, nxs.host, nxs.schemas, nxs.cam.cli"
+          python -c "import nxs, nxs.cli, nxs.host, nxs.schemas, nxs.camera.cli"
           if python -c "import serial" 2>/dev/null; then echo "pyserial leaked into the base install"; exit 1; fi
           nxs --version
-          nxs host info
-          if nxs -t cyphal-serial probe > "$RUNNER_TEMP/probe.log" 2>&1; then echo "probe ran without the Cyphal extra"; exit 1; fi
+          nxs describe host
+          if nxs -t cyphal-serial describe > "$RUNNER_TEMP/probe.log" 2>&1; then echo "describe ran without the Cyphal extra"; exit 1; fi
           grep -F "pip install 'aliensense-nxs[cyphal]'" "$RUNNER_TEMP/probe.log"

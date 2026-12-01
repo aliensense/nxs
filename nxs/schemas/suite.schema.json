@@ -2,14 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://aliensense.github.io/nxs-docs/schemas/suite.schema.json",
   "title": "NXS suite declaration (suite.yaml)",
-  "description": "The declared rig as a graph of blocks: nodes of a type with their parameters, and the connections keyed by the source port. A node's type resolves to a description, which fixes its kind, its ports and the rows its parameters name (`nxs describe <type>`). Shape only: the rows each block offers, the values each takes, the ports' types and attributes, one source per input and the laws across nodes are checked by the loader and by `nxs status`, and `nxs tune --schema` narrows this schema by the blocks on the rig.",
+  "description": "The declared rig as a graph of blocks: nodes of a type with their parameters, and the connections keyed by the source port. A node's type resolves to a description, which fixes its kind, its ports and the rows its parameters name (`nxs describe <type>`). Shape only: the rows each block offers, the values each takes, the ports' types and attributes, one source per input and the laws across nodes are checked by the loader and by `nxs describe`.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["api", "nodes"],
+  "required": ["nxs", "nodes"],
   "properties": {
-    "api": {
-      "const": 3,
-      "description": "The declaration language this nxs reads. A file of api 2, or one without it in the 1.0 form of ports and units, is written in api 3 by `nxs generate`."
+    "nxs": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "description": "The release the declaration is written for, its major and minor numbers as text: nxs: \"1.3\". A file of the tool's major is read, a later minor among them. A file with none, or of a release before 1.3, is from before NXS 1.3.0, and nxs generate --draw draws it."
     },
     "suite": {
       "type": "object",
@@ -21,13 +22,13 @@
     "nodes": {
       "type": "object",
       "minProperties": 1,
-      "description": "The rig's nodes by name: at most one host, the hubs, the units, the cameras, the clicks and the modules.",
+      "description": "The rig's nodes by name: at most one host, the NXS Hubs, the NXS Pods, the cameras, the clicks, the NXS Modules and the trigger sources.",
       "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},
       "additionalProperties": {"$ref": "#/$defs/node"}
     },
     "connections": {
       "type": "object",
-      "description": "A source port, <node>.<port>, and the ports it feeds.",
+      "description": "A source port, <node>.<port>, and the ports it feeds, or a connector and the one connector its cable joins.",
       "propertyNames": {"$ref": "#/$defs/port_ref"},
       "additionalProperties": {
         "type": "array",
@@ -38,7 +39,7 @@
   },
   "$defs": {
     "port_ref": {
-      "description": "A port: the node's name, a dot, the port's name (links.A, csi.B, out, bus_cam0, can0).",
+      "description": "A port: the node's name, a dot, the port's name (gmsl.A, csi, mezz, cam0, can0) or a connector member's (cam0.i2c).",
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*\\.[^\\s]+$"
     },
@@ -50,11 +51,11 @@
         "type": {
           "type": "string",
           "minLength": 1,
-          "description": "The node's type: a host plugin (jetson), a hub's deserializer compatible, a unit module (nxs, nxs-module), a cam personality's compatible or a click personality."
+          "description": "The node's type: a host package (jetson), an NXS Hub's deserializer compatible, an NXS Pod or an NXS Module (nxs-pod, nxs-module), a cam personality's compatible, a click personality or `trigger-source`, a trigger source: one `gpio` output `out` and the rows `rate_mfps` and `width_us`, which no image carries."
         },
         "parameters": {
           "type": "object",
-          "description": "Rows of the block by name, each value in the row's display form, and the identity pins it takes (address, serial, firmware)."
+          "description": "Rows of the block by name, each value in the row's display form, and the identity pins it takes (address, serial, firmware, a camera's required)."
         }
       }
     }

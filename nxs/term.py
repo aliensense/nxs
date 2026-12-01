@@ -1,5 +1,5 @@
 """ANSI colour helpers and status-print primitives shared by the `nxs`
-verbs."""
+commands."""
 
 import os
 import re
@@ -14,14 +14,14 @@ NC = "\033[0m"
 
 
 def use_color() -> bool:
-    """Whether a verb colours its lines: stdout is a terminal and `NO_COLOR`
+    """Whether a command colours its lines: stdout is a terminal and `NO_COLOR`
     is not in the environment, whatever its value. A pipe or a file gets
     plain text."""
     return sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
 
 def paint(color: str, text: str) -> str:
-    """`text` in `color` where the verbs colour their lines, else as it is."""
+    """`text` in `color` where the commands colour their lines, else as it is."""
     return f"{color}{text}{NC}" if use_color() else text
 
 
@@ -51,7 +51,7 @@ def err(text: str) -> None:
     print(paint(RED, text))
 
 
-#: Set by the entry point when the verb was asked for `--json`: a refusal is
+#: Set by the entry point when the command was asked for `--json`: a refusal is
 #: then a document, not a sentence.
 _json = False
 
@@ -67,10 +67,21 @@ def refusal(fact: str, *alternatives: str) -> None:
     is the `refusal` surface."""
     if _json:
         import json
-        print(json.dumps({"refused": {"fact": fact, "alternatives": list(alternatives)}},
+        from nxs.version import RELEASE
+
+        print(json.dumps({"nxs": RELEASE, "refused": {"fact": fact, "alternatives": list(alternatives)}},
                          indent=2))
         return
     err("\n".join([fact, *(f"  - {alt}" for alt in alternatives)]))
+
+
+def refusal_line(fact: str, step: str) -> None:
+    """A refusal in one line, `<fact>; next: <step>`. Under `--json` it is
+    the `refusal` surface."""
+    if _json:
+        refusal(fact, step)
+        return
+    err(f"{fact}; next: {step}")
 
 
 def refusal_text(text: str) -> None:

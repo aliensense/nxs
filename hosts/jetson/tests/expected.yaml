@@ -1,0 +1,32 @@
+# The cases the jetson host correctly refuses, for the conformance run
+# (`python3 -m conformance.run`). Each row names the case, this host
+# type, the stage the run stops at, the file and function it stops in
+# (`where`, as `<file>::<function>`, never a line), a part of its
+# refusal's text (`says`), and why. The case passes only when it stops
+# there saying that. A row whose case passes, or stops elsewhere, fails
+# the run.
+
+- case: refuse-rate
+  host: jetson
+  stage: solve
+  where: sdk/nxs/suite/nodes.py::_parse_parameter
+  says: "csi_rate 2401 Mbps is not offered: 100..2400 Mbps"
+  why: >-
+    The NXS Hub's 100..2400 Mbps row refuses one step past the host's rate
+    first, and names itself.
+- case: refuse-memory
+  host: jetson
+  stage: solve
+  where: sdk/nxs/description.py::Description.row
+  says: has no parameter or pin cma_mb
+  why: >-
+    The Jetson's host.yaml states no host row cma_mb, so the host node takes
+    no such parameter: compose refuses the declared cma_mb at solve.
+- case: refuse-format
+  host: jetson
+  stage: solve
+  where: sdk/nxs/description.py::Description.row
+  says: has no parameter or pin cam0_data_type
+  why: >-
+    The Jetson's host.yaml states no connector row data_type, so the host node
+    takes no cam0_data_type parameter: compose refuses it at solve.

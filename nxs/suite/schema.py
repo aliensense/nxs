@@ -1,37 +1,38 @@
 """suite.yaml: load the declaration, a graph of blocks and the connections
-between their ports (`nxs.suite.nodes`), and derive what every verb reads
-from it: the host's camera ports and the units with the routes that reach
-them (`nxs.suite.schema_nodes`). A unit is one board and its `links` the
-routes that reach it; management flows over the first link that answers.
+between their ports (`nxs.suite.nodes`), to a `Rig`, its graph and its roots
+judged by every family's declaration laws (`load`). A pod as the pod step
+drives it is one board (`PodSpec`), and its `links` the routes that reach it
+(`nxs.personality.pods`); management flows over the first link that answers.
 Validation is strict and names the YAML path."""
 import os
-import re
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 import yaml
 
-from nxs.suite.schema_base import ManifestError, _parse_int, _require_keys
-from nxs.suite.schema_nodes import (
-    HUB_DRIVERS, SYNC_SOURCES,
-    PortLinkSpec, PortSpec, PortUnitRef,
-)
+from nxs import blocks, roots
+from nxs.finding import Finding
+from nxs.roots import Root
+from nxs.suite.nodes import Graph
+from nxs.suite.schema_base import DeclarationError, _parse_int, _require_keys
 
 __all__ = [
-    "HUB_DRIVERS", "LinkSpec", "ManifestError", "PortLinkSpec", "PortSpec", "PortUnitRef",
-    "SYNC_SOURCES", "SensorSpec", "SuiteConfig", "TRANSPORTS", "UnitSpec",
-    "device_proves_patch", "device_runs", "hardware_path",
-    "load_suite_config", "normalize_serial", "parse_device_version", "parse_route",
-    "parse_suite_config", "parse_version", "stable_path",
+    "DeviceSpec", "FACTS", "LinkSpec", "DeclarationError",
+    "SensorSpec", "SuiteConfig", "TRANSPORTS", "PodSpec", "Rig",
+    "hardware_path", "load", "parse",
+    "load_suite_config", "normalize_serial", "parse_route", "read_declaration",
+    "parse_suite_config", "stable_path",
     "_parse_int", "_require_keys",
 ]
 
 TRANSPORTS = ("i2c", "cyphal-can", "cyphal-serial")
+#: The alternative every disagreement with hardware.yaml names.
+GENERATE_ALTERNATIVE = "nxs generate (writes what answers on the port)"
 
 _LINK_KEYS = {
     "i2c": {"required": {"bus", "address"}, "optional": set()},
     "cyphal-can": {"required": {"iface", "node_id"}, "optional": set()},
-    "cyphal-serial": {"required": {"port"}, "optional": {"baud"}},
+    "cyphal-serial": {"required": {"port"}, "optional": {"baud", "node_id"}},
 }
 
 
@@ -66,6 +67,8 @@ class LinkSpec:
             kwargs = {"port": self.port}
             if self.baud is not None:
                 kwargs["baud"] = self.baud
+            if self.node_id is not None:
+                kwargs["remote_node_id"] = self.node_id
             return kwargs
         return {}
 
@@ -75,7 +78,7 @@ class LinkSpec:
         if self.transport == "cyphal-can":
             return f"can {self.iface} node {self.node_id}"
         if self.transport == "cyphal-serial":
-            return f"serial {self.port}"
+            return f"serial {self.port}" + (f" node {self.node_id}" if self.node_id is not None else "")
         return self.transport
 
     def identity(self) -> tuple:
@@ -83,7 +86,7 @@ class LinkSpec:
         and other tuning fields are excluded. The bus a pod's link or a
         connector rides is the host's fact, filled at load: until then the
         port's name stands for it, so two pods strapped alike behind two
-        hubs are two routes."""
+        NXS Hubs are two routes."""
         if self.transport == "i2c":
             place = stable_path(self.bus) if self.bus else (
                 self.link_ref.split("/", 1)[0] if self.link_ref else self.connector)
@@ -97,17 +100,24 @@ class LinkSpec:
 
 @dataclass
 class SensorSpec:
-    """A click on a unit's socket: its personality and its declared rows,
-    served values by row name, the configuration it compiles with."""
+    """A click on a pod's socket: its personality and its declared parameters,
+    served values by parameter name, the configuration it compiles with, and
+    the Click's node name, empty where the declaration names none."""
     personality: str
     config: dict = field(default_factory=dict)
+    node: str = ""
 
 
 @dataclass
-class UnitSpec:
-    """A unit node as the unit step drives it: its routes, the clicks on its
-    socket (an empty list keeps the store empty), its identity pins, and the
-    unit's own rows it declares, served values by row name."""
+class PodSpec:
+    """A pod node as the pod step drives it: its routes, the clicks on its
+    socket (an empty list keeps the store empty of click personalities),
+    its identity pins, and the pod's own rows it declares, served values by
+    parameter name. A pod that carries a head (`carries_head`) names the
+    camera type joined to it under `head`, None where no camera joins it,
+    which keeps the store empty of cam personalities. An NXS Module
+    (`nxs_module`) takes no firmware pin: this nxs leaves its firmware as it
+    runs."""
     name: str
     module: str
     links: List[LinkSpec]
@@ -115,178 +125,135 @@ class UnitSpec:
     serial: Optional[str] = None
     firmware: Optional[str] = None
     rows: dict = field(default_factory=dict)
+    carries_head: bool = False
+    head: Optional[str] = None
+    nxs_module: bool = False
+
+
+@dataclass
+class DeviceSpec:
+    """A Cyphal device node as the device step drives it: its routes from
+    this host, the type its `GetInfo` name gives, its serial pin, the
+    unique ID's hex, and the registers it declares, served values by row
+    name."""
+    name: str
+    type: str
+    links: List[LinkSpec]
+    serial: Optional[str] = None
+    registers: dict = field(default_factory=dict)
 
 
 @dataclass
 class SuiteConfig:
     name: str = ""
-    units: List[UnitSpec] = field(default_factory=list)
+    pods: List[PodSpec] = field(default_factory=list)
+    #: The Cyphal devices this host reaches.
+    devices: List[DeviceSpec] = field(default_factory=list)
     ports: dict = field(default_factory=dict)  # name -> PortSpec
-    #: The declared graph the ports and the units derive from.
+    #: The declared graph the ports and the pods derive from.
     graph: Any = None
+    #: The file the declaration was read from, empty for one parsed from text.
+    source: str = ""
 
 
-def parse_version(text: str) -> tuple:
-    """'1.2' / '1.2.3' → a 3-tuple with missing parts zeroed."""
-    parts = str(text).split(".")
-    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
-        raise ValueError(f"bad version {text!r} (expected MAJOR.MINOR[.PATCH])")
-    nums = [int(p) for p in parts] + [0]
-    return tuple(nums[:3])
+#: The facts a declaration holds of its families' laws (`nxs.laws`), each a field of `SuiteConfig`.
+FACTS = ("pods", "devices", "ports")
 
 
-_DEVICE_VERSION_RE = re.compile(
-    r"v?(\d+)\.(\d+)(?:\.(\d+))?"
-    r"(?:$|-dirty$|-\d+-g[0-9a-f]+(?:-dirty)?$)")
-
-
-def parse_device_version(text):
-    """Version triple proven by a device identity string, or None. Accepts the
-    legacy "MAJOR.MINOR" pair and a `git describe` build identity; a prerelease
-    tag or a bare SHA proves None. Never raises."""
-    m = _DEVICE_VERSION_RE.match(str(text))
-    if m is None:
-        return None
-
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
-
-
-def device_proves_patch(text):
-    """Whether a device identity string pins its patch component: a legacy
-    "MAJOR.MINOR" pair does not, a full build identity does."""
-    m = _DEVICE_VERSION_RE.match(str(text))
-
-    return m is not None and m.group(3) is not None
-
-
-def device_runs(identity, want: tuple):
-    """Whether a device identity runs version `want`, at the precision the
-    identity proves: True/False for a legacy pair or a full build identity,
-    None when it proves nothing."""
-    ver = parse_device_version(identity)
-    if ver is None:
-        return None
-    n = 3 if device_proves_patch(identity) else 2
-    return ver[:n] == tuple(want)[:n]
-
-
-def normalize_serial(text, where: str) -> str:
-    """Lowercased 24-hex-digit UID96, separators stripped. Only YAML strings
-    are accepted: a bare `<digits>e<digits>` UID resolves as a float."""
+def normalize_serial(text, where: str, width: int = 12) -> str:
+    """Lowercased hex digits of a serial `width` bytes long, the 12-byte
+    UID96 by default and a Cyphal device's 16-byte unique ID, separators
+    stripped. Only YAML strings are accepted: a bare `<digits>e<digits>`
+    UID resolves as a float."""
+    digits = 2 * width
     if not isinstance(text, str):
-        raise ManifestError(
+        raise DeclarationError(
             f"{where}: serial parsed as a YAML number, not a string — an "
             f"unquoted <digits>e<digits> UID reads as scientific notation; "
-            f"quote it: serial: \"<24 hex digits>\"")
+            f"quote it: serial: \"<{digits} hex digits>\"")
     raw = text.replace(":", "").replace("-", "").strip().lower()
-    if len(raw) != 24 or any(c not in "0123456789abcdef" for c in raw):
-        raise ManifestError(
-            f"{where}: serial must be the 12-byte UID96 as 24 hex digits, "
-            f"got {text!r}")
+    if len(raw) != digits or any(c not in "0123456789abcdef" for c in raw):
+        what = "the 12-byte UID96" if width == 12 else f"the {width}-byte unique ID"
+        raise DeclarationError(f"{where}: serial must be {what} as {digits} hex digits, got {text!r}")
     return raw
 
 
 def parse_node_id(raw, where: str) -> int:
-    """A unit's Cyphal node id, 0 to 125, refused at `where` otherwise."""
+    """A pod's Cyphal node id, 0 to 125, refused at `where` otherwise."""
     node_id = _parse_int(raw, where)
     if not 0 <= node_id <= 125:
-        raise ManifestError(f"{where}: {node_id} out of range 0-125")
+        raise DeclarationError(f"{where}: {node_id} out of range 0-125")
 
     return node_id
 
 
 def parse_route(raw, where: str) -> LinkSpec:
-    """One route to a unit, `{transport, ...}` as the derivation states it."""
+    """One route to a pod, `{transport, ...}` as the derivation states it."""
     if not isinstance(raw, dict) or "transport" not in raw:
-        raise ManifestError(f"{where}: link needs a 'transport' key "
-                            f"(one of {list(TRANSPORTS)})")
+        raise DeclarationError(f"{where}: link needs a 'transport' key "
+                               f"(one of {list(TRANSPORTS)})")
     transport = raw["transport"]
     if transport not in TRANSPORTS:
-        raise ManifestError(f"{where}.transport: unknown transport {transport!r} "
-                            f"(one of {list(TRANSPORTS)})")
+        raise DeclarationError(f"{where}.transport: unknown transport {transport!r} "
+                               f"(one of {list(TRANSPORTS)})")
     keys = _LINK_KEYS[transport]
     _require_keys(raw, {"transport"} | keys["required"] | keys["optional"], where)
     missing = keys["required"] - set(raw)
     if missing:
-        raise ManifestError(f"{where}: {transport} link needs {sorted(missing)}")
+        raise DeclarationError(f"{where}: {transport} link needs {sorted(missing)}")
 
     link = LinkSpec(transport=transport)
-    if transport == "i2c":
-        link.bus = str(raw["bus"])
-        link.address = _parse_int(raw["address"], f"{where}.address")
-        if not 0x08 <= link.address <= 0x77:
-            raise ManifestError(f"{where}.address: 0x{link.address:X} is not a usable 7-bit I2C "
-                                f"address (0x08-0x77)")
-    elif transport == "cyphal-can":
-        link.iface = str(raw["iface"])
-        link.node_id = parse_node_id(raw["node_id"], f"{where}.node_id")
-    elif transport == "cyphal-serial":
-        link.port = str(raw["port"])
-        if "baud" in raw:
-            link.baud = _parse_int(raw["baud"], f"{where}.baud")
+    _route_fields(link, raw, where)
     return link
 
 
-def _resolve_link_refs(cfg: SuiteConfig) -> None:
-    """Fill a pod's route along its camera chain (`<port>/<link>`) with the
-    port's bus and the address the link presents the pod at."""
-    for unit in cfg.units:
-        for link in unit.links:
-            if link.transport != "i2c" or link.link_ref is None:
-                continue
-            pname, lname = link.link_ref.split("/", 1)
-            port = cfg.ports[pname]
-            plink = next(l for l in port.links if l.name == lname)
-            link.bus = port.bus
-            link.address = (plink.unit.alias if port.hub_compatible
-                            else plink.unit.target)
+def _route_fields(link: LinkSpec, raw: dict, where: str) -> None:
+    """`link` set to the fields the route `raw` states for its transport."""
+    if link.transport == "i2c":
+        _i2c_route(link, raw, where)
+    elif link.transport == "cyphal-can":
+        link.iface = str(raw["iface"])
+        link.node_id = parse_node_id(raw["node_id"], f"{where}.node_id")
+    elif link.transport == "cyphal-serial":
+        _serial_route(link, raw, where)
+
+
+def _i2c_route(link: LinkSpec, raw: dict, where: str) -> None:
+    """`link` set to the bus and the 7-bit address an I2C route states."""
+    link.bus = str(raw["bus"])
+    link.address = _parse_int(raw["address"], f"{where}.address")
+    if not 0x08 <= link.address <= 0x77:
+        raise DeclarationError(f"{where}.address: 0x{link.address:X} is not a usable 7-bit I2C "
+                               f"address (0x08-0x77)")
+
+
+def _serial_route(link: LinkSpec, raw: dict, where: str) -> None:
+    """`link` set to the port, and the baud and the node id where they are stated, of a Cyphal/serial route."""
+    link.port = str(raw["port"])
+    if "baud" in raw:
+        link.baud = _parse_int(raw["baud"], f"{where}.baud")
+    if "node_id" in raw:
+        link.node_id = parse_node_id(raw["node_id"], f"{where}.node_id")
 
 
 def parse_suite_config(raw: dict, where: str = "suite.yaml") -> SuiteConfig:
-    """Validate a loaded declaration into a `SuiteConfig`: the graph's laws,
-    then what it derives, then the units' own: one route reaches one board,
-    and one board is one unit."""
+    """Validate a loaded declaration into a `SuiteConfig`: the graph's own
+    laws, then every family's declaration laws (`nxs.laws`), whose facts
+    it holds. A law's `blocks.Refused` reads as the loader's refusal, and
+    so does a fact the declaration does not hold (`FACTS`), naming the
+    family whose law derives it."""
+    from nxs import laws
     from nxs.suite.nodes import parse_graph
-    from nxs.suite.schema_nodes import derive
 
     if not isinstance(raw, dict):
-        raise ManifestError(f"{where}: not a mapping")
+        raise DeclarationError(f"{where}: not a mapping")
     graph = parse_graph(raw, where)
-    ports, units = derive(graph, where, os.path.basename(where.split(":", 1)[0]) or "suite.yaml")
-    cfg = SuiteConfig(name=graph.name, units=units, ports=ports, graph=graph)
-    # Route-form links resolve to bus+address before the edge checks,
-    # so identity comparison sees real addresses.
-    _resolve_link_refs(cfg)
-
-    # One route reaches one board, so an edge belongs to exactly one unit.
-    edge_owner: dict = {}
-    for u in units:
-        identities = [l.identity() for l in u.links]
-        if len(set(identities)) != len(identities):
-            raise ManifestError(f"{where}.nodes.{u.name}: the same route is declared twice")
-        for link in u.links:
-            ident = link.identity()
-            if ident in edge_owner:
-                raise ManifestError(
-                    f"{where}.nodes.{u.name}: {edge_owner[ident]} and {u.name} both "
-                    f"declare {link.describe()}; one route reaches one board",
-                    [f"merge {edge_owner[ident]} and {u.name} into one unit node with "
-                     f"several routes"])
-            edge_owner[ident] = u.name
-
-    # One board is one unit: two units pinning the same silicon would fight
-    # on every apply. A multi-homed board is one unit with several routes.
-    pinned: dict = {}
-    for u in units:
-        if u.serial:
-            if u.serial in pinned:
-                raise ManifestError(
-                    f"{where}.nodes.{u.name}.parameters.serial: {pinned[u.serial]} and "
-                    f"{u.name} pin the same serial {u.serial}; one board is one unit",
-                    [f"merge {pinned[u.serial]} and {u.name} into one unit node"])
-            pinned[u.serial] = u.name
-
-    return cfg
+    facts = _derived(graph, where)
+    unheld = next((fact for fact in facts if fact not in FACTS), None)
+    if unheld is not None:
+        raise DeclarationError(f"{where}: fact {unheld}: {laws.holder(unheld)} derives it, and a declaration "
+                               f"holds {', '.join(FACTS[:-1])} and {FACTS[-1]} alone")
+    return SuiteConfig(name=graph.name, graph=graph, **facts)
 
 
 def _read_yaml(path: str) -> Any:
@@ -294,43 +261,137 @@ def _read_yaml(path: str) -> Any:
         with open(path, encoding="utf-8") as f:
             return yaml.safe_load(f)
     except OSError as e:
-        raise ManifestError(f"{path}: {e.strerror or e}") from None
+        raise DeclarationError(f"{path}: {e.strerror or e}") from None
     except (yaml.YAMLError, UnicodeDecodeError) as e:
-        raise ManifestError(f"{path}: not valid YAML ({e})") from None
+        raise DeclarationError(f"{path}: not valid YAML ({e})") from None
+
+
+#: The keys whose empty value reads as no value: the suite's, the connections' and a node's parameters.
+_EMPTY_AS_ABSENT = ("suite", "connections")
+
+
+def read_declaration(path: str) -> Any:
+    """The document of the declaration at `path` as every check reads it, the
+    shipped schema (`check.shape_findings`) and the parser alike: an empty
+    `suite:`, `connections:` or node `parameters:` reads as none.
+
+    Raises:
+        DeclarationError: The file does not read, or is no YAML.
+    """
+    raw = _read_yaml(path)
+    if not isinstance(raw, dict):
+        return raw
+    doc = {key: value for key, value in raw.items() if not (key in _EMPTY_AS_ABSENT and value is None)}
+    if isinstance(doc.get("nodes"), dict):
+        doc["nodes"] = {name: ({key: value for key, value in spec.items() if not (key == "parameters" and value is None)}
+                               if isinstance(spec, dict) else spec)
+                        for name, spec in doc["nodes"].items()}
+    return doc
+
+
+@dataclass(frozen=True)
+class Rig:
+    """A loaded declaration: its path, its declared graph, its roots in the declaration's order and
+    every finding of its laws."""
+
+    path: str
+    graph: Graph
+    roots: Tuple[Root, ...]
+    findings: Tuple[Finding, ...]
+
+
+def load(path: str) -> Rig:
+    """The declaration at `path` read (`read_declaration`), parsed and judged by its laws; DeclarationError if not."""
+    return parse(read_declaration(path), path)
+
+
+def parse(doc: Any, path: str) -> Rig:
+    """The declaration `doc`, read from `path`, as a rig: its graph (`nodes.parse_graph`), the
+    roots of that graph (`roots.roots`) and the finding of a declaration law that refuses it.
+    DeclarationError, naming `path`, for a document that is no declaration, and for a graph or a
+    root that the graph's own laws refuse."""
+    from nxs.suite.nodes import parse_graph
+
+    graph = parse_graph(_mapping(doc, path), path)
+    findings = _findings(graph, path)
+    return Rig(path=os.path.abspath(path), graph=graph, roots=_roots(graph), findings=findings)
+
+
+def _mapping(doc: Any, path: str) -> dict:
+    """`doc` where it is a mapping. DeclarationError for none and for any other document."""
+    if doc is None:
+        raise DeclarationError(f"{path}: empty declaration")
+    if not isinstance(doc, dict):
+        raise DeclarationError(f"{path}: not a mapping")
+    return doc
+
+
+def _findings(graph: Graph, where: str) -> Tuple[Finding, ...]:
+    """The finding of the declaration law that refuses `graph` (`laws.derive`), built from its
+    refusal's place, fact and alternatives; none where every law holds."""
+    from nxs import laws
+
+    try:
+        laws.derive(graph, where)
+    except blocks.Refused as refused:
+        return (Finding(refused.where, refused.fact, refused.alternatives),)
+    return ()
+
+
+def _derived(graph: Graph, where: str) -> dict:
+    """The facts every family's declaration law derives of `graph` (`laws.derive`)."""
+    from nxs import laws
+
+    return _judged(lambda: laws.derive(graph, where))
+
+
+def _roots(graph: Graph) -> Tuple[Root, ...]:
+    """The roots of `graph` in their order (`roots.roots`)."""
+    return _judged(lambda: tuple(roots.roots(graph)))
+
+
+def _judged(judge: Callable[[], Any]) -> Any:
+    """What `judge` answers. Its `blocks.Refused` reads as the loader's refusal, alternatives kept."""
+    try:
+        return judge()
+    except blocks.Refused as refused:
+        raise DeclarationError(str(refused), refused.alternatives) from None
 
 
 def load_suite_config(path: str) -> SuiteConfig:
     """Load and validate the declaration at `path`. The hardware file
     beside it is `nxs generate`'s report and is never read here. Every
-    read or parse failure raises `ManifestError`."""
-    raw = _read_yaml(path)
+    read or parse failure raises `DeclarationError`."""
+    raw = read_declaration(path)
     if raw is None:
-        raise ManifestError(f"{path}: empty manifest")
+        raise DeclarationError(f"{path}: empty declaration")
     if not isinstance(raw, dict):
-        raise ManifestError(f"{path}: not a mapping")
+        raise DeclarationError(f"{path}: not a mapping")
     cfg = parse_suite_config(raw, where=path)
-    # A port that names no bus is one of the host's, by name; a unit that rides one of its
-    # links, or the bus of a connector, takes the same bus.
-    connectors = {link.connector for unit in cfg.units for link in unit.links if link.connector}
-    if connectors or any(port.bus is None for port in cfg.ports.values()):
-        from nxs import host as host_layer
-        buses = host_layer.current().camera_buses()
-        for port in cfg.ports.values():
-            if port.bus is None:
-                port.bus = buses.get(port.name)
-        for unit in cfg.units:
-            for link in unit.links:
-                if link.bus is None and link.link_ref:
-                    port = cfg.ports.get(link.link_ref.split("/", 1)[0])
-                    if port is not None:
-                        link.bus = port.bus
-                if link.bus is None and link.connector:
-                    port = cfg.ports.get(link.connector)
-                    link.bus = (port.bus if port is not None and port.bus
-                                else buses.get(link.connector))
+    cfg.source = os.path.abspath(path)
     return cfg
 
 
-def hardware_path(manifest: str) -> str:
-    """The generated wiring file that belongs to a manifest."""
-    return os.path.join(os.path.dirname(manifest) or ".", "hardware.yaml")
+def acting_refusal(path: str, acts: bool = False) -> Optional[DeclarationError]:
+    """The refusal of the declaration at `path` for an action on the rig, when
+    its host node is another host's package (`acting_host`, `acts` as there);
+    None when it runs here, when there is none, and when it does not load
+    (the action's own load names that)."""
+    from nxs.suite.nodes import acting_host
+
+    if not os.path.isfile(path):
+        return None
+    try:
+        graph = load_suite_config(path).graph
+    except (DeclarationError, OSError):
+        return None
+    try:
+        acting_host(graph, path, acts)
+    except DeclarationError as refused:
+        return refused
+    return None
+
+
+def hardware_path(declaration: str) -> str:
+    """The generated hardware file that belongs to a declaration."""
+    return os.path.join(os.path.dirname(declaration) or ".", "hardware.yaml")

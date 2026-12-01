@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Aliensense.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A block's description, read one way for every kind: the identity head,
-the ports and the rows its image declares or a unit serves live, each row
+"""A block's description, read one way for every block: the identity head,
+the ports and the rows its image declares or a pod serves live, each row
 with how it reads. The tool prints and parses a row's values from the
 description alone, and judges a connection by the ports' types, their
-directions and the attributes the two ports share."""
+directions and the attributes the two ports share. A description names no
+kind of block: what a block does follows from its ports and its rows."""
 
 from __future__ import annotations
 
@@ -13,31 +14,18 @@ import dataclasses
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from nxs import ports
 from nxs._generated_constants import NxsDriverImage, NxsMap
-from nxs.dsl.fields import Port
-from nxs.personality.records_identity import IdentityHead, decode_identity_head
-from nxs.personality.records_params import ParamRow
-from nxs.personality.records_present import RowPresentation
+from nxs.blocks import REQUIRED
+from nxs.records.identity import IdentityHead, decode_identity_head
+from nxs.records.output_rows import OutputRow
+from nxs.records.parameters import Parameter, param_rows
+from nxs.records.ports import Port, port_rows
+from nxs.records.present import RowPresentation, presentation
+from nxs.records.values import Value, decode_values
 
-ImageKind = NxsDriverImage.ImageKind
-ModuleKind = NxsMap.ModuleKind
-PortDirection = NxsMap.PortDirection
-PortType = NxsMap.PortType
-
-#: The declaration's kind word of a block, by the image kind it compiles to.
-KIND_WORDS = {ImageKind.CLICK: "click", ImageKind.CAMERA: "camera", ImageKind.HUB: "hub",
-              ImageKind.MODULE: "module", ImageKind.HOST: "host"}
-#: The declaration's kind word of a live device, by the module kind it serves.
-MODULE_KIND_WORDS = {ModuleKind.UNIT: "unit", ModuleKind.POD: "unit",
-                     ModuleKind.SMART_CAMERA: "camera", ModuleKind.SMART_MODULE: "module"}
-#: The compatible of every NXS unit; its identity and its rows are read live.
-UNIT_COMPATIBLE = "aliensense,nxs"
-#: The identity fields a declaration pins on a block.
-ADDRESS, SERIAL, FIRMWARE = "address", "serial", "firmware"
-#: The pins a live device takes: its address, its serial and the firmware it runs.
-UNIT_PINS = (ADDRESS, SERIAL, FIRMWARE)
-#: Bytes of the `SERIAL` region, the chip's UID96.
-_UID_LEN = 12
+ExecutionModel, TrailerRecord = NxsDriverImage.ExecutionModel, NxsDriverImage.TrailerRecord
+ModuleKind, PortDirection, PortType = NxsMap.ModuleKind, NxsMap.PortDirection, NxsMap.PortType
 
 
 class DescriptionError(ValueError):
@@ -45,26 +33,39 @@ class DescriptionError(ValueError):
 
 
 class UnknownType(LookupError):
-    """No host plugin, hub, unit module or personality is of that type."""
+    """No block's entry point and no family's resolver describes that type."""
 
 
 @dataclasses.dataclass(frozen=True)
 class Description:
-    """What a block is and offers: its kind word, its identity head, its
-    ports and its rows, each row with how it reads. `pins` are the identity
-    fields a declaration asserts on it. `live` is False for a unit described
-    from the contract alone, its rows unread."""
+    """What a block is and offers: its identity head, its ports and its
+    rows, each row with how it reads. `pins` are the identity fields a
+    declaration asserts on it. `live` is False for a pod described from the
+    contract alone, its rows unread. `outputs` are what the block publishes,
+    and `readouts` the values it serves that fit no row, read-only, each by
+    name with its value as text. `values` say where each output value is
+    read: a program parameter's bits, a camera door's row, a pod door's
+    cell. `laws` are the laws a camera publishes for compile time,
+    its physics bound to its facts (`laws.CameraLaws`), None for a block
+    that publishes none."""
 
-    kind: str
     identity: IdentityHead
     ports: Tuple[Port, ...] = ()
-    rows: Tuple[ParamRow, ...] = ()
+    rows: Tuple[Parameter, ...] = ()
     pins: Tuple[str, ...] = ()
     live: bool = True
     #: The ports a block offers by name beside its own and their attribute rows: a host's buses by
-    #: device name (`nxs.host.buses.bus_port`). None for a block of its own ports alone.
-    buses: Optional[Callable[[str], Optional[Tuple[Port, Tuple[ParamRow, ...]]]]] = \
+    #: device name (`nxs.personality.buses.bus_port`). None for a block of its own ports alone.
+    buses: Optional[Callable[[str], Optional[Tuple[Port, Tuple[Parameter, ...]]]]] = \
         dataclasses.field(default=None, compare=False)
+    outputs: Tuple[OutputRow, ...] = ()
+    readouts: Tuple[Tuple[str, str], ...] = ()
+    values: Tuple[Value, ...] = ()
+    laws: Optional[Any] = dataclasses.field(default=None, compare=False)
+    #: Whether the block runs here as a declared node, for a block that owns a rig; None for one that owns none.
+    here: Optional[Callable[[Any], bool]] = dataclasses.field(default=None, compare=False)
+    #: The inputs that take many sources, by port name.
+    collects: Tuple[str, ...] = ()
 
     @property
     def type(self) -> str:
@@ -75,7 +76,7 @@ class Description:
     def name(self) -> str:
         return self.identity.name
 
-    def row(self, name: str) -> ParamRow:
+    def row(self, name: str) -> Parameter:
         """The row `name`; KeyError for a name no row carries."""
         for row in self.rows:
             if row.name == name:
@@ -85,12 +86,41 @@ class Description:
     def port(self, name: str) -> Optional[Port]:
         return next((p for p in self.ports if p.name == name), None)
 
-    def attributes(self, port: str) -> Dict[str, ParamRow]:
-        """The rows that state a port's attributes, by attribute: a row named
-        `<port>_<attribute>`, the port's dots as underscores and in lower
-        case (`csi.A` states its lanes in `csi_a_lanes`)."""
-        prefix = port.lower().replace(".", "_") + "_"
-        return {row.name[len(prefix):]: row for row in self.rows if row.name.startswith(prefix)}
+    def attributes(self, port: str) -> Dict[str, Parameter]:
+        """The rows that state a port's attributes, by the attribute's name
+        in its type's registered attributes (`nxs.ports`): the row
+        named `<prefix><attribute>` (`attribute_prefix`). A rate row drops
+        the unit from its name and states it as its unit (`csi_rate`,
+        `gmsl_rate`). A row of the prefix that names no attribute of the
+        port's type is no attribute."""
+        found = self.port(port)
+        if found is None:
+            return {}
+        prefix = self.attribute_prefix(port)
+        by_name = {row.name: row for row in self.rows}
+        out: Dict[str, Parameter] = {}
+        registered = ports.find(int(found.type))
+        for attribute in registered.attributes if registered is not None else ():
+            for name in (attribute.name, attribute.name.split("_", 1)[0]):
+                if prefix + name in by_name:
+                    out[attribute.name] = by_name[prefix + name]
+                    break
+        return out
+
+    def attribute_words(self, port: str) -> Dict[str, Parameter]:
+        """A port's attribute rows (`attributes`) by the word the row's name
+        gives the attribute, as a line names it: `rate` for `csi_rate`."""
+        prefix = self.attribute_prefix(port)
+        return {row.name[len(prefix):]: row for row in self.attributes(port).values()}
+
+    def attribute_prefix(self, port: str) -> str:
+        """The start of a port's attribute rows' names: a connector's member
+        takes its connector's name (`csi.csi` states its lanes in
+        `csi_lanes`), any other port its own (`gmsl.A` its rate in
+        `gmsl_a_rate`), dots as underscores, in lower case."""
+        owner = self.port(port.rpartition(".")[0])
+        named = owner.name if owner is not None and owner.type == PortType.CONNECTOR else port
+        return named.lower().replace(".", "_") + "_"
 
     def with_buses(self, names: Sequence[str]) -> "Description":
         """The description with each port of `names` that `buses` offers and
@@ -111,108 +141,105 @@ class Description:
 
 # ── reading ──────────────────────────────────────────────────────────────
 
-def from_records(kind: str, records: Sequence[Tuple[int, bytes]],
-                 pins: Optional[Tuple[str, ...]] = None) -> Description:
+def from_records(records: Sequence[Tuple[int, bytes]], pins: Tuple[str, ...] = ()) -> Description:
     """The description an image's trailer records declare: the IDENTITY
-    head, the PORTS rows, and the PARAMS rows read as the PRESENTATION
-    record says. A block with an address takes the `address` pin."""
-    from nxs.personality import records as records_mod
-    from nxs.personality.records_fields import IDENTITY
+    head, the PORTS rows, the PARAMS rows read as the PRESENTATION record
+    says, and the VALUES rows. `pins` are the ones the family that reads
+    the block gives it; the records name none."""
+    from nxs.records.fields import IDENTITY
 
     by_type = {int(t): bytes(p) for t, p in records}
     if IDENTITY not in by_type:
         raise DescriptionError("the trailer carries no IDENTITY record")
     identity = decode_identity_head(by_type[IDENTITY])
-    rows = records_mod.param_rows(records)
-    present = records_mod.presentation(records)
+    rows = param_rows(records)
+    present = presentation(records)
     if present and len(present) != len(rows):
         raise DescriptionError(f"{len(present)} presentation entries for {len(rows)} rows")
     shown = tuple(dataclasses.replace(row, present=present[i] if present else _own(row))
                   for i, row in enumerate(rows))
-    if pins is None:
-        pins = (ADDRESS,) if identity.address else ()
-    return Description(kind=kind, identity=identity, ports=tuple(records_mod.port_rows(records)),
-                       rows=shown, pins=pins)
+    ports = tuple(port_rows(records))
+    values = tuple(decode_values(by_type[TrailerRecord.VALUES])) \
+        if TrailerRecord.VALUES in by_type else ()
+    return Description(identity=identity, ports=ports, rows=shown, pins=pins, values=values)
+
+
+def is_physical(port: Port) -> bool:
+    """Whether a port is a physical connection, whose bytes travel in
+    hardware: any type but `VALUE`."""
+    return port.type != PortType.VALUE
+
+
+def physical_ports(ports: Sequence[Port]) -> Tuple[Port, ...]:
+    """A block's physical connections among `ports`, its value ports left out."""
+    return tuple(port for port in ports if is_physical(port))
 
 
 def from_compiled(compiled) -> Description:
-    """The description of a compiled image (`CompiledDriver`)."""
-    kind = KIND_WORDS.get(int(compiled.kind))
-    if kind is None:
-        raise DescriptionError(f"image kind {compiled.kind} describes no block")
-    return from_records(kind, compiled.trailer)
+    """The description of a compiled image (`CompiledDriver`): its trailer's
+    records, whatever program the image runs. A compiled graph carries the
+    rig's records and describes no block."""
+    if TrailerRecord.GRAPH_SOURCE in {int(t) for t, _ in compiled.trailer}:
+        raise DescriptionError(f"{compiled.name} is a compiled graph and describes no block")
+    return from_records(compiled.trailer)
 
 
 def from_image(data: bytes) -> Description:
     """The description of a serialized image."""
-    from nxs.image import deserialize
+    from nxs.image_program import load
 
-    return from_compiled(deserialize(bytes(data)))
-
-
-def from_door(door, info: Optional[Callable[[int], bytes]] = None) -> Description:
-    """A live device's description through its map door: the kind from
-    `MODULE_KIND`, the ports the contract gives that kind, the identity from
-    the header, the `SERIAL` region and the door's address, and the rows the
-    door serves. `info(slot)` returns a stored slot's trailer, which says how
-    that slot's rows read; without it, and for the device's own rows, a row
-    reads in its own unit."""
-    from nxs.image import parse_trailer
-    from nxs.personality import records as records_mod
-
-    header = door.header()
-    kind = MODULE_KIND_WORDS.get(int(header["module_kind"]))
-    if kind is None:
-        raise DescriptionError(f"module kind {header['module_kind']} is none this tool knows")
-    major, minor = header["fw"]
-    identity = IdentityHead(address=int(door.address()),
-                            fw=(int(major), int(minor), int(door.u8(NxsMap.MapReg.FW_VERSION_PATCH))),
-                            serial=bytes(door.read(NxsMap.MapReg.SERIAL, _UID_LEN)),
-                            compatible=UNIT_COMPATIBLE)
-    rows = door.rows()
-    owners = door.owners()
-    shown: List[ParamRow] = []
-    read: Dict[int, Dict[str, RowPresentation]] = {}
-    for row, owner in zip(rows, owners):
-        present = None
-        if owner != NxsMap.OWNER_DEVICE and info is not None:
-            if owner not in read:
-                trailer = parse_trailer(bytes(info(owner)))
-                read[owner] = {r.name: p for r, p in zip(records_mod.param_rows(trailer),
-                                                         records_mod.presentation(trailer))}
-            present = read[owner].get(row.name)
-        shown.append(dataclasses.replace(row, present=present or _own(row)))
-    return Description(kind=kind, identity=identity, ports=contract_ports(int(header["module_kind"])),
-                       rows=tuple(shown), pins=UNIT_PINS)
+    return from_compiled(load(bytes(data)))
 
 
-def contract_ports(module_kind: int) -> Tuple[Port, ...]:
-    """The ports the contract gives a device of a module kind."""
-    return tuple(Port(name, getattr(PortType, type_name), getattr(PortDirection, direction))
-                 for name, type_name, direction in ModuleKind.PORTS[module_kind])
+#: The rows a block's package states of its ports beside its image's, by the
+#: block's type (`register_port_rows`).
+_PORT_ROWS: Dict[str, Callable[[], Sequence[Parameter]]] = {}
 
 
-def unit_from_contract(module_kind: int = ModuleKind.POD) -> Description:
-    """A unit as the contract alone describes it: the ports of its module
-    kind, a pod's by default, the pins a live device takes, no rows until a
-    unit answers."""
-    return Description(kind=MODULE_KIND_WORDS[module_kind],
-                       identity=IdentityHead(compatible=UNIT_COMPATIBLE),
-                       ports=contract_ports(module_kind), pins=UNIT_PINS, live=False)
+def register_port_rows(node_type: str, rows: Callable[[], Sequence[Parameter]]) -> None:
+    """Register the rows a block's package states of its ports beside the
+    ones its image carries: the attributes its facts fix (`fixed_row`), which
+    no program stages, such as an NXS Hub output's clock mode. A block's
+    description carries them where it is described by type
+    (`with_port_rows`), so a connection solves them as it solves any other."""
+    _PORT_ROWS[node_type] = rows
 
 
-def _own(row: ParamRow) -> RowPresentation:
+def with_port_rows(described: Description) -> Description:
+    """`described` with the rows its package states of its ports
+    (`register_port_rows`); a row its image carries stands."""
+    stated = _PORT_ROWS.get(described.type)
+    if stated is None:
+        return described
+    have = {row.name for row in described.rows}
+    added = tuple(row for row in stated() if row.name not in have)
+    return dataclasses.replace(described, rows=described.rows + added) if added else described
+
+
+def device_ports(records: Sequence[Tuple[int, bytes]]) -> Tuple[Port, ...]:
+    """The ports a device's own trailer offers, its `PORTS` record."""
+    return tuple(port_rows(records))
+
+
+def device_values(records: Sequence[Tuple[int, bytes]]) -> Tuple[Value, ...]:
+    """Where a device serves its output values, its own trailer's `VALUES`
+    record: each at the header cell of its door the row names."""
+    found = next((bytes(p) for t, p in records if int(t) == TrailerRecord.VALUES), None)
+    return tuple(decode_values(found)) if found is not None else ()
+
+
+def _own(row: Parameter) -> RowPresentation:
     return RowPresentation(unit=row.unit, exponent=0)
 
 
-def present(row: ParamRow) -> RowPresentation:
+def present(row: Parameter) -> RowPresentation:
     """How a row reads: its presentation, else its own unit at exponent 0."""
     return row.present or _own(row)
 
 
 # ── values ───────────────────────────────────────────────────────────────
 
-def display(row: ParamRow, raw: int) -> str:
+def display(row: Parameter, raw: int) -> str:
     """The text a served value shows as: its name where the row names its
     values, else the value times ten to the row's exponent."""
     shown = present(row)
@@ -223,7 +250,7 @@ def display(row: ParamRow, raw: int) -> str:
     return _number(int(raw), shown.exponent)
 
 
-def parse(row: ParamRow, text: Any) -> int:
+def parse(row: Parameter, text: Any) -> int:
     """The served value a text names: one of the row's names, else a number
     in the row's display form. DescriptionError for a text that names no
     value, a number that is not finite, or one finer than the row's
@@ -255,17 +282,17 @@ def parse(row: ParamRow, text: Any) -> int:
 _BOOLEAN_WORDS = (("on", "off"), ("yes", "no"), ("true", "false"))
 
 
-def unit_of(row: ParamRow) -> str:
-    """The unit a row's values show in."""
+def unit_of(row: Parameter) -> str:
+    """The pod a row's values show in."""
     return present(row).unit
 
 
-def number(row: ParamRow, raw: int) -> str:
+def number(row: Parameter, raw: int) -> str:
     """A served value in the row's display form, its names set aside."""
     return _number(int(raw), present(row).exponent)
 
 
-def named_values(row: ParamRow, span: Optional[Tuple[int, int, int]] = None) -> Optional[Tuple[int, ...]]:
+def named_values(row: Parameter, span: Optional[Tuple[int, int, int]] = None) -> Optional[Tuple[int, ...]]:
     """Every value of a row that names its values, a range's from its min
     by its step (`span` narrows it); None for a row without names."""
     if present(row).labels is None:
@@ -276,7 +303,7 @@ def named_values(row: ParamRow, span: Optional[Tuple[int, int, int]] = None) -> 
     return tuple(range(lo, hi + 1, max(1, step)))
 
 
-def offered(row: ParamRow, values: Optional[Sequence[int]] = None,
+def offered(row: Parameter, values: Optional[Sequence[int]] = None,
             span: Optional[Tuple[int, int, int]] = None) -> str:
     """The values a row takes, as a reader sees them: `values` or `span`
     where given, else the row's own; a row that names its values lists
@@ -291,15 +318,31 @@ def offered(row: ParamRow, values: Optional[Sequence[int]] = None,
         else:
             values = row.values
     if values is not None:
-        steps = {b - a for a, b in zip(values, values[1:])}
-        if present(row).labels or len(values) < 5 or len(steps) != 1:
-            return ", ".join(display(row, v) for v in values) + ("" if present(row).labels else tail)
-        # An even run of numbers reads as its ends.
-        span = (values[0], values[-1], steps.pop())
+        return _listed(row, list(values), tail)
+    return _run(row, span) + tail
+
+
+def _listed(row: Parameter, values: List[int], tail: str) -> str:
+    """`values` as `offered` reads them: a row's names, or numbers where an
+    even run of five or more reads as its ends, after a first value off its
+    step (a floor a host's row sets below a run of whole rates)."""
+    if present(row).labels:
+        return ", ".join(display(row, v) for v in values)
+    for lead in (0, 1):
+        run = values[lead:]
+        steps = {b - a for a, b in zip(run, run[1:])}
+        if len(run) >= 5 and len(steps) == 1:
+            lead_text = "".join(f"{display(row, v)}, " for v in values[:lead])
+            return lead_text + _run(row, (run[0], run[-1], steps.pop())) + tail
+    return ", ".join(display(row, v) for v in values) + tail
+
+
+def _run(row: Parameter, span: Tuple[int, int, int]) -> str:
+    """An even run `(lo, hi, step)` read as its ends and its step."""
     lo, hi, step = span
     shown = _number(step, present(row).exponent)
     by = f" by {shown}" if step > 1 and shown != "1" else ""
-    return f"{display(row, lo)}..{display(row, hi)}{by}{tail}"
+    return f"{display(row, lo)}..{display(row, hi)}{by}"
 
 
 def _number(raw: int, exponent: int) -> str:
@@ -308,7 +351,7 @@ def _number(raw: int, exponent: int) -> str:
     return format(Decimal(raw).scaleb(exponent).normalize(), "f")
 
 
-def _index(row: ParamRow, raw: int) -> Optional[int]:
+def _index(row: Parameter, raw: int) -> Optional[int]:
     if row.is_range:
         lo, hi, step = row.values
         if lo <= raw <= hi and (raw - lo) % max(1, step) == 0:
@@ -317,7 +360,7 @@ def _index(row: ParamRow, raw: int) -> Optional[int]:
     return row.values.index(raw) if raw in row.values else None
 
 
-def _value_at(row: ParamRow, index: int) -> int:
+def _value_at(row: Parameter, index: int) -> int:
     if row.is_range:
         lo, _hi, step = row.values
         return lo + index * max(1, step)
@@ -326,338 +369,212 @@ def _value_at(row: ParamRow, index: int) -> int:
 
 # ── connections ──────────────────────────────────────────────────────────
 
+def takes(row: Parameter, raw: int) -> bool:
+    """Whether a row takes a served value: one of its values, or a value of
+    its range on its step."""
+    if row.is_range:
+        lo, hi, step = row.values
+        return lo <= int(raw) <= hi and (int(raw) - lo) % max(1, step) == 0
+    return int(raw) in row.values
+
+
+def largest_common(a: Parameter, b: Parameter) -> Optional[int]:
+    """The largest value two rows both take, None where they share none:
+    the most lanes both ends run, the lower of two rate ceilings."""
+    if not a.is_range:
+        both = [int(v) for v in a.values if takes(b, int(v))]
+        return max(both) if both else None
+    if not b.is_range:
+        return largest_common(b, a)
+    lo, hi = max(a.values[0], b.values[0]), min(a.values[1], b.values[1])
+    return next((v for v in range(hi, lo - 1, -1) if takes(a, v) and takes(b, v)), None)
+
+
+def _beyond(row: Parameter, raw: int) -> str:
+    """Why a row does not take a value, with the arithmetic: past its
+    ceiling or below its floor for a range, else the values it takes."""
+    unit = f" {unit_of(row)}" if unit_of(row) else ""
+    if row.is_range and int(raw) > row.values[1]:
+        return f"whose ceiling is {display(row, row.values[1])}{unit}"
+    if row.is_range and int(raw) < row.values[0]:
+        return f"whose floor is {display(row, row.values[0])}{unit}"
+    return f"which takes {offered(row)}"
+
+
+def solve(a: Description, a_port: str, b: Description, b_port: str,
+          a_values: Optional[Mapping[str, int]] = None,
+          b_values: Optional[Mapping[str, int]] = None,
+          a_name: str = "", b_name: str = "") -> Tuple[Dict[str, int], List[str]]:
+    """The attributes a connection from `a_port` of `a` into `b_port` of `b`
+    settles, and why it cannot be made (`connect`). Every attribute both
+    ports state is solved across the connection. A value the declaration pins on
+    one end (`a_values`, `b_values`, by parameter name) stands where the other
+    end's row takes it, and pins on both ends agree. An attribute neither
+    end pins takes the largest value both rows take: the most lanes both
+    ends run, the lower of the two rate ceilings. A pinned value the other
+    end does not take is refused with the arithmetic. A limit of the target's
+    type (`ports.PortType.limits`) the source states and the target does not
+    is refused (`unstated`); any other attribute one end does not state
+    settles to nothing. `a_name` and `b_name` are the nodes' names, which a
+    refused attribute's rows carry."""
+    from nxs.description_ports import port_findings
+
+    findings = port_findings(a, a_port, b, b_port)
+    solved: Dict[str, int] = {}
+    if findings:
+        return solved, findings
+    lacking = unstated(a, a_port, b, b_port)
+    b_attributes = b.attributes(b_port)
+    a_end, b_end = (a, a_port, a_values or {}, a_name), (b, b_port, b_values or {}, b_name)
+    for attribute, row_a in a.attributes(a_port).items():
+        value, finding = _solve_attribute(a_end, row_a, b_end, b_attributes.get(attribute), lacking)
+        if value is not None:
+            solved[attribute] = value
+        if finding is not None:
+            findings.append(finding)
+    return solved, findings
+
+
+def unstated(a: Description, a_port: str, b: Description, b_port: str) -> List[str]:
+    """The rows `b_port` of `b` lacks for the limits of its type
+    (`ports.PortType.limits`) that `a_port` of `a` states, each by the name
+    the row would take on `b` (`attribute_prefix`): `cam0_lanes` for an
+    input `cam0` fed by a source that states its lanes."""
+    target = b.port(b_port)
+    registered = ports.find(int(target.type)) if target is not None else None
+    limits = registered.limits if registered is not None else ()
+    stated, prefix_a = b.attributes(b_port), a.attribute_prefix(a_port)
+    return [b.attribute_prefix(b_port) + row.name[len(prefix_a):] for attribute, row in a.attributes(a_port).items()
+            if attribute in limits and attribute not in stated]
+
+
+def _solve_attribute(a_end: tuple, row_a: Parameter, b_end: tuple, row_b: Optional[Parameter],
+                     lacking: List[str]) -> Tuple[Optional[int], Optional[str]]:
+    """One attribute the source's row `row_a` states, solved into the
+    target's row `row_b`: its value and its finding, each None for none.
+    Each end is `(block, port, pins, node name)`. A target with no row draws
+    a finding where its row is among `lacking` (`unstated`)."""
+    a, a_port, a_values, a_name = a_end
+    b, b_port, b_values, b_name = b_end
+    word = row_a.name[len(a.attribute_prefix(a_port)):]
+    where_a = f"{a_name}.{row_a.name}" if a_name else f"{a_port} {row_a.name}"
+    if row_b is None:
+        where_port = f"{b_name}.{b_port}" if b_name else b_port
+        missing = f"{b.attribute_prefix(b_port)}{word}"
+        return None, (f"{word}: {where_a} into {where_port}, which states no {missing}"
+                      if missing in lacking else None)
+    where_b = f"{b_name}.{row_b.name}" if b_name else f"{b_port} {row_b.name}"
+    return _settle(word, (where_a, row_a, a_values.get(row_a.name)), (where_b, row_b, b_values.get(row_b.name)))
+
+
+def _settle(word: str, a_end: tuple, b_end: tuple) -> Tuple[Optional[int], Optional[str]]:
+    """An attribute both ends state, each end `(where, row, pin)`: the value
+    it settles to, else the finding with the arithmetic."""
+    (where_a, row_a, pin_a), (where_b, row_b, pin_b) = a_end, b_end
+    if pin_a is not None and pin_b is not None:
+        return _agreed(word, a_end, b_end)
+    if pin_a is not None:
+        return ((int(pin_a), None) if takes(row_b, pin_a) else
+                (None, f"{word}: {where_a} {display(row_a, pin_a)} into {where_b}, {_beyond(row_b, pin_a)}"))
+    if pin_b is not None:
+        return ((int(pin_b), None) if takes(row_a, pin_b) else
+                (None, f"{word}: {where_a}, {_beyond(row_a, pin_b)}, into {where_b} {display(row_b, pin_b)}"))
+    common = largest_common(row_a, row_b)
+    if common is None:
+        return None, f"{word}: {where_a} takes {offered(row_a)} and {where_b} takes {offered(row_b)}, no value both"
+    return common, None
+
+
+def _agreed(word: str, a_end: tuple, b_end: tuple) -> Tuple[Optional[int], Optional[str]]:
+    """An attribute both ends pin, each end `(where, row, pin)`: the pin
+    where the two agree, else the finding that names both."""
+    (where_a, row_a, pin_a), (where_b, row_b, pin_b) = a_end, b_end
+    if int(pin_a) == int(pin_b):
+        return int(pin_a), None
+    return None, f"{word}: {where_a} {display(row_a, pin_a)} into {where_b} {display(row_b, pin_b)}"
+
+
 def connect(a: Description, a_port: str, b: Description, b_port: str,
             a_values: Optional[Mapping[str, int]] = None,
             b_values: Optional[Mapping[str, int]] = None,
             a_name: str = "", b_name: str = "") -> List[str]:
     """Why `a_port` of `a` cannot feed `b_port` of `b`, [] when it can: the
-    ports exist, the source is no input and the target no output, the
-    target's type takes the source's (`PortType.FEEDS`), and every attribute
-    both ports state agrees, each block's value from `a_values` and
-    `b_values` by row name, else the row's default. `a_name` and `b_name`
-    are the nodes' names, which a disagreeing attribute's rows carry."""
-    source, target = a.port(a_port), b.port(b_port)
-    findings = []
-    if source is None:
-        findings.append(f"{a.type} has no port {a_port}: its ports are "
-                        f"{', '.join(p.name for p in a.ports) or 'none'}")
-    if target is None:
-        findings.append(f"{b.type} has no port {b_port}: its ports are "
-                        f"{', '.join(p.name for p in b.ports) or 'none'}")
-    if findings:
-        return findings
-    if source.direction == PortDirection.INPUT:
-        findings.append(f"{a_port} is an input: it takes a source and feeds nothing")
-    if target.direction == PortDirection.OUTPUT:
-        findings.append(f"{b_port} is an output: it feeds and takes no source")
-    if target.type != source.type and target.type not in PortType.FEEDS.get(source.type, ()):
-        findings.append(f"{a_port} is {port_type_word(source.type)} and {b_port} takes "
-                        f"{port_type_word(target.type)}")
-    b_attributes = b.attributes(b_port)
-    for attribute, row_a in a.attributes(a_port).items():
-        row_b = b_attributes.get(attribute)
-        if row_b is None:
-            continue
-        value_a = int((a_values or {}).get(row_a.name, row_a.default))
-        value_b = int((b_values or {}).get(row_b.name, row_b.default))
-        if value_a != value_b:
-            where_a = f"{a_name}.{row_a.name}" if a_name else f"{a_port} {row_a.name}"
-            where_b = f"{b_name}.{row_b.name}" if b_name else f"{b_port} {row_b.name}"
-            findings.append(f"{attribute}: {where_a} {display(row_a, value_a)} into "
-                            f"{where_b} {display(row_b, value_b)}")
-    return findings
+    ports exist, the source is no input and the target no output, the two
+    are of one kind, the target's type takes the source's (`feeds`),
+    every attribute both ports state solves across the connection, and the
+    target states a row for each limit the source states (`solve`)."""
+    return solve(a, a_port, b, b_port, a_values, b_values, a_name, b_name)[1]
 
 
-def port_type_word(port_type: int) -> str:
-    """A port type as a declaration spells it (`cyphal-can`)."""
-    return PortType._NAMES.get(int(port_type), str(port_type)).lower().replace("_", "-")
+def value_unit(described: Description, port: str) -> str:
+    """The unit of a value port, the open ASCII unit of the row behind it:
+    the row of its name, or the row an input `<row>_in` commits; '' where
+    no row stands behind it."""
+    for name in (port, port[:-3] if port.endswith("_in") else None):
+        row = next((r for r in described.rows if r.name == name), None) if name else None
+        if row is not None:
+            return row.unit
+    return ""
+
+
+def feeds(source_type: int, target_type: int) -> bool:
+    """Whether a port of `source_type` feeds one of `target_type`: its own
+    type, or a type its registered type names (`nxs.ports.fed`)."""
+    return int(target_type) in ports.fed(source_type)
+
+
+def port_type_word(port_type: int, beside: Optional[int] = None) -> str:
+    """A port type as a declaration spells it (`cyphal-can`): a sensor's stream
+    `csi` as an NXS Hub's is, and beside a type of the same word, which stream."""
+    registered = ports.find(int(port_type))
+    word = "csi" if port_type == PortType.CSI_SENSOR else registered.name if registered is not None else str(port_type)
+    if beside is not None and word == port_type_word(beside):
+        kind = "one sensor's" if port_type == PortType.CSI_SENSOR else "a multiplexed"
+        return f"{kind} {word} stream"
+    return word
 
 
 def direction_word(direction: int) -> str:
     return PortDirection._NAMES.get(int(direction), str(direction)).lower()
 
 
-# ── the declaration's schema ─────────────────────────────────────────────
-
-def json_schema(description: Description, options: Mapping[str, Any]) -> Dict[str, Any]:
-    """The JSON Schema of a node's `parameters` for this block: one property
-    per row `options` admits (an `Option` with `values`, `span` and
-    `applicable`), in display form, and one per identity pin. A range
-    states `multipleOf` only for a whole step over a grid from 0: a
-    validator judges a fractional one in binary floating point and refuses
-    lawful values (10.6 on a 0.1 grid), and the judge holds every value to
-    the row's grid."""
-    properties: Dict[str, Any] = {}
-    for row in description.rows:
-        option = options.get(row.name)
-        if option is None or not option.applicable:
-            continue
-        unit = unit_of(row)
-        entry: Dict[str, Any] = {"description": f"{row.name} in {unit}" if unit else row.name}
-        values = option.values if option.values is not None else named_values(row, option.span)
-        if values is None and not row.is_range and option.span is None:
-            values = row.values
-        span = option.span if option.span is not None else (
-            tuple(row.values) if row.is_range and values is None else None)
-        if values is not None:
-            entry["enum"] = [_json_value(row, v) for v in values]
-        elif span is not None:
-            lo, hi, step = span
-            exponent = present(row).exponent
-            entry["type"] = "integer" if exponent >= 0 else "number"
-            entry["minimum"], entry["maximum"] = _json_value(row, lo), _json_value(row, hi)
-            whole = _whole(row, step) if step > 1 and lo % step == 0 else None
-            if whole is not None:
-                entry["multipleOf"] = whole
-        properties[row.name] = entry
-    for pin in description.pins:
-        properties[pin] = {"type": ["string", "integer"]} if pin == ADDRESS else {"type": "string"}
-    return {"type": "object", "additionalProperties": False, "properties": properties}
-
-
-def _whole(row: ParamRow, raw: int) -> Optional[int]:
-    """A served value in the row's display form where it is a whole number."""
-    shown = Decimal(int(raw)).scaleb(present(row).exponent)
-    return int(shown) if shown == shown.to_integral_value() else None
-
-
-def _json_value(row: ParamRow, raw: int) -> Any:
-    shown = present(row)
-    if shown.labels is not None:
-        return display(row, raw)
-    if shown.exponent == 0:
-        return int(raw)
-    return float(Decimal(int(raw)).scaleb(shown.exponent))
-
-
 # ── by type ──────────────────────────────────────────────────────────────
 
-#: The unit modules a declaration names by type, by the module kind each is:
-#: `nxs` a unit or a pod, `nxs-module` a compute module running the NXS map.
-UNIT_TYPES = {"nxs": ModuleKind.POD, "nxs-module": ModuleKind.SMART_MODULE}
-#: The descriptions read so far, by type; a host's is its plugin's to keep.
+#: The descriptions read so far, by type; a host's is its package's to keep.
 _DESCRIBED: Dict[str, Description] = {}
 
 
-def of_type(node_type: str) -> Description:
-    """The description of a node type: the host plugin of that name, a
-    unit module (`UNIT_TYPES`), a hub by its deserializer's compatible, a
-    cam personality by its compatible or name, a click personality by name,
-    in that order. A type is read once until `reset_cache`. UnknownType
-    when nothing installed is of that type."""
-    found = _host(node_type)
-    if found is not None:
-        return found
+def of_type(node_type: str, declared: Optional[Mapping[str, Any]] = None) -> Description:
+    """The description of a node type (`nxs.blocks.resolve`): its own entry
+    point's block, else the one family resolver that claims it, each
+    asked with `declared`, the node's parameters as written. A
+    description its resolver keeps is read once until `reset_cache`.
+    UnknownType when nothing installed or read is of that type, and
+    DescriptionError for a refusal a resolver deferred and for a type two
+    packages or two resolvers describe."""
+    from nxs import blocks
+
     if node_type in _DESCRIBED:
         return _DESCRIBED[node_type]
-    unread = None
-    for finder in (_unit, _hub, _camera, _click):
-        try:
-            found = finder(node_type)
-        except _HubsUnread as exc:
-            # The hubs the host holds do not read: the type is refused with
-            # their fact unless another finder describes it.
-            unread = exc
-            continue
-        if found is not None:
-            _DESCRIBED[node_type] = found
-            return found
-    if unread is not None:
-        raise DescriptionError(str(unread))
-    raise UnknownType(node_type)
+    try:
+        found = blocks.resolve(node_type, declared)
+    except (blocks.Deferred, blocks.Clash) as exc:
+        raise DescriptionError(str(exc)) from None
+    if found is None:
+        raise UnknownType(node_type)
+    described, kept = found
+    if kept:
+        _DESCRIBED[node_type] = described
+    return described
 
 
 def reset_cache() -> None:
-    """Forget the descriptions read: the store or the search paths moved."""
+    """Forget the descriptions read: the store, the search paths or the
+    loaded modules moved (`discovery.forget_modules`)."""
     _DESCRIBED.clear()
 
 
-def running_row(client, name: str) -> Optional[ParamRow]:
-    """The row `name` of the click personality a unit runs, from that
-    personality's description; None where no installed personality is the
-    one the unit runs, or it has no such row."""
-    from nxs.suite.reconcile import click_personality_for
-
-    try:
-        module = click_personality_for(client.read_personality_name())
-        return of_type(module).row(name) if module else None
-    except (KeyError, UnknownType, DescriptionError):
-        return None
-
-
-def _host(node_type: str) -> Optional[Description]:
-    """A host plugin by its name: the HOST image the plugin compiles."""
-    from nxs import host as host_layer
-
-    return host_layer.plugin_description(node_type)
-
-
-def _unit(node_type: str) -> Optional[Description]:
-    kind = UNIT_TYPES.get(node_type)
-    return unit_from_contract(kind) if kind is not None else None
-
-
-class _HubsUnread(Exception):
-    """The hubs the host holds do not read, a set search path among them."""
-
-
-def _hub(node_type: str) -> Optional[Description]:
-    """A hub by its deserializer's compatible: its program's image, with
-    its flows loaded, which register the hub's options with the hook
-    whether the image is the store's or compiled here."""
-    from nxs.cam import compose, hubs
-
-    try:
-        found = hubs.discover()
-    except hubs.HubError as exc:
-        raise _HubsUnread(str(exc)) from exc
-    for hub in found:
-        des = next((c for c in hub.chips if hub.descriptor(c).role == "DES"), None)
-        if des is None or hub.descriptor(des).compatible != node_type:
-            continue
-        try:
-            hub.flows()
-        except hubs.HubError as exc:
-            raise DescriptionError(f"{node_type}: its flows do not load: {exc}") from exc
-        try:
-            return from_image(compose.hub_program(hub))
-        except Exception as exc:        # noqa: BLE001 (a program this host cannot build)
-            raise DescriptionError(f"{node_type}: its program does not build: {exc}") from exc
-    return None
-
-
-def _camera(node_type: str) -> Optional[Description]:
-    """A cam personality by its compatible or name: the image the host holds
-    or compiles. Its laws bind here, so the options hook narrows its rows."""
-    from nxs import personality_cli
-    from nxs.cam import cam_personalities, laws
-
-    try:
-        descriptor = cam_personalities.find(node_type)
-    except Exception:        # noqa: BLE001 (no cam personality of that name)
-        return None
-    try:
-        laws.laws(descriptor)
-        source = _camera_source(descriptor)
-        if source is None:
-            return from_facts(descriptor)
-        if source.kind == personality_cli.KIND_IMAGE:
-            return _with_mode_row(from_image(source.image), descriptor)
-        compiled, _image = personality_cli.compile_source(source, {})
-    except Exception as exc:        # noqa: BLE001 (a personality this host cannot build)
-        raise DescriptionError(f"{node_type}: its personality does not build: {exc}") from exc
-    return _with_mode_row(from_compiled(compiled), descriptor)
-
-
-def _with_mode_row(described: Description, descriptor) -> Description:
-    """A camera whose image declares no mode row, a connector head whose
-    program takes its mode privately, with the mode row its facts give, so
-    a declaration names the mode its program runs."""
-    row = _mode_row(descriptor)
-    if row is None or any(r.name == row.name for r in described.rows):
-        return described
-    return dataclasses.replace(described, rows=(row, *described.rows))
-
-
-def _mode_row(descriptor) -> Optional[ParamRow]:
-    """The mode row a cam personality's facts give: the modes its program
-    offers, by name, the facts' default first chosen; None for facts that
-    list none."""
-    modes = tuple(descriptor.program_modes())
-    if not modes:
-        return None
-    default = str(descriptor.raw("default_mode") or modes[0])
-    return ParamRow(name="mode", unit="", id=NxsMap.ParamId.MODE, kind=NxsDriverImage.ParamKind.RUN,
-                    values=tuple(range(len(modes))),
-                    default=modes.index(default) if default in modes else 0, is_range=False,
-                    present=RowPresentation(unit="", exponent=0, labels=modes))
-
-
-def _camera_source(descriptor):
-    """What a cam personality is described from: the image the host's store
-    holds where it is a camera's of the personality's compatible, else the
-    behaviour class beside its facts; None for facts that ship laws alone.
-    A stored image of another kind or sensor is `on`'s to refuse."""
-    from nxs import personality_cli
-
-    try:
-        source = personality_cli.resolve(descriptor.name)
-    except personality_cli.ResolveError:
-        source = None
-    if source is not None and source.kind == personality_cli.KIND_IMAGE:
-        try:
-            stored = from_image(source.image)
-        except Exception:        # noqa: BLE001 (an image cut short or malformed)
-            stored = None
-        if stored is None or stored.kind != "camera" or stored.type != descriptor.compatible:
-            source = None
-    if source is None:
-        if _program_class(descriptor) is None:
-            return None
-        source = personality_cli._registry_source(descriptor.name)
-    return source
-
-
-def _program_class(descriptor) -> Optional[type]:
-    """The behaviour class beside a cam personality's facts, None for facts
-    that ship laws alone."""
-    from nxs import personality_cli
-    from nxs.cam import cam_personalities
-    from nxs.compiler import CamPersonality
-
-    try:
-        source = cam_personalities.registry().source(descriptor.name)
-    except Exception:        # noqa: BLE001 (a registry that does not read)
-        return None
-    if source is None:
-        return None
-    cls = personality_cli._class_in(str(source), descriptor.name)
-    return cls if cls is not None and issubclass(cls, CamPersonality) else None
-
-
-def from_facts(descriptor) -> Description:
-    """A cam personality that ships facts and laws and no program, as its
-    facts describe it: a camera with its output `out`, its address, and its
-    mode row naming the modes its facts list."""
-    meta = descriptor.raw("meta") or {}
-    try:
-        address = int(str(meta.get("i2c_addr", 0)), 0)
-    except ValueError:
-        address = 0
-    row = _mode_row(descriptor)
-    rows: Tuple[ParamRow, ...] = (row,) if row is not None else ()
-    identity = IdentityHead(address=address, compatible=descriptor.compatible, product=descriptor.name)
-    return Description(kind="camera", identity=identity,
-                       ports=(Port("out", PortType.HEAD, PortDirection.OUTPUT),), rows=rows,
-                       pins=(ADDRESS,) if address else ())
-
-
-def _click(node_type: str) -> Optional[Description]:
-    """A click personality by name: its compiled image. A file of that name
-    that does not load is a DescriptionError naming why."""
-    from nxs.suite import personality_file
-    from nxs.suite.reconcile import load_click_personality
-
-    name = node_type.replace("-", "_")
-    try:
-        found = personality_file(name, "py")
-    except Exception:        # noqa: BLE001 (a name no personality file carries)
-        found = None
-    if found is None:
-        return None
-    try:
-        cls = load_click_personality(name)
-    except Exception as exc:        # noqa: BLE001 (a file that does not import or defines two)
-        raise DescriptionError(f"{node_type}: {exc}") from exc
-    try:
-        return from_compiled(cls().compile({}))
-    except Exception as exc:        # noqa: BLE001 (a personality that does not compile)
-        raise DescriptionError(f"{node_type}: its personality does not compile: {exc}") from exc
-
-
-__all__ = ["ADDRESS", "Description", "DescriptionError", "FIRMWARE", "KIND_WORDS",
-           "MODULE_KIND_WORDS", "SERIAL", "UNIT_COMPATIBLE", "UNIT_PINS", "UNIT_TYPES", "UnknownType",
-           "connect", "contract_ports", "direction_word", "display", "from_compiled", "from_door",
-           "from_facts", "from_image", "from_records", "json_schema", "named_values", "number",
-           "of_type", "offered", "parse", "port_type_word", "present", "reset_cache", "running_row",
-           "unit_from_contract", "unit_of"]
+__all__ = ["Description", "DescriptionError", "REQUIRED", "UnknownType", "connect", "device_ports",
+           "device_values", "direction_word", "display", "feeds", "from_compiled", "from_image", "from_records",
+           "named_values", "number", "of_type", "offered", "parse", "port_type_word", "present", "reset_cache",
+           "physical_ports", "register_port_rows", "unit_of", "unstated", "value_unit", "with_port_rows"]

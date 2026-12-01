@@ -4,7 +4,7 @@ IIM-20670 personality for NXS VM.
 TDK InvenSense IIM-20670 6-axis IMU (gyro, accel, die temperature); DS-000183 Rev 1.0,
     https://invensense.tdk.com/download-pdf/iim-20670-datasheet/
 Bus: SPI only (mikroBUS CS), mode 0, 10 MHz max; 32-bit CRC-8 words, reads pipelined one frame.
-Config: bus spi; trigger drdy|poll (drdy). Params: accel_fs 2|4|16|32 g (16);
+Config: bus spi; trigger drdy|poll (drdy). Parameters: accel_fs 2|4|16|32 g (16);
     gyro_fs 41|61|82|123|164|218|246|328|437|492|655|874|1311|1966 dps (655);
     filter_hz 10|46|60 Hz (60); sample_rate 10|25|50|100|200|250 Hz (100), exact 8000/N.
 Outputs: gyro_x/y/z (rad/s), temp (K), accel_x/y/z (m/s^2).
@@ -12,8 +12,7 @@ Pins: INT -> ODR (8 kHz data-ready sync); RST -> RESETN (active low, platform-dr
 mikroE Click: https://www.mikroe.com/6dof-imu-23-click (MIKROE-5999)
 """
 
-from nxs import RegisterClickPersonality, Sample, SpiProfile
-from nxs.framing import Crc, SpiFrame
+from nxs.sensor import Crc, RegisterClickPersonality, Sample, SpiFrame, SpiProfile
 
 
 def _bits(value, pos, width):
@@ -46,6 +45,8 @@ class Iim20670(RegisterClickPersonality):
     # (whoami lives in bank 1); the FRAME prologue compares the full 16 bits.
     WHO_AM_I_REG = 0x0B
     WHO_AM_I_VALUES = [0xAA55]
+    # FIXED_VALUE names the part.
+    PROBE_STRENGTH = "id"
 
     # -- Communication profile (DS Table 6 / Table 7) ---------------------
     # SPI SCLK ceiling 10 MHz, SPI mode 0. The FRAME below composes address
@@ -111,9 +112,9 @@ class Iim20670(RegisterClickPersonality):
     def configure(self, config):
         trigger = config.get('trigger', 'drdy')
 
-        # Run params; each tags a write_modify below, and the SI scale
+        # Run parameters; each tags a write_modify below, and the SI scale
         # tracks the live range via scale_param.
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
 
         # No ODR divider (fixed 8 kHz): in drdy mode sample_rate divides the ODR
         # sync at the source (drdy_base_hz); in poll mode it patches the interval.

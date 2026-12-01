@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The Sony image-sensor family: standby-wrapped programs over STANDBY and
-XMSTA, REGHOLD-wrapped live knobs, and the frame, exposure, and gain laws,
-every constant read from the descriptor or stated by the family's
+XMSTA, REGHOLD-wrapped live parameters, and the frame, exposure, and gain laws,
+every constant read from the facts file or stated by the family's
 datasheet with its section.
 
 The frame-length law a mode is judged by is the datasheet's recommended
@@ -19,7 +19,7 @@ Exposure needs the shutter register, `integration_offset_us`,
 waits); a fast-trigger frame's output delay needs a `fast` preset, the
 `fast_trigger` chart and its waits; gain needs `gain_max`, gain in
 dB `gain_reg_per_db`; the black level per bit depth is `program.blklevel`.
-Programs need their sleep set under `program:`; a knob whose facts are
+Programs need their sleep set under `program:`; a parameter whose facts are
 absent is not offered."""
 
 from __future__ import annotations
@@ -27,12 +27,17 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from nxs.cam.contracts import InfeasibleConfig, MipiContract
-from nxs.cam.descriptors import SEN, Descriptor, to_int, w
-from nxs.cam.laws import ApplyLaw, RegSpec, camera_options
+from nxs.camera import FRAME_LAWS, SEN, ApplyLaw, Facts, MipiContract, RegSpec, camera_options, to_int, w
+from nxs.finding import InfeasibleConfig
 
-from .sony_imx_knobs import FREERUN, _KnobMixin, _require_positive
+from .sony_imx_laws import FREERUN, _LawMixin, _require_positive
+# The family's part of the cam trailer, and the trigger slots and VINT_EN
+# bits its kernel control rows and its records share.
+from .sony_imx_records import RECORDS, TRIGGER_SLOTS, VINT_BITS
 
+#: The families whose public modules this law family imports, which no description of its own names
+#: (`scripts/check-node-imports.py`).
+FAMILIES = ("nxs.camera",)
 #: The shutter register by shutter kind: SHS on the global-shutter parts,
 #: SHR0 on the rolling-shutter ones.
 SHUTTER_REGS = ("SHS", "SHR0")
@@ -40,25 +45,31 @@ SHUTTER_REGS = ("SHS", "SHR0")
 #: their values by the lower-case register name.
 TRIGGER_REGS = ("TRIGMODE", "VINT_EN")
 #: VINT_EN (the family datasheet's V-interrupt enable register): bit0
-#: VINT_EN, bit1 VINT_EN_NOR, bits [7:2] the readout mode's field.
-VINT_BITS = 0x03
+#: VINT_EN, bit1 VINT_EN_NOR (`VINT_BITS`), bits [7:2] the readout mode's field.
 VINT_MODE_SHIFT = 2
-#: The kernel's trigger control slots, in order.
-TRIGGER_SLOTS = (FREERUN, "fast", "sequential")
+#: The kernel control row of each register whose control takes fixed
+#: parameters, `(control, register, form, parameters)`.
+FIXED_ROWS = {
+    "REGHOLD": ("group-hold", "REGHOLD", 1, (1, 0)),
+    "HMAX": ("line-length", "HMAX", 0, ()),
+    "STANDBY": ("standby", "STANDBY", 0, (1, 0)),
+    "XMSTA": ("start", "XMSTA", 0, (0,)),
+    "BLKLEVEL": ("black-level", "BLKLEVEL", 0, ()),
+}
 
 
-class SonyImx(_KnobMixin):
-    """One descriptor's laws and knobs; `surface()` names what it offers."""
+class SonyImx(_LawMixin):
+    """One facts file's laws; `surface()` names what it offers."""
 
-    def __init__(self, descriptor: Descriptor) -> None:
-        self._d = descriptor
+    def __init__(self, facts: Facts) -> None:
+        self._d = facts
 
     # --- facts ------------------------------------------------------------
-    def descriptor(self) -> Descriptor:
+    def facts(self) -> Facts:
         return self._d
 
     def default_mode(self) -> str:
-        """The descriptor-declared default operating mode."""
+        """The default operating mode the facts declare."""
         return str(self._d.raw("default_mode"))
 
     def _timing(self, mode: str) -> Dict[str, Any]:
@@ -261,6 +272,46 @@ class SonyImx(_KnobMixin):
         """One line period in microseconds at the given HMAX."""
         return hmax * 1e6 / self._inck()
 
+    # --- the frame laws other blocks read (`nxs.camera.laws.FRAME_LAWS`) ------
+    def line_length(self, mode: str) -> Optional[int]:
+        """The line `mode` runs at this view, HMAX in cycles of
+        `line_clock_hz`; None for a mode whose timing states none, and for
+        a mode the facts do not declare."""
+        hmax = ((self._d.modes.get(mode) or {}).get("timing") or {}).get("hmax")
+        return int(hmax) if hmax is not None else None
+
+    def line_clock_hz(self) -> int:
+        """The clock a line length counts, INCK (`limits.inck_hz`)."""
+        return self._inck()
+
+    def line_time_ns(self, mode: str) -> int:
+        """One line of `mode` at this view, in nanoseconds."""
+        return round(self.line_time_us(int(self._timing(mode)["hmax"])) * 1000)
+
+    def frame_length(self, fps: float, mode: str) -> int:
+        """The frame length a free-run rate takes at `mode`'s line: VMAX
+        (`vmax_for_fps`)."""
+        return self.vmax_for_fps(fps, int(self._timing(mode)["hmax"]))
+
+    def rate(self, frame_length: int, mode: str) -> float:
+        """The free-run rate a frame length runs at `mode`'s line,
+        INCK / (HMAX x VMAX)."""
+        return self._inck() / (int(self._timing(mode)["hmax"]) * int(frame_length))
+
+    def frame_length_floor(self, mode: str) -> int:
+        """The shortest frame `mode` runs, its recommended frame V_TR
+        (`recommended_frame_length`)."""
+        return self.recommended_frame_length(mode)
+
+    def check_frame_length(self, frame_length: int, mode: str) -> None:
+        """The frame-length law on a frame length of `mode`
+        (`validate_vmax`).
+
+        Raises:
+            InfeasibleConfig: If the frame is outside the law.
+        """
+        self.validate_vmax(int(frame_length), mode)
+
     def frame_length_delta_formula(self, kind: str) -> int:
         """Minimum blanking from the captured wait registers:
         GMRWT + 2*GMRWT2 + GMTWT + GSDLY + C(kind)."""
@@ -323,14 +374,9 @@ class SonyImx(_KnobMixin):
         datasheet guarantees the imaging characteristics at it."""
         return self._recommended(mode)[0]
 
-    def trigger_frame_length(self, mode: str) -> int:
-        """The frame length the fast-trigger program fixes for a mode: a
-        declared `timing.trigger_vmax` (an experimental overlay's), else
-        its recommended frame V_TR, which reads the whole picture."""
-        declared = self._timing(mode).get("trigger_vmax")
-        if declared is not None:
-            return int(declared)
-        return self.recommended_frame_length(mode)
+    #: The frame length the fast-trigger program fixes for a mode is its
+    #: recommended frame V_TR, which reads the whole picture: the free-run floor.
+    trigger_frame_length = frame_length_floor
 
     def data_output_delay_lines(self, mode: str, hmax: int) -> int:
         """How many lines late a fast-trigger frame's valid pixels arrive,
@@ -456,22 +502,8 @@ class SonyImx(_KnobMixin):
             stream_gate=self._has("STANDBY"))
 
     # --- readings ---------------------------------------------------------
-    def derive_status(self, readings: Dict[str, int]) -> List[str]:
-        """Derived status lines from raw probe readings."""
-        lines: List[str] = []
-        hmax, vmax = readings.get("hmax"), readings.get("vmax")
-        if hmax and vmax:
-            inck = self._inck()
-            lines.append(f"-> sensor rate ~= {inck / (hmax * vmax):.1f} fps "
-                         "(INCK/(HMAX*VMAX))")
-        shs = readings.get("shs")
-        if shs is not None and vmax and self._exposure_facts():
-            lines.append(f"-> SHS {shs} vs VMAX {vmax}"
-                         + (" (SHS >= VMAX: near-zero exposure!)" if shs >= vmax else ""))
-        return lines
-
-    def knob_readback(self, readings: Dict[str, int]) -> Dict[str, str]:
-        """Derived knob values from raw probe readings: fps from the timing
+    def law_readback(self, readings: Dict[str, int]) -> Dict[str, str]:
+        """Derived parameter values from raw probe readings: fps from the timing
         registers, exposure from the shutter where the law is declared."""
         derived: Dict[str, str] = {}
         hmax, vmax = readings.get("hmax"), readings.get("vmax")
@@ -487,9 +519,8 @@ class SonyImx(_KnobMixin):
         return derived
 
     def sync_capability(self) -> Tuple[bool, str]:
-        """Whether the sensor takes the hub's frame-sync pulse, and how."""
-        sync = self._d.raw("sync") or {}
-        return bool(sync.get("takes_trigger")), str(sync.get("text", ""))
+        """Whether the sensor takes the NXS Hub's frame-sync pulse, and how."""
+        return self._d.declared_sync("")
 
     def options(self, view) -> Dict[str, Any]:
         """What the family narrows on its camera's rows: the rate row spans
@@ -500,37 +531,70 @@ class SonyImx(_KnobMixin):
 
     # --- the offered surface ---------------------------------------------
     def surface(self) -> Dict[str, Callable[..., Any]]:
-        """Name -> bound callable for every law, program, and knob whose
-        facts the descriptor declares."""
-        prog = self._d.raw("program") or {}
-        presets = self._trigger_presets()
-        names = ["descriptor", "default_mode", "export_mipi_contract",
+        """Name -> bound callable for every law, program, and parameter whose
+        facts the facts file declares."""
+        names = ["facts", "default_mode", "export_mipi_contract",
                  "fps_ceiling", "fps_floor", "vmax_for_fps", "vmax_capacity",
                  "validate_vmax", "recommended_frame_length",
                  "trigger_frame_length", "line_time_us",
-                 "derive_status", "knob_readback", "options"]
+                 "law_readback", "options", *FRAME_LAWS]
         if self._adbit_facts():
             names.append("adbit_monosel")
         if self._program("init_inck_hz") is not None:
             names.append("check_inck")
-        if self._has("STANDBY"):
-            names.append("expect_alive")
-            if "stop_ms" in prog:
-                names.append("stop")
-            if self._has("XMSTA"):
-                if "start" in prog:
-                    names.append("start")
-                if "restart" in prog:
-                    names.append("restart_stream")
-                if "timing_start" in prog and self._has("HMAX", "VMAX"):
-                    names.append("knob_timing_start")
-                if presets and self._has(*TRIGGER_REGS):
-                    if "trigger_switch" in prog:
-                        names.append("knob_trigger")
-                    if "fast" in presets and "fast_trigger" in prog and self._has("VMAX"):
-                        names.append("knob_fast_trigger")
-                if self._sync_roles() and "sync_switch" in prog and self._has("SYNCSEL"):
-                    names.append("knob_sync")
+        names += self._stream_names(self._d.raw("program") or {})
+        names += self._delay_names() + self._live_names()
+        if self._d.raw("test_pattern"):
+            names.append("law_test_pattern")
+        if "takes_trigger" in (self._d.raw("sync") or {}):
+            names.append("sync_capability")
+        if self._apply_facts():
+            names.append("apply_law")
+        return {name: getattr(self, name) for name in names}
+
+    def _stream_names(self, prog: Dict[str, Any]) -> List[str]:
+        """The surface over STANDBY: the alive poll, the stop, and with XMSTA
+        the programs that start the sensor."""
+        if not self._has("STANDBY"):
+            return []
+        names = ["expect_alive"]
+        if "stop_ms" in prog:
+            names.append("stop")
+        if self._has("XMSTA"):
+            names += self._started_names(prog)
+        return names
+
+    def _started_names(self, prog: Dict[str, Any]) -> List[str]:
+        """The programs that end on the master start, each where its
+        program's sleeps and registers are declared."""
+        names = []
+        if "start" in prog:
+            names.append("start")
+        if "restart" in prog:
+            names.append("restart_stream")
+        if "timing_start" in prog and self._has("HMAX", "VMAX"):
+            names.append("law_timing_start")
+        names += self._trigger_names(prog)
+        if self._sync_roles() and "sync_switch" in prog and self._has("SYNCSEL"):
+            names.append("law_sync")
+        return names
+
+    def _trigger_names(self, prog: Dict[str, Any]) -> List[str]:
+        """The trigger programs: a switch between presets, and the fast
+        trigger where a `fast` preset and its program are declared."""
+        presets = self._trigger_presets()
+        if not (presets and self._has(*TRIGGER_REGS)):
+            return []
+        names = []
+        if "trigger_switch" in prog:
+            names.append("law_trigger")
+        if "fast" in presets and "fast_trigger" in prog and self._has("VMAX"):
+            names.append("law_fast_trigger")
+        return names
+
+    def _delay_names(self) -> List[str]:
+        """The blanking formula and the fast-trigger delay laws."""
+        names = []
         if self._delta_formula_facts():
             names.append("frame_length_delta_formula")
         if self._output_delay_facts():
@@ -538,81 +602,100 @@ class SonyImx(_KnobMixin):
             if "integration_offset_us" in self._d.limits:
                 names += ["trigger_exposure_offset_us", "trigger_exposure_us",
                           "readout_delay_ns"]
-        if self._has("REGHOLD"):
-            if self._has("VMAX"):
-                names.append("knob_fps")
-            if self._exposure_facts():
-                names += ["shs_floor", "shs_for_exposure_us", "knob_exposure"]
-            if self._has("GAIN") and "gain_max" in self._d.limits:
-                names.append("knob_gain")
-                if self._gain_db_law() is not None:
-                    names += ["knob_gain_db", "gain_db_max"]
-        if self._d.raw("test_pattern"):
-            names.append("knob_test_pattern")
-        if "takes_trigger" in (self._d.raw("sync") or {}):
-            names.append("sync_capability")
-        if self._apply_facts():
-            names.append("apply_law")
-        return {name: getattr(self, name) for name in names}
+        return names
+
+    def _live_names(self) -> List[str]:
+        """The live parameters under REGHOLD: the rate, the exposure and the gain."""
+        if not self._has("REGHOLD"):
+            return []
+        names = []
+        if self._has("VMAX"):
+            names.append("law_fps")
+        if self._exposure_facts():
+            names += ["shs_floor", "shs_for_exposure_us", "law_exposure"]
+        if self._has("GAIN") and "gain_max" in self._d.limits:
+            names.append("law_gain")
+            if self._gain_db_law() is not None:
+                names += ["law_gain_db", "gain_db_max"]
+        return names
 
     # --- the kernel control table ----------------------------------------
     def control_rows(self) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
         """(control, register, form, parameters) for every control the
-        descriptor has the facts for; the host's contract generator reads
+        facts file has the facts for; the host's contract generator reads
         them."""
-        rows: List[Tuple[str, str, int, Tuple[int, ...]]] = []
-        limits = self._d.limits
-        if self._has("REGHOLD"):
-            rows.append(("group-hold", "REGHOLD", 1, (1, 0)))
+        rows = self._fixed_rows("REGHOLD") + self._gain_rows() + self._exposure_rows()
+        rows += self._frame_rows() + self._fixed_rows("HMAX", "STANDBY", "XMSTA")
+        rows += self._trigger_rows() + self._sync_rows() + self._test_pattern_rows()
+        return rows + self._fixed_rows("BLKLEVEL")
+
+    def _fixed_rows(self, *regs: str) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
+        """The rows of the registers `regs` the facts declare, each a
+        control of fixed parameters (`FIXED_ROWS`)."""
+        return [FIXED_ROWS[reg] for reg in regs if self._has(reg)]
+
+    def _gain_rows(self) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
+        """The gain row, the register law in dB over the capture table's gain factor."""
         law = self._gain_db_law()
-        if law is not None and "gain_max" in limits and self._has("GAIN"):
-            # The capture stack hands the kernel dB x the capture table's gain
-            # factor (`use_decibel_gain`), so the register law divides it out:
-            # reg = value x (steps per dB) / factor. Without the factor a 13.9
-            # dB request landed as 139 dB, clamped to the register's 48 dB,
-            # and auto-exposure hunted between the clamp and the floor.
-            factor = int(((self._d.raw("capture") or {}).get("gain") or {})
-                         .get("factor", 1))
-            rows.append(("gain", "GAIN", 1,
-                         (law[0], law[1] * factor, self._gain_max())))
-        if self._exposure_facts():
-            offset_ns = round(float(limits["integration_offset_us"]) * 1000)
-            rows.append(("exposure", self._shutter_reg(), 1,
-                         (offset_ns, self.shs_floor(),
-                          int(limits["min_integration_lines"]))))
-        if self._has("VMAX"):
-            mode = self.default_mode()
-            height = int(self._d.modes[mode]["geometry"]["height"])
-            rows.append(("frame-length", "VMAX", 1,
-                         (self._native_minimum(mode) - height,)))
-        if self._has("HMAX"):
-            rows.append(("line-length", "HMAX", 0, ()))
-        if self._has("STANDBY"):
-            rows.append(("standby", "STANDBY", 0, (1, 0)))
-        if self._has("XMSTA"):
-            rows.append(("start", "XMSTA", 0, (0,)))
+        if law is None or "gain_max" not in self._d.limits or not self._has("GAIN"):
+            return []
+        # The capture stack hands the kernel dB x the capture table's gain
+        # factor (`use_decibel_gain`), so the register law divides it out:
+        # reg = value x (steps per dB) / factor. Without the factor a 13.9
+        # dB request landed as 139 dB, clamped to the register's 48 dB,
+        # and auto-exposure hunted between the clamp and the floor.
+        factor = int(((self._d.raw("capture") or {}).get("gain") or {}).get("factor", 1))
+        return [("gain", "GAIN", 1, (law[0], law[1] * factor, self._gain_max()))]
+
+    def _exposure_rows(self) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
+        """The exposure row: the integration offset, the shutter floor and the minimum lines."""
+        if not self._exposure_facts():
+            return []
+        limits = self._d.limits
+        offset_ns = round(float(limits["integration_offset_us"]) * 1000)
+        return [("exposure", self._shutter_reg(), 1,
+                 (offset_ns, self.shs_floor(), int(limits["min_integration_lines"])))]
+
+    def _frame_rows(self) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
+        """The frame-length row: the default mode's blanking past its active lines."""
+        if not self._has("VMAX"):
+            return []
+        mode = self.default_mode()
+        height = int(self._d.modes[mode]["geometry"]["height"])
+        return [("frame-length", "VMAX", 1, (self._native_minimum(mode) - height,))]
+
+    def _trigger_rows(self) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
+        """TRIGMODE and VINT_EN over the trigger slots. The kernel writes
+        whole registers: VINT_EN carries the default mode's field over each
+        preset's interrupt bits."""
         presets = self._trigger_presets()
-        if all(slot in presets for slot in TRIGGER_SLOTS) and self._has(*TRIGGER_REGS):
-            # The kernel writes whole registers: VINT_EN carries the
-            # default mode's field over each preset's interrupt bits.
-            for control, reg in (("trigger", "TRIGMODE"), ("vint-en", "VINT_EN")):
-                rows.append((control, reg, 0, tuple(
-                    self._trigger_value(reg, presets[slot], None)
-                    for slot in TRIGGER_SLOTS)))
+        if not (all(slot in presets for slot in TRIGGER_SLOTS) and self._has(*TRIGGER_REGS)):
+            return []
+        return [(control, reg, 0, tuple(self._trigger_value(reg, presets[slot], None) for slot in TRIGGER_SLOTS))
+                for control, reg in (("trigger", "TRIGMODE"), ("vint-en", "VINT_EN"))]
+
+    def _sync_rows(self) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
+        """The SYNCSEL row, where the sync facts name both roles."""
         roles = self._sync_roles()
-        if {"master", "slave"} <= set(roles) and self._has("SYNCSEL"):
-            rows.append(("sync-sel", "SYNCSEL", 0, (roles["master"], roles["slave"])))
+        if not ({"master", "slave"} <= set(roles) and self._has("SYNCSEL")):
+            return []
+        return [("sync-sel", "SYNCSEL", 0, (roles["master"], roles["slave"]))]
+
+    def _test_pattern_rows(self) -> List[Tuple[str, str, int, Tuple[int, ...]]]:
+        """The test-pattern row, where one register enables the pattern."""
         tp = self._d.raw("test_pattern")
-        if tp and len(tp.get("enable") or {}) == 1:
-            (reg, on), = tp["enable"].items()
-            off = tp["disable"][reg]
-            rows.append(("test-pattern", str(reg), 0,
-                         (to_int(off), to_int(on), self._d.reg(str(tp["select"])))))
-        if self._has("BLKLEVEL"):
-            rows.append(("black-level", "BLKLEVEL", 0, ()))
-        return rows
+        if not (tp and len(tp.get("enable") or {}) == 1):
+            return []
+        (reg, on), = tp["enable"].items()
+        off = tp["disable"][reg]
+        return [("test-pattern", str(reg), 0, (to_int(off), to_int(on), self._d.reg(str(tp["select"]))))]
 
 
-def bind(descriptor: Descriptor) -> SonyImx:
-    """The family bound to a descriptor's facts."""
-    return SonyImx(descriptor)
+def bind(facts: Facts) -> SonyImx:
+    """The family bound to a chip's facts."""
+    return SonyImx(facts)
+
+
+def records():
+    """The family's part of the cam trailer (`FamilyRecords`)."""
+    return RECORDS

@@ -1,0 +1,126 @@
+// Copyright (c) 2026 Aliensense.
+// SPDX-License-Identifier: Apache-2.0
+//
+// The base tree a Modalix port overlay lands on, written from the labels
+// the package's port overlay references (boot/port.dts and the templates
+// it composes): each CSI port's capture chain, its receiver's input endpoint
+// and a capture endpoint per virtual channel. The camera mux and its
+// branches stand for the bus overlay's (boot/bus.dts), which boots before
+// any port overlay. Compile it with `dtc -@` so an overlay finds its labels.
+
+/dts-v1/;
+
+/ {
+	compatible = "aliensense,modalix-fixture";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	mipi_dphy_rx1: mipi-dphy-rx-1 {
+		status = "disabled";
+	};
+
+	axi_vdma1: axi-vdma-1 {
+		status = "disabled";
+	};
+
+	v4l2vdma1: v4l2vdma-1 {
+		status = "disabled";
+	};
+
+	csi1: csi-1 {
+		status = "disabled";
+
+		port {
+			csi10in: endpoint {
+			};
+		};
+	};
+
+	v4l2video1: v4l2video-1 {
+		status = "disabled";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				raw10in: endpoint {
+					status = "disabled";
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				raw11in: endpoint {
+					status = "disabled";
+				};
+			};
+		};
+	};
+
+	mipi_dphy_rx2: mipi-dphy-rx-2 {
+		status = "disabled";
+	};
+
+	axi_vdma2: axi-vdma-2 {
+		status = "disabled";
+	};
+
+	v4l2vdma2: v4l2vdma-2 {
+		status = "disabled";
+	};
+
+	csi2: csi-2 {
+		status = "disabled";
+
+		port {
+			csi20in: endpoint {
+			};
+		};
+	};
+
+	v4l2video2: v4l2video-2 {
+		status = "disabled";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				raw20in: endpoint {
+					status = "disabled";
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				raw21in: endpoint {
+					status = "disabled";
+				};
+			};
+		};
+	};
+
+	nxs-cam-i2cmux {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+};

@@ -1,0 +1,5 @@
+# aliensense: the camera buses by the aliases the machine's own rules name,
+# the kernel door driver's node and the capture nodes, each the operator's.
+SUBSYSTEM=="i2c-dev", SYMLINK=="i2c-cam*", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="misc", KERNEL=="nxs-door", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="video4linux", OWNER="$operator", MODE="0600"

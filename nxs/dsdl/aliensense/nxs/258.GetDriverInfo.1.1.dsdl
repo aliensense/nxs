@@ -1,0 +1,35 @@
+# Full driver-info snapshot — the Cyphal projection of the I2C info window,
+# the source the host's read_* getters poll.
+# socket 0xFF returns the running sampling personality's full snapshot (name
+# + runtime fields); a `StoreSocket` peeks the store (name + counts, runtime
+# fields zeroed). The socket_* fields say of a socket what the I2C store
+# directory says, with the image's CRC-32: a host tells the image a socket
+# holds and whether it runs. A FILE socket, 16 to 31, answers its label as
+# the name, its state and its CRC-32, and every other field 0: a host reads
+# the kind from the socket's number.
+
+uint8 socket
+
+@extent 48 * 8
+
+---
+
+uint8[<=16] name        # loaded driver name (ASCII)
+uint8 sample_size       # bytes per produced sample
+uint8 running_socket    # CLICK while the main VM runs a stored image; 0xFF for a transient one
+uint8 num_outputs       # declared output fields
+uint8 num_params        # declared parameters
+uint8 time_source       # 0=local monotonic, 1=PPS-synced
+uint8 vm_state          # 0=idle, 1=running, 2=error
+uint8 runner_state      # 0=no_driver 1=loading 2=probing 3=measuring 5=probe_failed
+uint8 error_code        # most-recent error (sticky until RESET)
+uint8 status_byte       # bit0=sample_ready bit1=error bit7=running
+uint8 sockets_held      # store sockets that hold an image or a file; a host asks for the 32 numbers in turn until it has seen this many
+uint8 probe_retries     # failed probe attempts since the personality last started, wrapping
+uint8 i2c_addr          # latched mikroBUS I2C address (0 if none)
+uint16 sample_count     # VM sample counter at snapshot
+uint8 socket_model      # a socket's ExecutionModel: 0=loop 1=entries 2=schedule; 0xFF for an empty socket and for socket 0xFF; 0 for a FILE socket
+uint8 socket_state      # a socket's SocketState: 1=held 2=running; 0xFF for an empty socket and for socket 0xFF
+uint32 socket_crc       # CRC-32 (IEEE) of the image or the file a socket holds; 0 for an empty socket and for socket 0xFF
+
+@extent 128 * 8

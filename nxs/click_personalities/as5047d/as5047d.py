@@ -10,7 +10,7 @@ Pins: none (no data-ready output; ABI/UVW/PWM outputs unused).
 mikroE Click: https://www.mikroe.com/magnetic-rotary-4-click
 """
 
-from nxs import RegisterClickPersonality, Sample, SpiProfile
+from nxs.sensor import RegisterClickPersonality, Sample, SpiProfile
 
 _TWO_PI = 6.283185307179586
 
@@ -40,6 +40,8 @@ class As5047d(RegisterClickPersonality):
     # No identity register; every response is error-flag and parity gated.
     WHO_AM_I_VALUES = []
     WHO_AM_I_SKIP_REASON = "no identity register; SPI reads are error-flag + parity gated"
+    # No register names the part, and the probe asserts none.
+    PROBE_STRENGTH = "presence"
 
     # ── Command words (compile-time constants) ──────────
     # ANGLECOM (0x3FFF): DAEC-compensated absolute angle read command.
@@ -47,7 +49,7 @@ class As5047d(RegisterClickPersonality):
 
     def configure(self, config):
         # No rate register: sample_rate patches the poll interval only.
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
 
         # Full turn = 2^14 counts: the divisor is the count space 16384,
         # not the maximum code 16383.

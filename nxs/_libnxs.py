@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The binding of libnxs over the library's C ABI (`nxs.h`): the bus
-handle and the run of a hub or sensor image on it. The unit client over
-the three wires is `nxs._libnxs_unit`, a port's graph image
-`nxs._libnxs_graph`.
+handle and the run of an NXS Hub or sensor image on it. A port's graph image
+is `nxs._libnxs_graph`. The pod client over the three wires is
+`nxs.personality._libnxs_pod`, over the library of its own, libnxs-pod
+(`nxs.personality._libnxs_device`).
 
 The library is found at `$NXS_LIBNXS`, then beside this module under
 `_lib/`, then in the source tree's `build-posix/`."""
@@ -41,7 +42,7 @@ class _Msg(ctypes.Structure):
 
 
 class _Param(ctypes.Structure):
-    _fields_ = [("index", ctypes.c_uint8), ("value", ctypes.c_uint32)]
+    _fields_ = [("index", ctypes.c_uint16), ("value", ctypes.c_uint32)]
 
 
 class _Report(ctypes.Structure):
@@ -50,17 +51,12 @@ class _Report(ctypes.Structure):
                 ("addr", ctypes.c_uint8), ("probing", ctypes.c_uint8),
                 ("error", ctypes.c_char * _ERROR_LEN), ("num_params", ctypes.c_uint8),
                 ("params", ctypes.c_uint32 * MAX_PARAMS), ("reg_reads", ctypes.c_uint32),
-                ("reg_writes", ctypes.c_uint32)]
+                ("reg_writes", ctypes.c_uint32), ("probed", ctypes.c_uint8), ("probe", ctypes.c_uint8),
+                ("elapsed_ms", ctypes.c_uint32)]
 
 
 class _Refusal(ctypes.Structure):
     _fields_ = [("device_errno", ctypes.c_int), ("reason", ctypes.c_char * _REASON_LEN)]
-
-
-class _SlotInfo(ctypes.Structure):
-    _fields_ = [("name", ctypes.c_char * _NAME_LEN), ("kind", ctypes.c_uint8),
-                ("num_params", ctypes.c_uint8), ("num_outputs", ctypes.c_uint8),
-                ("i2c_addr", ctypes.c_uint8)]
 
 
 _TRACE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(_Msg), ctypes.c_int)
@@ -93,6 +89,15 @@ def library_path() -> Path:
     raise LibraryMissing(f"{_NAME} not found (looked at {', '.join(map(str, candidates))})")
 
 
+def steps() -> Tuple[str, str]:
+    """The next steps where libnxs, the executor, is not installed for this
+    platform: the platform wheel's install, or the variable that names the
+    library."""
+    from nxs import extras
+
+    return extras.reinstall_step("the platform wheel carries the executor"), f"{ENV}=<path to libnxs.so>"
+
+
 def _load() -> ctypes.CDLL:
     global _lib
     if _lib is None:
@@ -104,6 +109,8 @@ def _load() -> ctypes.CDLL:
         lib.nxs_bus_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
         lib.nxs_bus_open_scripted.restype = ctypes.c_void_p
         lib.nxs_bus_open_scripted.argtypes = [_READ_FN, _WRITE_FN, ctypes.c_void_p]
+        lib.nxs_bus_bind_lock.restype = ctypes.c_int
+        lib.nxs_bus_bind_lock.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         lib.nxs_bus_set_trace.restype = None
         lib.nxs_bus_set_trace.argtypes = [ctypes.c_void_p, _TRACE_FN, ctypes.c_void_p]
         lib.nxs_bus_close.restype = None
@@ -112,16 +119,17 @@ def _load() -> ctypes.CDLL:
         lib.nxs_run.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_char_p,
                                 ctypes.c_size_t, ctypes.POINTER(_Param), ctypes.c_size_t,
                                 ctypes.POINTER(_Report)]
-        lib.nxs_unit_open_i2c.restype = ctypes.c_void_p
-        lib.nxs_unit_open_i2c.argtypes = [ctypes.c_void_p, ctypes.c_uint8,
-                                          ctypes.POINTER(ctypes.c_int)]
-        lib.nxs_unit_close.restype = None
-        lib.nxs_unit_close.argtypes = [ctypes.c_void_p]
-        lib.nxs_unit_last_refusal.restype = None
-        lib.nxs_unit_last_refusal.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Refusal)]
         _declare_bus(lib)
         _lib = lib
     return _lib
+
+
+def live(handle: int, what: str) -> int:
+    """`handle`, a binding's native handle; RuntimeError naming `what` once
+    it is closed, since the library dereferences the handle it is given."""
+    if not handle:
+        raise RuntimeError(f"libnxs: {what} is closed")
+    return handle
 
 
 def _declare_bus(lib: ctypes.CDLL) -> None:
@@ -130,6 +138,7 @@ def _declare_bus(lib: ctypes.CDLL) -> None:
     u8p = ctypes.POINTER(ctypes.c_uint8)
     for name, args in (("nxs_bus_lock", [ctypes.c_void_p, ctypes.c_uint32]),
                        ("nxs_bus_unlock", [ctypes.c_void_p]),
+                       ("nxs_bus_held", [ctypes.c_void_p]),
                        ("nxs_bus_probe", [ctypes.c_void_p, ctypes.c_uint8]),
                        ("nxs_bus_read", [ctypes.c_void_p, ctypes.c_uint8, u8p, ctypes.c_size_t,
                                          u8p, ctypes.c_size_t]),
@@ -137,10 +146,18 @@ def _declare_bus(lib: ctypes.CDLL) -> None:
         fn = getattr(lib, name)
         fn.restype = ctypes.c_int
         fn.argtypes = args
+    lib.nxs_bus_note_held.restype = None
+    lib.nxs_bus_note_held.argtypes = [ctypes.c_char_p, ctypes.c_int]
+
+
+def note_held(device: str, held: bool) -> None:
+    """Note on the calling thread that it holds the bus at `device` through a lock another program took for
+    it, or that the hold ended (`nxs_bus_note_held`): the thread's calls on that bus take no lock of their own."""
+    _load().nxs_bus_note_held(device.encode(), 1 if held else 0)
 
 
 def _declare(lib: ctypes.CDLL) -> None:
-    """The unit client's signatures; the module that uses them registers itself."""
+    """The signatures of the library's other slices; the module that uses them registers itself."""
     for declare in _DECLARERS:
         declare(lib)
 
@@ -196,7 +213,7 @@ def _report(report: _Report) -> Report:
 
 @dataclass(frozen=True)
 class Refusal:
-    """What a unit refused with: its own errno numbering and the reason."""
+    """What a pod refused with: its own errno numbering and the reason."""
     device_errno: int
     reason: str
 
@@ -225,65 +242,90 @@ class Bus:
         return cls(handle)
 
     @classmethod
-    def scripted(cls, read: Optional[ReadFn], write: Optional[WriteFn]) -> "Bus":
+    def scripted(cls, read: Optional[ReadFn], write: Optional[WriteFn],
+                 device: Optional[str] = None) -> "Bus":
         """A bus answered by Python: `read(addr, header, length)` returns the
         bytes to answer or a negative errno, `write(addr, data)` returns 0
         or a negative errno. An exception in either fails the transaction
-        with EIO and is raised again when the run returns."""
+        with EIO and is raised again when the run returns. A bus that
+        stands for the device at `device` shares that device's lock
+        (`nxs_bus_bind_lock`), so the tool's hold of it covers the bus."""
         bus = cls(0)
+        read_cb = _READ_FN(bus._scripted_read(read))
+        write_cb = _WRITE_FN(bus._scripted_write(write))
+        bus._keep += [read_cb, write_cb]
+        bus._handle = _load().nxs_bus_open_scripted(read_cb, write_cb, None)
+        if not bus._handle:
+            raise MemoryError("libnxs: no bus handle")
+        if device is not None:
+            rc = _load().nxs_bus_bind_lock(bus._handle, device.encode())
+            if rc != 0:
+                bus.close()
+                raise OSError(-rc, os.strerror(-rc), device)
+        return bus
 
+    def _scripted_read(self, read: Optional[ReadFn]) -> Callable:
+        """The C read callback of a scripted bus over `read`: ENOSYS where
+        there is none, EIO for an exception or a short answer, which this
+        bus keeps to raise when the run returns."""
         def c_read(_ctx, addr, header, header_len, out, out_len):
             if read is None:
                 return -errno.ENOSYS
             try:
                 answer = read(addr, bytes(header[:header_len]) if header_len else b"", out_len)
             except BaseException as exc:
-                bus._failure = exc
+                self._failure = exc
                 return -errno.EIO
             if isinstance(answer, int):
                 return answer
             if len(answer) != out_len:
                 # A short answer would leave the tail of the VM's buffer as
                 # whatever an earlier read left there.
-                bus._failure = ValueError(
+                self._failure = ValueError(
                     f"scripted read of {out_len} bytes at 0x{addr:02x} answered {len(answer)}")
                 return -errno.EIO
             for i, b in enumerate(answer):
                 out[i] = b
             return 0
 
+        return c_read
+
+    def _scripted_write(self, write: Optional[WriteFn]) -> Callable:
+        """The C write callback of a scripted bus over `write`: ENOSYS where
+        there is none, EIO for an exception, which this bus keeps to raise
+        when the run returns."""
         def c_write(_ctx, addr, data, length):
             if write is None:
                 return -errno.ENOSYS
             try:
                 return int(write(addr, bytes(data[:length])))
             except BaseException as exc:
-                bus._failure = exc
+                self._failure = exc
                 return -errno.EIO
 
-        read_cb = _READ_FN(c_read)
-        write_cb = _WRITE_FN(c_write)
-        bus._keep += [read_cb, write_cb]
-        bus._handle = _load().nxs_bus_open_scripted(read_cb, write_cb, None)
-        if not bus._handle:
-            raise MemoryError("libnxs: no bus handle")
-        return bus
+        return c_write
 
     def _live(self) -> int:
-        """The native handle; RuntimeError once the bus is closed, since the
-        library dereferences the handle it is given."""
-        if not self._handle:
-            raise RuntimeError("libnxs: the bus is closed")
-        return self._handle
+        return live(self._handle, "the bus")
 
     def lock(self, timeout_s: float = 10.0) -> None:
-        """Take the bus lock every tool run shares; OSError(EBUSY) past `timeout_s`."""
+        """Take this bus's lock every tool run shares, for the calling
+        thread; OSError(EBUSY) past `timeout_s`."""
         rc = _load().nxs_bus_lock(self._live(), int(timeout_s * 1000))
         if rc != 0:
             raise OSError(-rc, os.strerror(-rc), "the bus lock")
 
     def unlock(self) -> None:
-        _load().nxs_bus_unlock(self._live())
+        """Release the calling thread's hold; OSError(EINVAL) where this
+        thread holds nothing, and the hold stands."""
+        rc = _load().nxs_bus_unlock(self._live())
+        if rc != 0:
+            raise OSError(-rc, os.strerror(-rc), "the bus lock")
+
+    def held(self) -> bool:
+        """Whether the calling thread holds this bus: through this handle, another handle of its device or of
+        every bus, or a note (`note_held`)."""
+        return _load().nxs_bus_held(self._live()) == 1
 
     def probe(self, addr: int) -> bool:
         """Whether a device acknowledges `addr`."""

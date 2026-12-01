@@ -1,0 +1,7 @@
+# The `gstreamer` node: the GStreamer source element `nxssrc`, which `nxs install`
+# builds on the host from its sources in `nxs_gst/`, and the block type `encoder`
+# (`encoder.py`).
+type: gstreamer
+# The plugin the build installs, and the oldest GStreamer it builds against.
+plugin: libgstnxs.so
+gstreamer: "1.20"

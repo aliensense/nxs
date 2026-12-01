@@ -1,357 +1,200 @@
-"""What a command addresses: the node grammar it rewrites, the manifest link behind a unit, and the transport that opens."""
+"""The node grammar a command line rewrites: `nxs <node> run|set` to the
+action with the node it addresses, and the command lines of release 1.2.0
+this release answers with the command that does their work."""
 
-import os
-import sys
+import re
 
-from nxs._generated_constants import CyphalDefaults
-from nxs.transports import open_client
-from nxs import experimental
+#: The tool's commands: the first word after the flags that is no node.
+COMMANDS = frozenset({"compose", "up", "down", "describe", "run", "set", "generate", "install", "mcp",
+                      "personality", "ros2"})
+#: The flags before the command that take a value of their own.
+_VALUED = frozenset({"-t", "--transport", "--local-node-id", "-b", "--bus", "-p", "--port",
+                     "--baud", "--mtu", "--remote-node-id", "-a", "--addr"})
+#: Release 1.2.0's flag before the command that named the NXS Pod in front of its word (`--unit imu-front`).
+_UNIT = "--unit"
 
 
-def _default_can_mtu():
-    """$NXS_CAN_MTU as the --mtu default, validated against the choices here
-    since argparse never checks a default."""
-    raw = os.environ.get('NXS_CAN_MTU', '64')
-    try:
-        value = int(raw, 0)
-    except ValueError:
-        value = None
-    if value not in (8, 64):
-        print(f"nxs: ignoring NXS_CAN_MTU={raw!r} (must be 8 or 64); using 64",
-              file=sys.stderr)
-        return 64
-    return value
+def first_word(argv) -> int:
+    """The index in `argv` of the first word after the flags, `len(argv)` where none follows them."""
+    at = 1
+    while at < len(argv) and argv[at].startswith("-"):
+        at += 2 if argv[at] in _VALUED else 1
+    return at
 
-def _default_local_node_id():
-    """$NXS_LOCAL_NODE_ID as the --local-node-id default, or None to let the
-    transport claim the stock HOST_NODE_ID. Junk is dropped loudly here: an
-    uncaught ValueError out of argparse's default would abort every command,
-    including the ones that never open a Cyphal node."""
-    raw = os.environ.get('NXS_LOCAL_NODE_ID')
-    if not raw:
+
+def _missing_value(flag):
+    """Refuses `flag` with no value as argparse refuses a flag missing its own: the usage, then the error."""
+    from nxs.cli import build_parser
+
+    build_parser().error(f"argument {flag}: expected one argument")
+
+
+def _pod_first(argv):
+    """`nxs --unit <pod> …` and `nxs --unit=<pod> …` to `nxs <pod> …`: release
+    1.2.0's flag named the NXS Pod in front of the word, so the line then reads
+    as that pod-first line does. A `--unit` with no value is refused."""
+    at, pod, kept = 1, None, []
+    while at < len(argv) and argv[at].startswith("-"):
+        flag, valued, value = argv[at].partition("=")
+        if flag == _UNIT:
+            pod, at = _unit_pod(argv, at, valued, value)
+            continue
+        step = 2 if argv[at] in _VALUED else 1
+        kept += argv[at:at + step]
+        at += step
+    return argv if pod is None else [argv[0], *kept, pod, *argv[at:]]
+
+
+def _unit_pod(argv, at: int, valued: str, value: str):
+    """`(pod, index after it)` of the `--unit` at `argv[at]`, its value after `=` where `valued`, else the
+    next word. A `--unit` with no value is refused."""
+    pod = value if valued else (argv[at + 1] if at + 1 < len(argv) else "")
+    if not pod or (not valued and pod.startswith("-")):
+        _missing_value(_UNIT)
+    return pod, at + (1 if valued else 2)
+
+
+def _node_rewrite(argv):
+    """`nxs <node> run|set …` to `nxs run|set --node <node> …`, after
+    `--unit <pod>` is read as the pod in front of the word: the node decides
+    what runs, the action what happens. Every other command line stands as it
+    is."""
+    argv = _pod_first(argv)
+    at = first_word(argv)
+    if at + 1 >= len(argv) or argv[at] in COMMANDS or argv[at + 1] not in ("run", "set"):
+        return argv
+    return [*argv[:at], argv[at + 1], "--node", argv[at], *argv[at + 2:]]
+
+
+_POD = "<nxs-pod>"
+#: Each command line of release 1.2.0 that this release has not, by its words, with the one command that
+#: does its work. `cam`'s words were the camera port's (`nxs cam0 A on`).
+RETIRED = {
+    ("assets",): "nxs install",
+    ("assets", "install"): "nxs install",
+    ("tune",): "nxs generate --freeze",
+    ("host", "info"): "nxs describe host",
+    ("host", "modes"): "nxs describe host",
+    ("switch",): "nxs compose",
+    ("probe",): "nxs describe",
+    ("status",): "nxs describe",
+    ("upload",): f"nxs {_POD} run upload <name>",
+    ("caps",): f"nxs describe {_POD}",
+    ("recover",): f"nxs {_POD} run bootloader",
+    ("reboot",): f"nxs {_POD} run reboot",
+    ("confirm-fw",): f"nxs {_POD} run confirm",
+    ("identify",): f"nxs {_POD} run identify",
+    ("push-fw",): f"nxs {_POD} run firmware <image>",
+    ("get",): f"nxs describe {_POD}",
+    ("map",): f"nxs {_POD} run check",
+    ("map", "check"): f"nxs {_POD} run check",
+    ("stream",): f"nxs {_POD} run view",
+    ("store",): "nxs compose",
+    **{("store", word): "nxs compose" for word in ("ls", "save", "rm", "clear", "cycle")},
+    ("timesync",): "nxs compose",
+    ("cam",): "nxs describe <port>",
+    ("cam", "on"): "nxs up <port>",
+    ("cam", "off"): "nxs down <port>",
+    ("cam", "stream"): "nxs host run view <port>",
+    ("cam", "capture"): "nxs up <port>",
+    ("cam", "status"): "nxs describe <port>",
+    ("cam", "caps"): "nxs describe <port>/<link>",
+    ("cam", "get"): "nxs describe <port>/<link>",
+    ("cam", "set"): "nxs <camera node> set <parameter>=<value>",
+    ("calibrate",): f"nxs {_POD} run calibrate",
+    **{("calibrate", word): f"nxs {_POD} run calibrate {word}"
+       for word in ("gyro", "accel", "mag", "encoder-zero", "show", "reset")},
+    ("commission",): f"nxs {_POD} run commission",
+    ("on",): "nxs up",
+    ("off",): "nxs down",
+}
+#: `upload -o <file>` compiled alone, with no NXS Pod.
+_UPLOAD_ALONE = "nxs personality check <path> -o <file>"
+#: The words release 1.2.0 took after an NXS Pod's name (`nxs imu-front status`, `--unit imu-front`), where
+#: they differ from the bare word's.
+_POD_WORDS = {"probe": f"nxs describe {_POD}", "status": f"nxs describe {_POD}", "ros2": f"nxs ros2 --pod {_POD}"}
+_POD_VERBS = frozenset({"upload", "caps", "recover", "reboot", "confirm-fw", "identify", "push-fw", "get",
+                        "map", "stream", "store", "timesync", "calibrate", "commission", *_POD_WORDS})
+#: The words release 1.2.0 took after a camera port, its links between: the command that does each one's
+#: work at the port (`{port}`), at each link named (`{at}`) or at the one link named (`{one}`).
+_PORT_WORDS = {"on": "nxs up {one}", "off": "nxs down {port}", "stream": "nxs host run view {at}",
+               "capture": "nxs up {port}", "status": "nxs describe {one}", "caps": "nxs describe {one}",
+               "get": "nxs describe {one}", "set": "nxs <camera node> set <parameter>=<value>"}
+#: The word release 1.2.0 read after a camera port that had none (`nxs cam0 A`).
+_PORT_ALONE = "status"
+#: A camera port's name: the host's camera connector.
+_PORT = re.compile(r"cam\d+")
+
+
+def _said(words):
+    """The fact of a command line of release 1.2.0, by the words its user typed."""
+    return f"nxs {' '.join(words)}: a command of release 1.2.0"
+
+
+def retired(argv):
+    """`(fact, next command)` for a command line of release 1.2.0 that this release has not, None for any
+    other. It reads the line the node grammar rewrote, so a live `nxs <node> run|set` line is never one."""
+    words = argv[first_word(argv):]
+    if not words or words[0] in COMMANDS:
         return None
-    try:
-        return int(raw, 0)
-    except ValueError:
-        print(f"nxs: ignoring NXS_LOCAL_NODE_ID={raw!r} (not an integer); "
-              f"using {CyphalDefaults.HOST_NODE_ID}", file=sys.stderr)
+    if (said := _line(words)) is not None:
+        return said
+    if words[1:2] == ["describe"] and ":" not in words[0] and not _PORT.fullmatch(words[0]):
+        # Release 1.2.0 never ran a node before `describe`: the fact is where the node goes.
+        return f"nxs {words[0]} describe: the node follows describe", f"nxs describe {words[0]}"
+    # One node in front of a retired line answers with that line, as release 1.2.0's `--unit <node>` did.
+    return _line(words[1:])
+
+
+def _line(words):
+    """`(fact, next command)` for `words` that begin a command line of release 1.2.0, None for any other."""
+    if not words or words[0] in COMMANDS:
         return None
+    if (said := _retired_words(words)) is not None:
+        return said
+    return _addressed(words)
 
-def _default_transport():
-    """Transport used when -t is omitted: $NXS_TRANSPORT if set, else the
-    per-platform default."""
-    env = os.environ.get('NXS_TRANSPORT')
-    if env:
-        return env.strip().lower()
-    if sys.platform == 'darwin' or sys.platform == 'win32':
-        return 'cyphal-serial'
-    return 'i2c'
 
-def _manifest_unit(unit_name: str):
-    """Resolve a unit from the suite manifest, for `--unit` addressing.
-    Exits with a clear message on any miss."""
-    import os
-
-    from nxs.suite import default_config_path
-    from nxs.suite.schema import ManifestError, load_suite_config
-
-    path = default_config_path()
-    if not os.path.exists(path):
-        raise SystemExit(f"nxs: --unit needs a suite manifest; none at {path}")
-    try:
-        cfg = load_suite_config(path)
-    except (ManifestError, OSError) as e:
-        raise SystemExit(f"nxs: --unit: {e}") from None
-    for unit in cfg.units:
-        if unit.name == unit_name:
-            return unit
-    raise SystemExit(f"nxs: no unit named {unit_name!r} in {path}")
-
-def _pick_unit_link(unit):
-    """The unit's management link, the first whose device answers a probe in
-    declared order, with its open transport; the first link blind when none answers."""
-    for link in unit.links:
-        transport = None
-        try:
-            transport = open_client(link.transport, **link.client_kwargs())
-            if transport.probe():
-                return link, transport
-        except Exception:
-            pass
-        if transport is not None:
-            try:
-                transport.close()
-            except Exception:
-                pass
-    return unit.links[0], None
-
-def _apply_unit_link(args, link):
-    """Sync the display/decision args to a manifest-resolved `--unit` link, so
-    a command that prints its target shows the real link."""
-    args.transport = link.transport
-    if link.transport == 'i2c':
-        args.bus, args.addr = link.bus, link.address
-    elif link.transport == 'cyphal-can':
-        args.port, args.remote_node_id = link.iface, link.node_id
-    elif link.transport == 'cyphal-serial':
-        args.port = link.port
-        if link.baud is not None:
-            args.baud = link.baud
-
-def _resolve_default_link(args, opener=None):
-    """No -b and no $NXS_BUS: the manifest names the bus, and one unit with an
-    i2c link supplies bus and address; else the platform's camera buses are swept."""
-    import os
-
-    from nxs.suite import default_config_path
-    from nxs.suite.schema import ManifestError, load_suite_config
-
-    hint = ("no I2C bus given — pass -b/--bus, set $NXS_BUS, or declare "
-            "the unit in suite.yaml and use --unit")
-    path = default_config_path()
-    links = []
-    if os.path.exists(path):
-        # A manifest that does not parse never yields to the sweep: the
-        # operator's declaration is not bypassed because it is broken.
-        try:
-            cfg = load_suite_config(path)
-        except (ManifestError, OSError):
-            raise SystemExit(f"nxs: {hint}") from None
-        links = [(u.name, l) for u in cfg.units for l in u.links
-                 if l.transport == 'i2c']
-    if len(links) == 1:
-        args.bus, args.addr = links[0][1].bus, links[0][1].address
-        return
-    if links:
-        names = ", ".join(sorted({n for n, _ in links}))
-        raise SystemExit(f"nxs: several i2c units in {path} ({names}) — "
-                         f"say --unit NAME or pass -b/--bus")
-    hits, swept = _units_on_camera_buses(opener)
-    if len(hits) == 1:
-        args.bus, args.addr = hits[0].bus, hits[0].address
-        return
-    if hits:
-        found = ", ".join(h.describe() for h in hits)
-        raise SystemExit(f"nxs: several NXS units on the camera buses "
-                         f"({found}) — pass -b/--bus and -a/--addr, or "
-                         f"declare them in suite.yaml and use --unit")
-    if swept:
-        from nxs.suite.scan import I2C_ADDRESSES
-        asked = "/".join(f"{a:#04x}" for a in I2C_ADDRESSES)
-        hint += f"; nothing answered at {asked} on {', '.join(swept)}"
-    raise SystemExit(f"nxs: {hint}")
-
-def _units_on_camera_buses(opener=None):
-    """(links of the units answering on the platform's camera buses,
-    the port names swept). Empty off-target."""
-    from nxs import host as host_layer
-    from nxs.suite.scan import scan_bus_units
-
-    try:
-        buses = host_layer.current().camera_buses()
-    except Exception:
-        return [], []
-    hits = []
-    for name in sorted(buses):
-        hits += [found.link for found
-                 in scan_bus_units(buses[name], opener=opener or open_client)]
-    return hits, sorted(buses)
-
-def _open_transport(args):
-    """Build a transport from --transport and its flags, or from the named
-    unit's manifest link under `--unit`. A missing `--port` is autodetected."""
-    if getattr(args, 'unit', None):
-        link, transport = _pick_unit_link(_manifest_unit(args.unit))
-        _apply_unit_link(args, link)
-        if transport is not None:
-            return transport
-        return open_client(link.transport, **link.client_kwargs())
-    # The transport-to-class table lives in open_client(); this assembles the
-    # CLI-derived kwargs and delegates.
-    if args.transport == 'i2c':
-        if args.bus is None:
-            _resolve_default_link(args)
-        return open_client('i2c', bus=args.bus, address=args.addr)
-    # A node-ID of None lets each Cyphal client fall back to its own default;
-    # only forward an explicit --remote-node-id (i2c ignores it).
-    cyphal_kwargs = {}
-    if getattr(args, 'remote_node_id', None) is not None:
-        cyphal_kwargs['remote_node_id'] = args.remote_node_id
-    if getattr(args, 'local_node_id', None) is not None:
-        cyphal_kwargs['local_node_id'] = args.local_node_id
-    if args.transport == 'cyphal-serial':
-        if not args.port:
-            from nxs.serial_util import autodetect_serial_port
-            args.port = autodetect_serial_port()
-            if not args.port:
-                raise SystemExit(
-                    "no serial port: autodetect found zero or many — "
-                    "pass --port explicitly.")
-        return open_client('cyphal-serial', port=args.port, baud=args.baud,
-                           **cyphal_kwargs)
-    if args.transport == 'cyphal-can':
-        # --port carries the SocketCAN interface name for CAN (e.g. can0).
-        return open_client('cyphal-can', can_iface=(args.port or 'can0'),
-                           can_mtu=args.mtu, **cyphal_kwargs)
-    raise ValueError("unknown transport")
-
-# Camera-family verbs owned by the port/link node; everything else on a
-# node routes to the link's NXS unit.
-_CAM_VERBS = {"on", "off", "stream", "capture", "status", "caps",
-              "get", "set"}
-
-# Verbs no unit command claims, so they route to the camera family even
-# with no port token in front.
-_CAM_ONLY_VERBS = {"on", "off"}
-
-def _manifest_nodes():
-    """(port names, unit names) from suite.yaml; empty when absent."""
-    from nxs.suite import default_config_path
-    from nxs.suite.schema import ManifestError, load_suite_config
-    try:
-        cfg = load_suite_config(default_config_path())
-    except (ManifestError, OSError):
-        return {}, set()
-    return cfg.ports, {u.name for u in cfg.units}
-
-def _manifest_refusal():
-    """The refusal of a declaration that does not load, None for one that
-    loads or is absent."""
-    import os
-
-    from nxs.suite import default_config_path
-    from nxs.suite.schema import ManifestError, load_suite_config
-    path = default_config_path()
-    if not os.path.exists(path):
-        return None
-    try:
-        load_suite_config(path)
-    except ManifestError as exc:
-        return str(exc)
-    except OSError:
-        return None
+def _retired_words(words):
+    """`(fact, next command)` for `words` that begin with a retired command's own words, None for others."""
+    if tuple(words[:2]) in RETIRED:
+        return _said(words[:2]), RETIRED[tuple(words[:2])]
+    if (words[0],) in RETIRED:
+        alone = words[0] == "upload" and ("-o" in words or "--output" in words)
+        return _said(words[:1]), _UPLOAD_ALONE if alone else RETIRED[(words[0],)]
     return None
 
 
-def _commands() -> set:
-    """The tool's commands, as its parser names them."""
-    import argparse
+def _addressed(words):
+    """`(fact, next command)` for `words` that name a camera port, its links after it, or an NXS Pod in front
+    of a word of release 1.2.0; None for any other."""
+    port, links, rest = _port_links(words)
+    if rest:
+        verb, typed = rest[0], len(words) - len(rest) + 1
+    elif _PORT.fullmatch(port):
+        verb, typed = _PORT_ALONE, len(words)
+    else:
+        return None
+    if _PORT.fullmatch(port) and verb in _PORT_WORDS:
+        return _port_line(words[:typed], port, links, verb)
+    if verb in _POD_VERBS:
+        return _said(words[:typed]), _POD_WORDS.get(verb) or RETIRED[(verb,)]
+    return None
 
-    from nxs.cli import build_parser
-    return {name for action in build_parser()._actions
-            if isinstance(action, argparse._SubParsersAction) for name in action.choices}
 
-
-def _unit_behind(port, link):
-    """`(link name, unit name)` of the unit riding a port link; refuses
-    ambiguity by listing."""
-    carried = [(l.name, l.unit.name) for l in port.links if l.unit]
-    if link is not None:
-        for lname, uname in carried:
-            if lname == link:
-                return lname, uname
-        raise SystemExit(f"no unit on {port.name}/{link}")
-    if len(carried) == 1:
-        return carried[0]
-    if not carried:
-        raise SystemExit(f"no units on port {port.name}")
-    choices = ", ".join(f"{l}:{u}" for l, u in carried)
-    raise SystemExit(f"port {port.name} carries several units ({choices}) "
-                     f"— name the link")
-
-def _platform_ports():
-    """Camera ports this machine exposes ({} off-target or on error)."""
-    from nxs import host as host_layer
-    try:
-        return host_layer.current().camera_buses()
-    except Exception:
-        return {}
-
-def _node_rewrite(argv):
-    """`nxs cam0 A on …` and `nxs imu-front status …` to the classic forms: the
-    node decides the wires, the verb the family. A leading `--experimental`
-    unlocks the experimental surface before the parser is built, so the verbs
-    take their deep options."""
-    if len(argv) >= 2 and argv[1] == experimental.FLAG:
-        experimental.enable()
-        rest = _node_rewrite([argv[0], *argv[2:]])
-        return [rest[0], experimental.FLAG, *rest[1:]]
-    if len(argv) < 2 or argv[1].startswith("-"):
-        return argv
-    token = argv[1]
-    port_token, colon_link = (
-        token.split(":", 1) if ":" in token else (token, None))
-    ports, units = _manifest_nodes()
-    if token in units:
-        return [argv[0], "--unit", token, *argv[2:]]
-    declared = port_token in ports
-    plat_ports = {}
-    if not declared:
-        plat_ports = _platform_ports()
-        if port_token not in plat_ports:
-            if token not in _commands():
-                # A node of a declaration that does not load: its refusal,
-                # not the parser's usage.
-                refused = _manifest_refusal()
-                if refused is not None:
-                    raise SystemExit(f"nxs: {refused}")
-            if token in _CAM_ONLY_VERBS:
-                # A bare camera verb lets the port-required refusal name the
-                # ports; verbs shared with units keep their top-level meaning.
-                return [argv[0], "cam", "--_node", *argv[1:]]
-            return argv
-    rest = list(argv[2:])
-    link_names = ({l.name for l in ports[port_token].links} if declared
-                  else {"A", "B"})
-    # A run of link names, not one: the camera verbs take a selector of
-    # several links (`nxs cam0 A B stream`, the line `up` prints as its
-    # own next step), and stopping after the first read the second as
-    # the verb.
-    links = [colon_link.upper()] if colon_link else []
-    while not colon_link and rest and rest[0].upper() in link_names:
+def _port_links(words):
+    """`(port, links, rest)` of `words`: the first word up to a colon, the links named after its colon or as
+    the words after it, and the words after those."""
+    port, _, colon = words[0].partition(":")
+    links = [colon.upper()] if colon else []
+    rest = words[1:]
+    while not colon and rest and rest[0].upper() in ("A", "B"):
         links.append(rest.pop(0).upper())
-    if declared and rest and len(rest[0]) == 1 and rest[0].isalpha():
-        # A link the declaration does not carry: the fact and the key to
-        # add, not the parser's usage.
-        from nxs.suite import default_config_path
-        wanted = rest[0].upper()
-        hub = ports[port_token].hub_node or "<hub>"
-        raise SystemExit(
-            f"{port_token}: no link {wanted} in the declaration "
-            f"(declared: {', '.join(sorted(link_names)) or 'none'})\n"
-            f"  - connections.<camera or pod>.out: [{hub}.links.{wanted}] in "
-            f"{default_config_path()}, then nxs switch")
-    if not rest:
-        rest = ["status"]
-    verb, vargs = rest[0], rest[1:]
-    if verb in _CAM_VERBS:
-        out = [argv[0], "cam", "--_node", "--port", port_token, verb]
-        if links and verb in {"set", "get"}:
-            # set/get name one link as a flag; the rest take a selector.
-            if len(links) > 1:
-                raise SystemExit(
-                    f"nxs {port_token} {verb}: name one link, got "
-                    f"{' '.join(links)}")
-            out += ["--link", links[0]]
-        else:
-            out += links
-        return out + vargs
-    link = links[0] if links else None
-    if declared:
-        if len(links) > 1:
-            raise SystemExit(
-                f"nxs {port_token} {verb}: a unit rides one link, got "
-                f"{' '.join(links)}")
-        _link, unit = _unit_behind(ports[port_token], link)
-        return [argv[0], "--unit", unit, verb, *vargs]
-    # Manifest-less unit verbs ride the bare transport: the port's bus reaches
-    # the link-A unit at its native address. A second link needs a declaration.
-    if link is not None and link != "A":
-        from nxs.generate_seed import pod_alias
-        alias = pod_alias(link)
-        raise SystemExit(
-            f"nxs {port_token} {link}: the unit behind link {link} answers "
-            f"at its alias {alias:#04x}: declare it (a unit node whose out feeds "
-            f"<hub>.links.{link}) or pass -b {plat_ports[port_token]} -a {alias:#04x}")
-    return [argv[0], "--transport", "i2c",
-            "--bus", plat_ports[port_token], verb, *vargs]
+    return port, links, rest
+
+
+def _port_line(typed, port: str, links, verb: str):
+    """`(fact, next command)` of the words `typed` that state `verb` at the camera port `port`'s `links`."""
+    at_links = " ".join(f"{port}/{link}" for link in links) or port
+    one = f"{port}/{links[0]}" if len(links) == 1 else port
+    return _said(typed), _PORT_WORDS[verb].format(port=port, at=at_links, one=one)

@@ -19,49 +19,42 @@ dependencies = [
     "ruamel.yaml",
 ]
 
-# The Cyphal wires are the library's; the extra adds pyserial for the serial
+# The Cyphal transports are the library's; the extra adds pyserial for the serial
 # port autodetect and the bench's port sweep.
 [project.optional-dependencies]
 cyphal = [
     "pyserial",
 ]
-# `nxs mcp` serves the verbs to an AI agent over the Model Context Protocol;
+# `nxs mcp` serves the commands to an AI agent over the Model Context Protocol;
 # the SDK pulls pydantic and an HTTP stack, so it stays an extra.
 mcp = [
     "mcp>=2,<3",
 ]
 # `nxs ros2` runs inside a sourced ROS 2 environment (rclpy comes from the
-# distro, not from pip); the extra is the install marker the verb names.
+# distro, not from pip); the extra is the install marker the command names.
 ros2 = []
 
-# `pip install` this project and `nxs` drops into PATH as a
-# real executable. Points at nxs/cli.py::main().
+# The kernel's two programs. A family's wheel declares its own, and its
+# entry point in `nxs.families` (scripts/wheels/stage.py).
 [project.scripts]
 nxs = "nxs.cli:main"
-nxsd = "nxs.daemon:main"
+nxsd = "nxs.nxsd:main"
 
+# `scripts/wheels` stages the kernel's files alone beside this file, so the
+# wheel takes every package of its staging directory.
 [tool.setuptools.packages.find]
-include = ["nxs*"]
-exclude = ["nxs.tests*"]
+include = ["nxs", "nxs.*"]
 
 # NXS_VERSION is a module-level string literal, which setuptools reads
 # without importing the package.
 [tool.setuptools.dynamic]
 version = {attr = "nxs._generated_constants.NXS_VERSION"}
 
-# The vendored DSDL ships in the wheel so `aliensense-nxs[cyphal]` is self-contained; the
-# ros2/ data (launch file, RViz config) ships too, found via `nxs ros2 --launch-file`.
-# The quiet hub (hubs/<hub>: the manifest, the flows, the wiring, the
-# serdes facts with their blobs, the hub license) is exported there by
-# release.sh before the build and is git-ignored.
+# The vendored DSDL ships in the wheel so `aliensense-nxs[cyphal]` is self-contained.
 [tool.setuptools.package-data]
 nxs = [
-    "dsdl/**/*.dsdl", "dsdl/*.md", "dsdl/LICENSE-*", "ros2/*.launch.py", "ros2/*.rviz",
-    "host/*.rules", "click_personalities/*/*.py", "click_personalities/*/*.yaml", "schemas/*.json",
-    "hubs/*/hub.yaml", "hubs/*/topology.yaml", "hubs/*/flows.py", "hubs/*/flows/*.py",
-    "hubs/*/LICENSE-*",
-    "hubs/*/*/*.yaml", "hubs/*/*/*.py", "hubs/*/*/blobs/*.yaml",
-    "_lib/libnxs.*",
+    "dsdl/**/*.dsdl", "dsdl/*.md", "dsdl/LICENSE-*",
+    "schemas/*.json", "_lib/libnxs.*",
 ]
 
 [project.urls]

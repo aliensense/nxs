@@ -1,0 +1,138 @@
+# Two NXS Hubs, four cameras: an NXS Hub on CAM0 and one on CAM1, an IMX900 NXS Pod on each of the four
+# links, free-running at 30 fps, an IAM20680 Click on the NXS Pod of CAM0's link A.
+# Install: an NXS Hub on CAM0 and one on CAM1; an IMX900 NXS Pod on each link; the IAM20680 Click on the
+# NXS Pod of CAM0's link A.
+# Guide: Four cameras on two NXS Hubs.
+nxs: "1.3"
+nodes:
+  host:
+    type: jetson
+  nxs-hub-cam0:
+    type: maxim,max96792a
+    parameters:
+      csi_lanes: 2
+  ser-cam0-a:
+    type: maxim,max96793
+  nxs-pod-cam0-a:
+    type: nxs-pod
+    parameters:
+      alias: 0x32
+      door: 0x33
+  camera-cam0-a:
+    type: framos,imx900
+    parameters:
+      fps: 30
+      mode: mode6_1920x1080_raw10
+  click-nxs-pod-cam0-a:
+    type: iam20680
+  ser-cam0-b:
+    type: maxim,max96793
+  nxs-pod-cam0-b:
+    type: nxs-pod
+    parameters:
+      alias: 0x34
+      door: 0x35
+  camera-cam0-b:
+    type: framos,imx900
+    parameters:
+      fps: 30
+      mode: mode6_1920x1080_raw10
+  nxs-hub-cam1:
+    type: maxim,max96792a
+    parameters:
+      csi_lanes: 2
+  ser-cam1-a:
+    type: maxim,max96793
+  nxs-pod-cam1-a:
+    type: nxs-pod
+    parameters:
+      alias: 0x32
+      door: 0x33
+  camera-cam1-a:
+    type: framos,imx900
+    parameters:
+      fps: 30
+      mode: mode6_1920x1080_raw10
+  ser-cam1-b:
+    type: maxim,max96793
+  nxs-pod-cam1-b:
+    type: nxs-pod
+    parameters:
+      alias: 0x34
+      door: 0x35
+  camera-cam1-b:
+    type: framos,imx900
+    parameters:
+      fps: 30
+      mode: mode6_1920x1080_raw10
+  ros2:
+    type: ros2
+  enc-cam0-a:
+    type: encoder
+    parameters:
+      codec: jpeg
+  enc-cam0-b:
+    type: encoder
+    parameters:
+      codec: jpeg
+  enc-cam1-a:
+    type: encoder
+    parameters:
+      codec: jpeg
+  enc-cam1-b:
+    type: encoder
+    parameters:
+      codec: jpeg
+connections:
+  nxs-hub-cam0.csi:
+  - host.cam0
+  ser-cam0-a.gmsl:
+  - nxs-hub-cam0.gmsl.A
+  nxs-pod-cam0-a.ser:
+  - ser-cam0-a.csi
+  camera-cam0-a.csi:
+  - nxs-pod-cam0-a.head
+  click-nxs-pod-cam0-a.mikrobus:
+  - nxs-pod-cam0-a.mikrobus
+  ser-cam0-b.gmsl:
+  - nxs-hub-cam0.gmsl.B
+  nxs-pod-cam0-b.ser:
+  - ser-cam0-b.csi
+  camera-cam0-b.csi:
+  - nxs-pod-cam0-b.head
+  nxs-hub-cam1.csi:
+  - host.cam1
+  ser-cam1-a.gmsl:
+  - nxs-hub-cam1.gmsl.A
+  nxs-pod-cam1-a.ser:
+  - ser-cam1-a.csi
+  camera-cam1-a.csi:
+  - nxs-pod-cam1-a.head
+  ser-cam1-b.gmsl:
+  - nxs-hub-cam1.gmsl.B
+  nxs-pod-cam1-b.ser:
+  - ser-cam1-b.csi
+  camera-cam1-b.csi:
+  - nxs-pod-cam1-b.head
+  host.cam0.frames.A:
+  - ros2.frames
+  - enc-cam0-a.frames
+  enc-cam0-a.encoded:
+  - ros2.frames
+  host.cam0.frames.B:
+  - ros2.frames
+  - enc-cam0-b.frames
+  enc-cam0-b.encoded:
+  - ros2.frames
+  host.cam1.frames.A:
+  - ros2.frames
+  - enc-cam1-a.frames
+  enc-cam1-a.encoded:
+  - ros2.frames
+  host.cam1.frames.B:
+  - ros2.frames
+  - enc-cam1-b.frames
+  enc-cam1-b.encoded:
+  - ros2.frames
+  nxs-pod-cam0-a.samples:
+  - ros2.records

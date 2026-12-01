@@ -4,14 +4,14 @@ MC6470 personality for NXS VM.
 mCube MC6470 6-axis eCompass (accel die + magnetometer die); datasheet APS-048-0033v1.7.
 Bus: I2C only, 400 kHz; accel at 0x4C/0x6C (A5 strap), magnetometer companion fixed at 0x0C.
 Config: accel_res 6|7|8|10|12|14 bit (14), compile-time; trigger drdy|poll (drdy); bus i2c.
-Params: sample_rate 1|2|4|8|16|32|64|128|256 Hz (64); accel_fs 2|4|8|16 g (8);
+Parameters: sample_rate 1|2|4|8|16|32|64|128|256 Hz (64); accel_fs 2|4|8|16 g (8);
     mag_odr 10|20|100 Hz (100); mag_res 14|15 bit (15).
 Outputs: accel_x/y/z (m/s^2), mag_x/y/z (T), int16 little-endian, one body frame.
 Pins: INT -> INTA (accelerometer data ready); AN -> INTM (unused); RST not connected.
 mikroE Click: https://www.mikroe.com/6dof-imu-13-click
 """
 
-from nxs import RegisterClickPersonality, Sample
+from nxs.sensor import RegisterClickPersonality, Sample
 
 
 class Mc6470(RegisterClickPersonality):
@@ -33,6 +33,8 @@ class Mc6470(RegisterClickPersonality):
     # reads bit 4 set, so the set is 0x10..0x1E. The mag WIA (0x49) is the hard anchor.
     WHO_AM_I_REG = 0x3B          # PCODE
     WHO_AM_I_VALUES = [0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x1C, 0x1E]
+    # PCODE and the mag WIA name the part.
+    PROBE_STRENGTH = "id"
 
     # ── Companion die = magnetometer (fixed 0x0C) ───────
     I2C_COMPANIONS = {
@@ -108,7 +110,7 @@ class Mc6470(RegisterClickPersonality):
 
     def configure(self, config):
         # 1. Runtime params.
-        self.declare_params_from_descriptor()
+        self.declare_parameters_from_facts()
 
         # 2. accel_res is compile-time: it sets the output scale, which
         #    already rides the runtime accel_fs.

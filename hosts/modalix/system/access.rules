@@ -1,0 +1,11 @@
+# aliensense: the camera buses by the aliases the camera kernel package's
+# rules name, the kernel door driver's node, the capture nodes, the media
+# devices and the DMA heaps the capture stack shares, each the operator's.
+SUBSYSTEM=="i2c-dev", SYMLINK=="i2c-cam*", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="misc", KERNEL=="nxs-door", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="video4linux", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="media", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="dma_heap", OWNER="$operator", MODE="0600"
+# The I2C bus's drivers_probe, which binds the camera door's driver to a
+# door once the NXS Hub answers, the operator's at each adapter's event.
+SUBSYSTEM=="i2c", ENV{DEVTYPE}=="i2c_adapter", RUN+="/bin/chown $operator /sys/bus/i2c/drivers_probe"

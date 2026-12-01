@@ -1,0 +1,6 @@
+ctrl@$reg {
+	reg = <$reg>;
+	aliensense,sensor = "$sensor";
+	aliensense,inck-hz = <${inck_hz?}>;
+	$ctrl
+};

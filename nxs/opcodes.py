@@ -3,7 +3,7 @@
 # `python3 scripts/generate-constants.py constants/`.
 
 """Sensor-VM opcodes: the bytecode contract between the host compiler
-and the firmware interpreter. An 8-bit opcode plus fixed-length
+and the VM. An 8-bit opcode plus fixed-length
 little-endian operands."""
 # ruff: noqa: E501
 
@@ -12,7 +12,7 @@ from typing import Dict
 
 
 class Op(IntEnum):
-    NOP = 0x00  # No operation; advances PC.
+    # 0x00 NOP retired: a zero-filled program faults at its first byte; the number stays reserved.
     HALT = 0x01  # Stop the VM; transition to IDLE.
     YIELD = 0x02  # Block until the next data-ready (DRDY) event.
     ERROR = 0x03  # Signal an error to the host; transition to ERROR state.
@@ -20,7 +20,7 @@ class Op(IntEnum):
     MOV = 0x11  # Copy r[src] into r[dst].
     LOAD_U16_BE = 0x12  # Zero-extend a 16-bit big-endian value from sample_buf[buf_off] into r[dst].
     LOAD_U8 = 0x13  # Zero-extend a byte from sample_buf[buf_off] into r[dst].
-    LOAD_U16_LE = 0x14  # Zero-extend a 16-bit little-endian value from sample_buf[buf_off] into r[dst].
+    # 0x14 LOAD_U16_LE retired: LOAD with spec 0x0A loads a 16-bit little-endian value; the number stays reserved.
     LOAD_U8_REG = 0x15  # Load sample_buf[r[off_reg]] into r[dst] (runtime cursor index).
     LOAD = 0x16  # Load a sensor field from sample_buf[buf_off] into r[dst]. spec packs width (low 3 bits, 1-4 bytes), byte order (bit 3: 0=BE, 1=LE), and sign (bit 4: 1=sign-extend). One op covers u8/i8..u32/i32, so no sensor width needs a dedicated load.
     PARAM_LOAD = 0x17  # Load run parameter `index` into r[dst]: the value the loader seeded for this run.
@@ -63,9 +63,9 @@ class Op(IntEnum):
     SLEEP_MS = 0x50  # Sleep for ms milliseconds.
     SLEEP_US = 0x51  # Sleep for us microseconds.
     ACQ_FRAME = 0x52  # Set the pass's acquisition bound to the RX backlog's first-byte arrival; now when the stream serves no stamp. Compiled from self.stamp_frame().
-    ACQ_BIAS = 0x53  # Declare the driver's acquisition latency: every committed stamp is biased this many microseconds earlier. Held for a driver that declares its latency; no driver verb emits it.
-    REG_WRITE_BURST_IMM = 0x55  # Register-prefixed burst write of the `len` inline bytes that follow the header: HAL write_regs(reg, program[pc..+len]), the inline mirror of REG_WRITE_BURST for a table run known at compile time, with no copy through sample_buf.
+    ACQ_BIAS = 0x53  # Declare the personality's acquisition latency: every committed stamp is biased this many microseconds earlier. Held for a personality that declares its latency; no DSL verb emits it.
     POLL_REG = 0x54  # Read register `reg` every `poll_ms` ms until `(value & mask) == val` (flags bit0: != instead) or `timeout_ms` has passed; a NAK counts as not yet. On timeout, flags bit1 (soft) continues and raises the soft-miss status flag, else the VM faults with ERR_VM_POLL_TIMEOUT. The value width follows the bus profile's data width. Compiled from self.poll(); a camera personality's alive gate.
+    REG_WRITE_BURST_IMM = 0x55  # Register-prefixed burst write of the `len` inline bytes that follow the header: HAL write_regs(reg, program[pc..+len]), the inline mirror of REG_WRITE_BURST for a table run known at compile time, with no copy through sample_buf.
     STORE_SAMPLE = 0x60  # Commit sample_buf to the ring slot; bump the sample counter.
     SET_SAMPLE_SIZE = 0x61  # Set the published sample size in bytes.
     MEMCPY_IMM = 0x62  # Copy `len` inline program bytes into sample_buf[dst_off..]. The data follows the header; instruction_size() returns the 3-byte header and callers add len.
@@ -83,7 +83,6 @@ class Op(IntEnum):
 
 
 INSTRUCTION_SIZE: Dict[int, int] = {
-    Op.NOP: 1,
     Op.HALT: 1,
     Op.YIELD: 1,
     Op.ERROR: 2,
@@ -91,7 +90,6 @@ INSTRUCTION_SIZE: Dict[int, int] = {
     Op.MOV: 3,
     Op.LOAD_U16_BE: 3,
     Op.LOAD_U8: 3,
-    Op.LOAD_U16_LE: 3,
     Op.LOAD_U8_REG: 3,
     Op.LOAD: 4,
     Op.PARAM_LOAD: 3,
@@ -135,8 +133,8 @@ INSTRUCTION_SIZE: Dict[int, int] = {
     Op.SLEEP_US: 3,
     Op.ACQ_FRAME: 1,
     Op.ACQ_BIAS: 5,
-    Op.REG_WRITE_BURST_IMM: 4,  # header only; + len inline bytes
     Op.POLL_REG: 16,
+    Op.REG_WRITE_BURST_IMM: 4,  # header only; + len inline bytes
     Op.STORE_SAMPLE: 1,
     Op.SET_SAMPLE_SIZE: 2,
     Op.MEMCPY_IMM: 3,  # header only; + len inline bytes

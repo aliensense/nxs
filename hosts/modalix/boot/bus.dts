@@ -1,0 +1,45 @@
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	nxs_cam_i2cmux: nxs-cam-i2cmux {
+		compatible = "i2c-mux-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-parent = <&i2c52>;
+		mux-gpios = <&port6 6 0>;
+
+		nxs_cam0_i2c: i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		nxs_cam1_i2c: i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+};
+
+&i2c52 {
+	status = "okay";
+	clock-frequency = <400000>;
+};
+
+&port5 {
+	nxs-cam0-pwdn {
+		gpio-hog;
+		gpios = <6 0>;
+		output-high;
+		line-name = "cam0_pwdn";
+	};
+
+	nxs-cam1-pwdn {
+		gpio-hog;
+		gpios = <7 0>;
+		output-high;
+		line-name = "cam1_pwdn";
+	};
+};

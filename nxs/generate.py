@@ -2,794 +2,344 @@
 # SPDX-License-Identifier: Apache-2.0
 """`nxs generate`: the rig as the bench finds it, written down.
 
-The rig's nixos-generate-config. Walk every camera port — the hub,
-each link through its window, the serializer and sensor behind it, the
-NXS unit riding the link, or the sensor and the unit on the port's own
-bus — and the bare buses for units on their own, then write
-`hardware.yaml` (what answered, regenerated every run) and seed
-`suite.yaml` (what you want of it, in api 3) when there is none. A
-declaration of an earlier language, api 2 or the 1.0 form, is written
-again in api 3, the earlier file kept beside it. A port's wiring is what answered: a hub the last walk
-wrote down and nothing answers for now is reported and not written.
+The block that owns this machine (`blocks.claiming`) starts the declaration where none stands. Each NXS
+device on a USB serial port that describes its outputs is read first, with the cable to the connector its output
+reaches (`generate_sweep.described`), so no connector is judged before it and the scan holds no bus of a connector
+such a device drives. Every scan law of each root is asked on one hold of the root, pass after pass, until a pass
+adds nothing (`generate_passes.scanned`). A new declaration is written once, and a kept one is never touched: the
+run names what answers and it lacks. Every run but a dry one writes what answered to hardware.yaml
+beside the declaration. Each Cyphal device a heartbeat names is read, kept and listed: a new declaration
+seeds it as a node, and a run on a kept one names each it lacks (`generate_sweep.devices`). `--freeze`
+writes each node of the declaration with the rows it serves after one status pass (`freeze`).
 """
 from __future__ import annotations
 
+import copy
 import os
-import sys
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+import shutil
+import tempfile
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from nxs import blocks, generate_draw, generate_ran, generate_resident, laws
+from nxs.personality import generate_sweep
+from nxs.finding import Finding, LockRefused
+from nxs.suite import generate_passes, release_key, schema, write
+
+#: The comment on the type line of a node a new declaration states and the scan cannot identify.
+UNVERIFIED = "unverified: the personality cannot identify its head"
+#: The head of hardware.yaml, which every run but a dry one writes again.
+HARDWARE_HEADER = ("# Written by `nxs generate`. What is connected:\n"
+                   "# regenerate it after a re-cable, and do not hand-edit it.\n"
+                   "# What you want of the rig lives in suite.yaml beside it.\n")
+
+def generate(config_path: str, dry_run: bool = False, beside: Optional[generate_resident.Beside] = None,
+             connector: Optional[str] = None) -> Dict[str, Any]:
+    """Every scan law of each root of the block this machine is (`blocks.claiming`) asked, and the
+    declaration at `config_path` written with what they find (`_scanned`); a dry run writes nothing.
+    `beside` reads what runs beside the run, the command line's; None for nothing
+    (`generate_resident.ALONE`). `connector` names the connector a described device's cable reaches, None
+    for the one its output fits. Returns the report and what was written. Refused where no installed
+    package claims this machine, and before any read where the host offers no connector `connector`
+    (`generate_sweep.connector_named`)."""
+    owner = blocks.claiming()
+    if owner is None:
+        raise blocks.Refused("no installed host package claims this machine", ["nxs install"])
+    generate_sweep.connector_named(owner, connector)
+
+    return _scanned(config_path, dry_run, owner, beside or generate_resident.ALONE, connector)
+
+
+def _scanned(path: str, dry_run: bool, owner, beside: generate_resident.Beside,
+             connector: Optional[str] = None) -> Dict[str, Any]:
+    """The declaration at `path`, else the release key and the node of `owner`, the block this machine is, laid
+    over with each device that describes its outputs and that it lacks (`generate_sweep.described`), its cable
+    on `connector` where the command line names one, then with what every scan law finds until a pass adds nothing
+    (`generate_passes.scanned`), after nxsd's bring-ups end, each root's bus held for the scan
+    (`generate_resident`). A new declaration takes the NXS Pods on the buses no root holds besides (`_swept`)
+    and what the running roots of the current generation run (`generate_ran.ran`, as `beside` reads them), and
+    is written once. A kept one is never written, and a described device it lacks is said in a line. A run but
+    a dry one writes what answered on the roots to hardware.yaml beside it (`_answered`), before the sweep. Each
+    Cyphal device heard (`generate_sweep.devices`) is said in a line and listed, a new declaration takes it as a
+    node, and a kept one that lacks it names it."""
+    kept = os.path.exists(path) and os.path.getsize(path) > 0
+    fresh = getattr(owner, "fresh", lambda: laws.Found(owner.describe().name, owner.describe().type))()
+    doc = schema.read_declaration(path) if kept else _new(fresh)
+    start = copy.deepcopy(doc)
+    settled = beside.settled()
+    read = generate_sweep.described(fresh.node, owner, doc, connector, path, kept)
+    generate_passes.lay(doc, read.lacked)
+    scan = _first_scan(path, doc, dry_run, (*settled, *booted(owner), *read.lines))
+    hardware = None if dry_run else _answered(path, _from_nothing(path, fresh, read.found, doc) if kept else doc)
+    routes, held = _declared(path) if kept else ((), ())
+    heard, said = generate_sweep.devices(routes, keep=not dry_run)
+    scan, seeded = (scan, []) if kept else _seeded(doc, scan, fresh, owner, dry_run, heard, beside)
+    declared = [_declares(held, device) for device in heard]
+    scan = _heard(scan, said, heard, declared, kept)
+    changed = doc != start
+    _new_written(doc, path, scan, changed, dry_run, kept)
+    result = generate_passes.outcome(path, scan, doc["nodes"], kept=kept, changed=changed, dry_run=dry_run,
+                                     hardware=hardware)
+    result["devices"] = len(seeded)
+    result["probe"]["devices"] = [_device_entry(device, named) for device, named in zip(heard, declared)]
 
-from nxs.generate_seed import _SEED_HEADER, _undeclared, convert_earlier, name_by_trial, seed_from_walk
-
-
-@dataclass
-class LinkFinding:
-    """One link as the walk found it; the window and the serializer are a
-    hub link's."""
-    name: str
-    window: Optional[int]
-    ser: Optional[str]
-    ser_present: bool
-    #: The sensor that self-described (an identity register, the pod's
-    #: personality); None for a head that only answers.
-    sensor: Optional[str]
-    sensor_note: str = ""
-    head_answers: bool = False
-    head_addr: Optional[int] = None
-    unit_addr: Optional[int] = None
-    unit_serial: str = ""
-    unit_fw: str = ""
-    #: The click personality the pod runs, by the name it reports; "" when it runs none.
-    unit_click: str = ""
-    #: The cam personality the pod holds, as a sensor compatible.
-    unit_cam: Optional[str] = None
-    #: True when this link's pod is reached through a translation, so the
-    #: address probed belongs to this link alone.
-    unit_aliased: bool = False
-    #: Why the walk did not reach this link (a kernel-owned hub selects its
-    #: own windows): the link is the declaration's word, written as declared.
-    unwalked: str = ""
-    #: The hub's own word on the link: locked, not locked, or None for a
-    #: hub that reports no lock.
-    locked: Optional[bool] = None
-
-
-@dataclass
-class PortFinding:
-    """One camera port as the walk found it; `hub` is the hub that answered,
-    `silent_hub` one the wiring or the platform names and nothing answers
-    for."""
-    name: str
-    bus: str
-    lanes: Optional[int]
-    hub: Optional[str]
-    hub_addr: int
-    hub_present: bool
-    silent_hub: Optional[str] = None
-    links: List[LinkFinding] = field(default_factory=list)
-    topology: Any = None
-    #: (addr, serial, fw) of a unit that answers through every window —
-    #: on the port's bus, owned by no link.
-    shared_unit: Optional[tuple] = None
-    #: The click personality that unit runs, by the name it reports.
-    shared_click: str = ""
-    #: Links whose pods share one un-aliased address, so the walk cannot
-    #: say which of them answered. (addr, [link names]).
-    collided: Optional[tuple] = None
-    #: Links whose declared alias answers nowhere while another link
-    #: answers where every pod straps: the translation is declared but
-    #: not programmed. ([silent link names], strapped address).
-    unprogrammed: Optional[tuple] = None
-    #: The port's bus could not be opened: nothing below says anything.
-    unreadable: bool = False
-
-
-@dataclass
-class UnitFinding:
-    """A unit on a bare bus, outside any hub."""
-    route: str
-    serial: str = ""
-    fw: str = ""
-    personality: str = ""
-    link: Any = None
-
-
-def _port_name(topology) -> str:
-    return str(topology.carrier).rsplit("/", 1)[-1]
-
-
-def _unit_addresses(link) -> tuple:
-    """The host-side addresses this link's pod answers at.
-
-    The aliases the topology declares for the link, which `on` programs
-    into the serializer's address translation — else the address every
-    NXS straps in firmware, which every pod behind the port shares.
-    """
-    from nxs.suite.scan import I2C_ADDRESSES
-
-    return (tuple(int(u.alias_addr) for u in link.nxs_units)
-            or I2C_ADDRESSES[:1])
-
-
-def _pod_personality(hit) -> Optional[str]:
-    """The sensor compatible of the cam personality a scanned pod holds,
-    read over its route; None when it holds none or the read fails."""
-    from nxs.cam import unit_source
-    from nxs.transports import open_client
-
-    client = None
-    try:
-        client = open_client(hit.link.transport, **hit.link.client_kwargs())
-        found = unit_source.read_unit_personality(client)
-    except Exception:        # noqa: BLE001 (a pod that answers the scan and not the store)
-        return None
-    finally:
-        if client is not None:
-            try:
-                client.close()
-            except Exception:        # noqa: BLE001
-                pass
-    if found is None:
-        return None
-    if found.descriptor is not None:
-        return str(found.descriptor.compatible)
-    return None
-
-
-def _translated(link) -> bool:
-    """Whether the link's pod is reached through a translation: an alias
-    that differs from the address the pod straps. A pod declared at its
-    strapped address answers on every link the hub merges, alias key or
-    not."""
-    return any(int(u.alias_addr) != int(u.target_addr) for u in link.nxs_units)
-
-
-def _strap(port, link) -> int:
-    """The address a link's pod straps: the declaration's, else the default."""
-    try:
-        return int(port.topology.link(link.name).nxs_units[0].target_addr)
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-        return POD_ADDRESSES[0]
-
-
-def walked_ports():
-    """The ports to walk, as `on` will program them: the manifest's when
-    one exists (its declared aliases are the ones `on` writes into the
-    serializer), else the platform's and the hub's. A walk against a
-    different topology than `on` uses would judge the rig by aliases
-    nobody programs."""
-    from nxs.cam.topology import _ports_from_suite, discover_ports
-
-    loaded = _ports_from_suite()
-    if loaded:
-        return loaded
-    return discover_ports()
-
-
-def _platform_candidates() -> Dict[str, tuple]:
-    """Port name -> (the port as `on` will program it, the platform's shape
-    of it): the manifest's ports, then the platform's that it leaves out.
-    The platform's shape is the hub a port may have been re-cabled to."""
-    from nxs.cam import hubs
-    from nxs.cam.topology import discover_ports
-
-    declared, _ = walked_ports()
-    try:
-        platform = {_port_name(t): t for t in discover_ports()[0].values()}
-    except hubs.HubError:
-        platform = {}
-    out = {_port_name(t): (t, platform.get(_port_name(t))) for t in declared.values()}
-    for name, topology in platform.items():
-        out.setdefault(name, (topology, topology))
-    return out
-
-
-def walk_ports() -> List[PortFinding]:
-    """Every camera port the manifest and the platform know, walked live. A
-    hub that answers is walked link by link through its windows; where none
-    answers the port's own bus is walked for a sensor and a unit; a port
-    where nothing answers is its bus and its lanes."""
-    found: List[PortFinding] = []
-    for _name, (topology, platform) in sorted(_platform_candidates().items()):
-        shape = topology if not topology.is_direct else platform
-        port = None
-        if shape is not None and not shape.is_direct:
-            if platform is not None and not platform.is_direct:
-                # The declaration names the links it uses; the hub has
-                # every link the platform knows, and a head re-cabled to
-                # one the declaration leaves out is what the probe is for.
-                shape = _with_platform_links(shape, platform)
-            port = _walk_hub(shape)
-            if not port.hub_present:
-                silent, port = port.hub, None
-            else:
-                silent = None
-        else:
-            silent = None
-        if port is None:
-            port = _walk_bare(topology)
-            port.silent_hub = silent
-        found.append(port)
-    return found
-
-
-#: Where a pod answers on an isolated link: its strapped pair (register map, camera map), then
-#: the link aliases the declarations assign (a pod's alias 0x32, 0x34 and the next), a pair each.
-POD_ADDRESSES = tuple(range(0x30, 0x38, 2))
-
-
-def _link_locks(descriptor, results) -> Dict[str, Optional[bool]]:
-    """Link name -> whether the hub reports the link locked, None for a lock
-    it did not answer (`nxs.cam.diag.link_locks`)."""
-    from nxs.cam.diag import link_locks
-
-    return link_locks(descriptor, results)
-
-
-def _with_platform_links(declared, platform):
-    """The declared port with the platform's links it leaves out appended,
-    each as the platform shapes it (its window, serializer and alias)."""
-    import dataclasses
-
-    names = {link.name for link in declared.links}
-    extra = tuple(link for link in platform.links if link.name not in names)
-    if not extra:
-        return declared
-    return dataclasses.replace(declared, links=tuple(declared.links) + extra)
-
-
-def _walk_hub(topology) -> PortFinding:
-    """A hub port's walk: the hub's identity, then each link through its
-    window. A hub that does not answer leaves its links unwalked. The port
-    written is what answered: each link carries the sensor that gave its
-    identity (the declared one, else another the hub serves), or the
-    declared one when it has no identity register and answers; a link with
-    no serializer and no sensor answering is not written."""
-    import dataclasses
-
-    from nxs.cam.cli import _hub_for
-    from nxs.cam.diag import run_probes
-    from nxs.cam.engine import CamI2c
-    from nxs.cam import hubs
-    from nxs.cam.identity import acks, answering_address, detect_sensor, map_head
-    from nxs.cam import port_state
-    from nxs.cam.port_state import BusLock
-    from nxs.suite.scan import scan_bus_units
-
-    port = PortFinding(name=_port_name(topology), bus=topology.i2c_bus,
-                       lanes=getattr(topology, "csi_lanes", None),
-                       hub=topology.des_compatible, hub_addr=int(topology.des_addr),
-                       hub_present=False, topology=topology)
-    hub = _hub_for(topology)
-    flows = hub.flows()
-    desd = hub.descriptor(topology.des_compatible)
-    kept = []
-    with BusLock():
-        i2c = CamI2c(addr=hex(topology.des_addr), bus=topology.i2c_bus)
-        try:
-            try:
-                i2c.open()
-            except (OSError, RuntimeError):
-                port.unreadable = True
-                return port
-            des = run_probes(i2c, topology.des_addr, desd)
-            port.hub_present = any(r.name == "device" and r.ok for r in des)
-            if not port.hub_present:
-                return port
-            if getattr(topology, "hub_driver", "nxs") != "nxs":
-                # A kernel-owned hub selects its own windows: the links are
-                # the declaration's word, and the report says so.
-                port.links.extend(LinkFinding(
-                    name=link.name, window=int(link.des_window), ser=link.ser_compatible,
-                    ser_present=False, sensor=link.sensor_compatible,
-                    unwalked="kernel-owned hub") for link in topology.links)
-                return port
-            if any(port_state.link_state(topology, link) == port_state.STATE_UP
-                   for link in topology.links):
-                # An up port is read as it runs: each pod at its alias, the windows as `on` left
-                # them, since isolating one would drop the links that stream.
-                _read_up_port(port, hub, topology)
-                return port
-            # A head behind a serializer no program has touched sits in
-            # reset and answers nothing: release the heads before asking.
-            release = getattr(flows, "release_heads", None)
-            if release is not None:
-                release(hub, i2c, topology)
-            # The windows do not isolate: a part on a locked link answers
-            # through every window, so the hub's lock bit says which link
-            # a part belongs to. An unlocked link has nothing behind it.
-            locks = _link_locks(desd, des)
-            alone = [name for name, up in locks.items() if up]
-            # Two locked links answer at the same addresses through every
-            # window: each is probed alone through its bring-up window
-            # (the other link down meanwhile), as `on` addresses them.
-            isolate = len(alone) > 1 and hasattr(flows, "isolate_link")
-            for link in topology.links:
-                if link.name in locks and locks[link.name] is not True:
-                    port.links.append(LinkFinding(
-                        name=link.name, window=int(link.des_window),
-                        ser=link.ser_compatible, ser_present=False, sensor=None,
-                        sensor_note=("link not locked" if locks[link.name] is False
-                                     else "link lock not read"),
-                        unwalked="" if locks[link.name] is False else "link lock not read",
-                        locked=locks[link.name]))
-                    continue
-                if isolate:
-                    if not flows.isolate_link(hub, i2c, topology, link):
-                        port.links.append(LinkFinding(
-                            name=link.name, window=int(link.des_window),
-                            ser=link.ser_compatible, ser_present=False, sensor=None,
-                            sensor_note="its window did not re-lock", locked=True,
-                            unwalked="its window did not re-lock; the parts answer on "
-                                     "every link until `switch` programs their aliases"))
-                        continue
-                else:
-                    flows.open_window(hub, i2c, topology, link)
-                serd = hub.descriptor(link.ser_compatible)
-                ser = run_probes(i2c, link.ser_addr, serd)
-                present = any(r.name == "device" and r.ok for r in ser)
-                send = hub.descriptor(link.sensor_compatible) if link.has_camera else None
-                # The head answers at its alias while the port is up, at
-                # its own address before the first `on` maps it. Alone on
-                # the bus it may answer at an alias a previous declaration
-                # mapped for any link: its serializer keeps the map.
-                isolated = isolate or alone == [link.name]
-                # A declared pod's head is its unit's: its camera map says what it runs, and
-                # the walk reads no register of the sensor (R-10.2).
-                pod = map_head(hub, topology, link) if link.nxs_units and send is not None else None
-                sen_addr = pod["sen_addr"] if pod else answering_address(hub, i2c, link)[0]
-                if pod is None and isolated and not acks(i2c, sen_addr):
-                    for other in topology.links:
-                        alias = int(hubs.sensor_address(hub, other))
-                        if alias != sen_addr and acks(i2c, alias):
-                            sen_addr = alias
-                            break
-                sen = run_probes(i2c, sen_addr, send) if send is not None and pod is None else []
-                identity = next((r for r in sen if r.name == "device"), None)
-                # What self-describes names the sensor: an identity
-                # register (the declared head's, else any installed cam
-                # personality's), else the pod's personality. A head that
-                # only answers is written without a sensor, and the report
-                # says what to declare.
-                sensor = None
-                answers = False
-                detected = detect_sensor(hub, i2c, link)[0] if send is None else None
-                if pod is not None:
-                    answers, sensor = pod["sen"] == "present", pod["sensor"]["detected"]
-                    note = (pod["sensor"]["detail"] if answers
-                            else f"no camera door answers at {sen_addr:#04x}")
-                elif detected is not None:
-                    note, sensor, answers = f"identity {detected}", detected, True
-                elif identity is None:
-                    try:
-                        i2c.read_reg(0x0000, reg_width=16, data_width=8,
-                                     addr=hex(sen_addr))
-                        answers = True
-                    except (OSError, RuntimeError):
-                        answers = False
-                    note = (f"no identity register; the head answers at {sen_addr:#04x}"
-                            if answers else "no identity register; no ACK")
-                elif identity.ok:
-                    note, sensor, answers = "identity ok", link.sensor_compatible, True
-                else:
-                    detected, _detail = detect_sensor(hub, i2c, link)
-                    if detected is not None:
-                        note, sensor, answers = f"identity {detected}", detected, True
-                    else:
-                        note = f"identity {identity.text}"
-                finding = LinkFinding(
-                    name=link.name, window=int(link.des_window),
-                    ser=link.ser_compatible, ser_present=present,
-                    sensor=sensor, sensor_note=note, head_answers=answers,
-                    head_addr=int(sen_addr))
-                # The window does not isolate — `open_window` keeps
-                # both links enabled, because a runtime LINK_CFG
-                # change without a one-shot wedges them — so only a
-                # translated address belongs to this link alone.
-                finding.unit_aliased = _translated(link)
-                finding.locked = locks.get(link.name)
-                addresses = _unit_addresses(link)
-                if isolated:
-                    # The only link that answers (the one locked, or the one
-                    # enabled): a pod at the address every pod straps, no
-                    # alias programmed yet, or at an alias a previous
-                    # declaration mapped, can only be its.
-                    addresses = tuple(dict.fromkeys(list(addresses) + list(POD_ADDRESSES)))
-                for hit in scan_bus_units(topology.i2c_bus, addresses):
-                    finding.unit_addr = int(hit.link.address)
-                    finding.unit_serial = hit.serial
-                    finding.unit_fw = hit.fw_version
-                    finding.unit_click = hit.personality
-                    finding.unit_cam = _pod_personality(hit)
-                    break
-                if sensor is None and finding.unit_cam:
-                    sensor = finding.unit_cam
-                    finding.sensor = sensor
-                    finding.sensor_note = f"the pod's personality; {note}"
-                if present or sensor is not None:
-                    kept.append(dataclasses.replace(link, sensor_compatible=sensor or ""))
-                port.links.append(finding)
-            if isolate:
-                flows.restore_links(hub, i2c, topology, alone)
-            else:
-                flows.close_windows(hub, i2c, topology)
-        except (OSError, RuntimeError):
-            return port
-        finally:
-            i2c.close()
-    port.topology = dataclasses.replace(topology, links=tuple(kept))
-    _disown_shared_unit(port)
-    _flag_unprogrammed_alias(port)
-    return port
-
-
-def _read_up_port(port: PortFinding, hub, topology) -> None:
-    """The links of a port that is up, as they run: the head and the
-    serializer as declared, the pod read at the alias `on` programmed.
-    Only a translated alias is one link's: the hub forwards the strap to
-    every link, so an answer there belongs to the bare-bus sweep."""
-    import dataclasses
-
-    from nxs.cam import hubs
-    from nxs.suite.scan import scan_bus_units
-
-    for link in topology.links:
-        finding = LinkFinding(
-            name=link.name, window=int(link.des_window), ser=link.ser_compatible,
-            ser_present=True, sensor=link.sensor_compatible or None,
-            sensor_note="the port is up; as declared", head_answers=bool(link.has_camera),
-            head_addr=int(hubs.sensor_address(hub, link)) if link.has_camera else None,
-            unit_aliased=_translated(link), locked=True)
-        aliases = tuple(int(u.alias_addr) for u in link.nxs_units
-                        if int(u.alias_addr) != int(u.target_addr))
-        for hit in (scan_bus_units(topology.i2c_bus, aliases) if aliases else ()):
-            finding.unit_addr = int(hit.link.address)
-            finding.unit_serial = hit.serial
-            finding.unit_fw = hit.fw_version
-            finding.unit_click = hit.personality
-            finding.unit_cam = _pod_personality(hit)
-            break
-        port.links.append(finding)
-    port.topology = dataclasses.replace(topology, links=tuple(topology.links))
-
-
-def _walk_bare(topology) -> PortFinding:
-    """The walk of a port's own bus, where no hub answers: the sensor that
-    answers with its identity (the declared one, else any the tool knows
-    there), and the unit beside it. The port's topology becomes what
-    answered: that one link, or its bus and lanes alone."""
-    import dataclasses
-
-    from nxs.cam import hubs
-    from nxs.cam.contracts import LinkSpec, NxsUnitSpec
-    from nxs.cam.engine import CamI2c
-    from nxs.cam.identity import detect_sensor, identity_facts
-    from nxs.cam.port_state import BusLock
-    from nxs.suite.scan import scan_bus_units
-
-    declared = topology.links[0] if topology.is_direct and topology.links else None
-    # The port's hub as the camera verbs take it: the tool's own, with the
-    # installed personalities and the cached unit descriptors adopted.
-    bare = dataclasses.replace(topology, des_compatible=None,
-                               links=(declared,) if declared is not None else ())
-    hub = hubs.for_topology(bare)
-    port = PortFinding(name=_port_name(topology), bus=topology.i2c_bus,
-                       lanes=getattr(topology, "csi_lanes", None), hub=None,
-                       hub_addr=int(topology.des_addr), hub_present=False)
-    # The declared unit's address first, then every address a unit straps: nothing on the port's
-    # own bus separates two, so the first answer is the link's; a stale declaration hides no unit.
-    declared_addrs = (tuple(int(u.alias_addr) for u in declared.nxs_units)
-                      if declared is not None and declared.nxs_units else ())
-    from nxs.suite.scan import I2C_ADDRESSES
-
-    addresses = declared_addrs + tuple(a for a in I2C_ADDRESSES if a not in declared_addrs)
-    detected = None
-    answers = False
-    # The head, the unit and a smart camera's map are read under one hold of the bus: another
-    # run between the reads moves what answers.
-    with BusLock():
-        i2c = CamI2c(addr=hex(topology.des_addr), bus=topology.i2c_bus)
-        try:
-            try:
-                i2c.open()
-            except (OSError, RuntimeError):
-                port.unreadable = True
-                return port
-            detected, _detail = detect_sensor(hub, i2c, declared)
-            if detected is None and declared is not None:
-                # A declared sensor with no identity register is written
-                # when it answers at its address, and not otherwise.
-                desc = hub.descriptor(declared.sensor_compatible)
-                if identity_facts(desc) is None:
-                    i2c.read_reg(0x0000, reg_width=16, data_width=8,
-                                 addr=hex(hubs.sensor_address(hub, declared)))
-                    answers = True
-        except (OSError, RuntimeError):
-            pass
-        finally:
-            i2c.close()
-        hit = next(iter(scan_bus_units(topology.i2c_bus, addresses)), None)
-        unit_cam = _pod_personality(hit) if hit is not None else None
-        # Nothing at a sensor address and no unit: a smart camera answers its
-        # camera map alone, and its rows name the personality that describes it.
-        smart = _smart_camera(topology.i2c_bus) if detected is None and not answers and hit is None else None
-    # What self-describes names the sensor: an identity register, else the
-    # pod's personality below. A head that only answers is reported with
-    # what to declare; a head that does not answer is not written.
-    sensor = detected
-    sen_addr = int(hubs.sensor_address(hub, declared)) if declared is not None else None
-    links = ()
-    finding = None
-    if smart is not None:
-        compatible, line = smart
-        finding = LinkFinding(name=declared.name if declared is not None else "A",
-                              window=None, ser=None, ser_present=False,
-                              sensor=compatible or None, sensor_note=line,
-                              head_answers=True, head_addr=smart_camera_address())
-        port.links.append(finding)
-        if compatible:
-            links = (dataclasses.replace(declared, sensor_compatible=compatible, nxs_units=())
-                     if declared is not None else
-                     LinkSpec(name="A", des_window=None, csi_vc=0, sensor_compatible=compatible,
-                              ser_compatible=None, nxs_units=()),)
-        port.topology = dataclasses.replace(bare, links=links)
-        return port
-    if sensor is not None or answers or unit_cam:
-        if detected is None and (answers or sensor is not None):
-            note = f"no identity register; the head answers at {sen_addr:#04x}"
-        elif detected is None:
-            # A pod on the port's own bus: its sensor sits on the pod bus,
-            # and no head answers at a sensor address.
-            note = "the unit's personality; no head answers at a sensor address"
-        elif declared is None or detected == declared.sensor_compatible:
-            note = "identity ok"
-        else:
-            note = f"identity {detected}, declared {declared.sensor_compatible}"
-        finding = LinkFinding(name=declared.name if declared is not None else "A",
-                              window=None, ser=None, ser_present=False,
-                              sensor=sensor, sensor_note=note,
-                              head_answers=answers or sensor is not None,
-                              head_addr=sen_addr if answers or sensor is not None else None)
-        if hit is not None:
-            finding.unit_addr = int(hit.link.address)
-            finding.unit_serial = hit.serial
-            finding.unit_fw = hit.fw_version
-            finding.unit_click = hit.personality
-            finding.unit_cam = unit_cam
-        if sensor is None and finding.unit_cam:
-            sensor = finding.unit_cam
-            finding.sensor = sensor
-            if detected is None and answers:
-                finding.sensor_note = f"the pod's personality; {finding.sensor_note}"
-        port.links.append(finding)
-        units = ((NxsUnitSpec(alias_addr=finding.unit_addr, target_addr=finding.unit_addr),)
-                 if finding.unit_addr is not None else ())
-        # The link's unit is the one that answered, at the address it
-        # answered; a head no one names is reported and not written.
-        if sensor is not None:
-            links = (dataclasses.replace(declared, sensor_compatible=sensor, nxs_units=units)
-                     if declared is not None else
-                     LinkSpec(name="A", des_window=None, csi_vc=0, sensor_compatible=sensor,
-                              ser_compatible=None, nxs_units=units),)
-    port.topology = dataclasses.replace(bare, links=links)
-    return port
-
-
-def smart_camera_address() -> int:
-    """Where a smart camera's map answers on its port's own bus."""
-    from nxs.cam import smart_camera
-
-    return smart_camera.ADDRESS
-
-
-def _smart_camera(bus_path: str):
-    """`(compatible, line)` when a smart camera's map answers on a bare port's
-    bus: the installed personality whose rows and mode table it serves, ''
-    when none does or the map's layout is one this tool does not speak,
-    with the line the walk prints; None when no camera map answers, or a
-    pod's unit serves the one that does."""
-    from nxs._libnxs_map import open_door
-    from nxs.cam import smart_camera
-
-    try:
-        with open_door(bus_path, smart_camera.ADDRESS) as cmap:
-            if not smart_camera.answers(cmap):
-                foreign = smart_camera.foreign_layout(cmap)
-                return ("", f"a smart camera: {foreign}") if foreign else None
-            if not smart_camera.serves_alone(cmap):
-                return None
-            compatible = smart_camera.identify(cmap) or ""
-            line = smart_camera.map_line(cmap)
-    except OSError:
-        return None
-    if compatible:
-        return compatible, f"a smart camera: {line}"
-    return "", f"a smart camera: {line}, and no installed personality serves its rows"
-
-
-def _flag_unprogrammed_alias(port: PortFinding) -> None:
-    """A declared alias answering nowhere, on a port where another link
-    answers where every pod straps, means `on` has not programmed the
-    translation yet. The pods are still merged onto that one address, so
-    what answered there may be several of them at once — the bytes read
-    back are whatever the bus settles on, not one unit's. The address
-    stands; the serial and the personality do not."""
-    silent = [l.name for l in port.links if l.unit_aliased and not l.unit_serial]
-    merged = [l for l in port.links if not l.unit_aliased and l.unit_serial]
-    if not silent or not merged:
-        return
-    port.unprogrammed = (silent, merged[0].unit_addr)
-    for link in merged:
-        link.unit_serial, link.unit_fw, link.unit_click = "", "", ""
-
-
-def _disown_shared_unit(port: PortFinding) -> None:
-    """Resolve a serial seen by more than one link.
-
-    Two cases, and they are not the same. When the links probed
-    *distinct* addresses and one serial answered at all of them, the
-    unit is on the port's own bus, behind no serializer, and no link may
-    claim it — the seed would otherwise declare it once per link. When
-    the links probed the *same* address, they were never separable:
-    every pod straps the native address until `on` programs a declared
-    alias, so the answer says nothing about which link it came from.
-    That is a gap in the topology, recorded as one, not a unit on the
-    trunk.
-    """
-    answered = [l for l in port.links if l.unit_serial]
-    if len(port.links) < 2 or len(answered) != len(port.links):
-        return
-    if len({l.unit_serial for l in port.links}) != 1:
-        return
-    addrs = {l.unit_addr for l in port.links}
-    if len(addrs) == 1 and not all(l.unit_aliased for l in port.links):
-        # One address, no alias: a collision, not a shared unit.
-        port.collided = (port.links[0].unit_addr,
-                         [l.name for l in port.links])
-        for link in port.links:
-            link.unit_addr, link.unit_serial, link.unit_fw, link.unit_click = None, "", "", ""
-        return
-    shared = port.links[0]
-    port.shared_unit = (shared.unit_addr, shared.unit_serial, shared.unit_fw)
-    port.shared_click = shared.unit_click
-    for link in port.links:
-        link.unit_addr, link.unit_serial, link.unit_fw, link.unit_click = None, "", "", ""
-
-
-def scan_units(ports: List[PortFinding], buses=None, extra=None) -> List[UnitFinding]:
-    """Units on the bare buses — everything the link sweep finds — less
-    the ones already attributed to a link, which the bare bus reaches
-    only through whichever window was left open. `buses` narrows the scan
-    to those I2C buses, each asked at the standard addresses, the pod
-    addresses where a hub answered, and its `extra` ({bus: addresses})."""
-    from nxs.suite.scan import scan_suite
-
-    attributed = {l.unit_serial for p in ports for l in p.links if l.unit_serial}
-    attributed |= {p.shared_unit[1] for p in ports if p.shared_unit and p.shared_unit[1]}
-    # A port whose translation is not programmed answers for its merged
-    # pods at one address. That answer belongs to no bare bus, and its
-    # serial is not a unit's — the sweep must not hand it out as one.
-    merged = {(p.bus, p.unprogrammed[1]) for p in ports if p.unprogrammed}
-    merged |= {(p.bus, p.collided[0]) for p in ports if p.collided}
-    # Two pods strapped alike behind a hub answer together on the trunk, the bus settling the bytes
-    # between them: a serial read there is nobody's, and that address is the pods', not a unit's.
-    for p in ports:
-        straps = [l.unit_addr for l in p.links if l.unit_addr is not None and not l.unit_aliased]
-        # Pods reached through their aliases still answer together at the
-        # address they strap: the hub forwards it to every link untranslated.
-        straps += [_strap(p, l) for l in p.links if l.unit_aliased and l.unit_serial]
-        merged |= {(p.bus, a) for a in straps if straps.count(a) > 1}
-    units: List[UnitFinding] = []
-    hits = scan_suite(None) if buses is None else _scan_buses(ports, buses, extra or {})
-    for hit in hits:
-        if hit.serial and hit.serial in attributed:
-            continue
-        if (getattr(hit.link, "bus", None),
-                getattr(hit.link, "address", None)) in merged:
-            continue
-        units.append(UnitFinding(route=hit.link.describe(), serial=hit.serial,
-                                 fw=hit.fw_version, personality=hit.personality,
-                                 link=hit.link))
-    return units
-
-
-def _scan_buses(ports: List[PortFinding], buses, extra: dict) -> list:
-    from nxs.suite.scan import scan_bus_units
-    from nxs.tree import unit_addresses
-
-    hubs_on = {p.bus for p in ports if p.hub_present}
-    hits = []
-    for bus in buses:
-        hits.extend(scan_bus_units(bus, unit_addresses(bus in hubs_on, extra.get(bus, ()))))
-    return hits
-
-
-def generate(config_path: str, dry_run: bool = False,
-             walker: Optional[Callable[[], List[PortFinding]]] = None,
-             unit_scanner: Optional[Callable[[List[PortFinding]], List[UnitFinding]]] = None,
-             log: Callable[[str], None] = lambda _line: None) -> Dict[str, Any]:
-    """Walk, then write: hardware.yaml regenerated, suite.yaml seeded only
-    when absent, as the panel would save the same walk, and a declaration
-    of an earlier language written in api 3 before the walk reads it, its
-    line to `log`. Returns the report and what was written."""
-    walker = walker or walk_ports
-    unit_scanner = unit_scanner or scan_units
-
-    from nxs.description import UNIT_TYPES
-    from nxs.suite.freeze import _render_hardware, _write_atomic, port_wiring, render_seed
-    from nxs.suite.schema import hardware_path, parse_suite_config
-
-    from nxs.generate_report import render_report, walk_data
-
-    exists = os.path.exists(config_path) and os.path.getsize(config_path) > 0
-    migrated = convert_earlier(config_path, dry_run, log) if exists else None
-    ports = walker()
-    units = unit_scanner(ports)
-    if not dry_run:
-        name_by_trial(units)
-    # The wiring is what answered today, never the state cache's word.
-    wiring: Dict[str, dict] = {port.name: port_wiring(port.topology)
-                               for port in ports if port.topology is not None}
-    seed: dict = {}
-    if not exists:
-        seed = seed_from_walk(ports, units, config_path)
-        parse_suite_config(seed, config_path)
-    result = {"report": render_report(ports, units), "hardware": None,
-              "seeded": None, "kept": config_path if exists else None,
-              "migrated": migrated,
-              "ports": len(wiring),
-              "units": sum(1 for n in (seed.get("nodes") or {}).values()
-                           if n.get("type") in UNIT_TYPES),
-              "undeclared": _undeclared(ports, config_path) if exists else [],
-              "walk": walk_data(ports, units)}
-    if dry_run:
-        return result
-    hw = hardware_path(config_path)
-    _write_atomic(hw, lambda f: f.write(_render_hardware(wiring)))
-    result["hardware"] = hw
-    if not exists and len(seed.get("nodes") or {}) > 1:
-        _write_atomic(config_path, lambda f: f.write(_SEED_HEADER + render_seed(seed)))
-        result["seeded"] = config_path
     return result
 
 
-def cmd_generate(args) -> int:
+def _first_scan(path: str, doc, dry_run: bool, before: Sequence[str]) -> generate_passes.Scan:
+    """What every scan law finds over `doc` until a pass adds nothing (`generate_passes.scanned`), after the
+    lines `before` it: nxsd's bring-ups', the owner's boot's and each described device's."""
+    scan = generate_passes.scanned(doc, lambda read: schema.parse(read, path), dry_run, generate_resident.taken)
+
+    return scan._replace(lines=(*before, *scan.lines))
+
+
+def _seeded(doc, scan: generate_passes.Scan, fresh: laws.Found, owner, dry_run: bool,
+            heard: Sequence[generate_sweep.Device],
+            beside: generate_resident.Beside) -> Tuple[generate_passes.Scan, List[laws.Found]]:
+    """A new declaration `doc` with the NXS Pods on the buses no root holds (`_swept`), each Cyphal device
+    `heard` as a node, and what the running roots run (`generate_ran.ran`): the scan, and the device nodes."""
+    scan = _swept(doc, scan, fresh.node, owner, dry_run)
+    seeded = generate_sweep.device_nodes(fresh.node, owner, heard, doc["nodes"])
+    generate_passes.lay(doc, seeded)
+
+    return scan._replace(lines=(*scan.lines, *generate_ran.ran(doc, beside.running))), seeded
+
+
+def _heard(scan: generate_passes.Scan, said: Sequence[str], heard: Sequence[generate_sweep.Device],
+           declared: Sequence[bool], kept: bool) -> generate_passes.Scan:
+    """The scan with the sweep's lines, a line for each Cyphal device `heard`, and on a kept declaration a
+    line for each one it lacks."""
+    return scan._replace(lines=(*scan.lines, *said, *map(generate_sweep.device_line, heard),
+                                *(_undeclared(device) for device, named in zip(heard, declared) if kept and not named)))
+
+
+def _new_written(doc, path: str, scan: generate_passes.Scan, changed: bool, dry_run: bool, kept: bool) -> None:
+    """A new declaration `doc` written to `path` with its drawing, where the scan `changed` it on a run but a
+    dry one; a kept declaration is never written."""
+    if changed and not (dry_run or kept):
+        _save(doc, path, dict.fromkeys(scan.unverified, UNVERIFIED))
+        generate_draw.seeded(path)
+
+
+def _declared(path: str) -> Tuple[List[Any], List[Any]]:
+    """The routes of the NXS Pods and the Cyphal devices of the kept declaration at `path`, and its Cyphal
+    devices (`personality.pods`); none where it does not load, which the scan's own lines name."""
+    from nxs.personality import pods
+
+    try:
+        rig = schema.load(path)
+        held = pods.devices(rig.graph, rig.roots, rig.path)
+        routes = [route for spec in (*pods.of(rig), *held) for route in spec.links]
+    except (ValueError, LookupError, OSError):     # a refused declaration, a type nothing describes, no file
+        return [], []
+    return routes, held
+
+
+def _declares(held, device: generate_sweep.Device) -> bool:
+    """Whether a Cyphal device of the kept declaration's `held` is `device`: by its serial pin or its route."""
+    return any(spec.serial == device.node.serial or any(route.identity() == device.route.identity()
+                                                        for route in spec.links) for spec in held)
+
+
+def _undeclared(device: generate_sweep.Device) -> str:
+    """The line of a device a kept declaration does not have, with the describe of its type."""
+    return (f"{device.node.name} on {device.route.describe()} answers and is not declared — "
+            f"nxs describe {device.node.name} (the node a declaration names it by)")
+
+
+def _device_entry(device: generate_sweep.Device, declared: bool) -> Dict[str, Any]:
+    """`device` as the `generate` document lists it under `devices`."""
+    major, minor = device.node.software
+
+    return {"route": device.route.describe(), "type": device.node.name, "serial": device.node.serial,
+            "fw": f"{major}.{minor}", "declared": declared}
+
+
+def booted(owner) -> Tuple[str, ...]:
+    """The lines of a host `owner` whose camera connectors' buses stand nowhere
+    (`HostPackage.boots_no_camera_bus`), since the boot entry that starts them has not booted: the fact and the
+    next command, which takes the host's boot step for them. None for a host that states no camera connector,
+    or that boots one's bus."""
+    if not getattr(owner.describe().laws, "boots_no_camera_bus", lambda: False)():
+        return ()
+
+    return ("no camera bus is booted", "  - nxs compose")
+
+
+def _new(fresh: laws.Found) -> Dict[str, Any]:
+    """A new declaration's document: the release key and the node `fresh` of the block this machine is."""
+    return {release_key.KEY: release_key.stated(), "nodes": {fresh.node: {"type": fresh.type}}}
+
+
+def _swept(doc, scan: generate_passes.Scan, host: str, owner, dry_run: bool) -> generate_passes.Scan:
+    """`doc` laid over with the NXS Pods on the buses no root of `owner` holds (`generate_sweep.seeded`), and
+    `scan` with the sweep's lines."""
+    swept, said = generate_sweep.seeded(host, owner, dry_run)
+    generate_passes.lay(doc, swept)
+
+    return scan._replace(lines=(*scan.lines, *said))
+
+
+def _from_nothing(path: str, fresh: laws.Found, described: Sequence[laws.Found], kept) -> Dict[str, Any]:
+    """The document a scan of the roots from nothing finds beside the kept declaration at `path`, whose document
+    is `kept`, laid first with the `described` devices' nodes: what answers, whatever the declaration names. No
+    bus is swept. No bus of a connector a described device drives is held, nor of one whose NXS Hub `kept` gives
+    to such a device's module (`generate_passes.unmastered`), where that device is not read."""
+    doc = _new(fresh)
+    generate_passes.lay(doc, described)
+    generate_passes.scanned(doc, lambda read: schema.parse(read, path), taken=generate_resident.taken,
+                            skip=generate_passes.unmastered(schema.parse(kept, path)))
+
+    return doc
+
+
+def _answered(path: str, doc) -> str:
+    """What answered, the nodes and the connections of `doc`, written to hardware.yaml beside the
+    declaration at `path` under its header. Answers the file's path."""
+    target = schema.hardware_path(path)
+    _land(target, HARDWARE_HEADER + write.render({key: doc[key] for key in ("nodes", "connections") if doc.get(key)}))
+
+    return target
+
+
+def _save(doc, path: str, notes: Optional[Mapping[str, str]] = None) -> None:
+    """`doc` saved at `path` (`write.save`) with the `notes` on its nodes' type lines, through the root
+    helper where this user may not write there: saved over a copy of the file in a directory of its
+    own, so its comments stay."""
+    try:
+        write.save(doc, path, notes)
+    except PermissionError:
+        with tempfile.TemporaryDirectory() as scratch:
+            staged = os.path.join(scratch, os.path.basename(path))
+            if os.path.exists(path):
+                shutil.copyfile(path, staged)
+            write.save(doc, staged, notes)
+            with open(staged, encoding="utf-8") as f:
+                _land(path, f.read())
+
+
+def _land(path: str, text: str) -> None:
+    """`text` at `path` whole, through the root helper where this user may not write there. The system
+    declaration's directory is first made for its group where it does not stand (`suite.declaration_directory`)."""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        temporary = f"{path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(temporary, path)
+    except PermissionError:
+        from nxs import suite
+        from nxs.install import privileged as root
+
+        suite.declaration_directory(path)
+        root.write_text(path, text)
+
+
+def freeze(rig) -> List[str]:
+    """Write each node of the loaded declaration `rig` with the rows it serves (`suite.write.set_rows`),
+    one status pass of each root this machine owns (`generate_passes.frozen`), and with what each node no
+    root reaches adopts (`_unreached`), once. Answers the lines: each node a root's pass changes with its
+    rows, then the file written (`_written`), then each unreached node's lines. A node that refuses the
+    freeze leaves the file as it is, and its lines alone are said."""
+    return _freeze(rig, dry_run=False)[0]
+
+
+def _freeze(rig, dry_run: bool) -> Tuple[List[str], int]:
+    """The lines of the freeze of `rig` (`freeze`), writing nothing on a `dry_run`, and its status: 1 where a
+    node no root reaches did not freeze, else 0."""
+    doc, lines = _frozen(rig)
+    adopted = list(_unreached(rig, dry_run))
+    said = [line for one in adopted for line in one.lines]
+    status = 0 if all(one.ok for one in adopted) else 1
+    if any(one.refuses for one in adopted):
+        return said, 1
+    for one in adopted:
+        for node, rows in one.rows.items():
+            write.set_rows(doc, node, {**(doc["nodes"][node].get("parameters") or {}), **rows})
+    if dry_run:
+        return [*lines, f"dry run: would write {rig.path}", *said], status
+    _save(doc, rig.path)
+
+    return [*lines, _written(rig), *said], status
+
+
+def _frozen(rig) -> Tuple[Any, List[str]]:
+    """The document of `rig` with each node set to the rows it serves, and the line of each node that
+    changes (`_rows_line`)."""
+    doc = schema.read_declaration(rig.path)
+    before = copy.deepcopy(doc)
+    generate_passes.frozen(rig, doc)
+    changed = [name for name, node in doc["nodes"].items() if node != before["nodes"].get(name)]
+
+    return doc, [_rows_line(name, doc["nodes"][name].get("parameters") or {}) for name in changed]
+
+
+def _unreached(rig, dry_run: bool):
+    """What each declared node of `rig` that no root reaches adopts, where its block states `freeze`
+    (`blocks.Frozen`), in the declaration's order."""
+    from nxs import roots
+    from nxs.personality import pods
+
+    reached = {name for root in rig.roots for name in roots.tree(rig.graph, root, roots.Composition())}
+    for node in pods.of(rig):
+        block = None if node.name in reached else blocks.find(node.module)
+        if callable(getattr(block, "freeze", None)):
+            yield block.freeze(node, dry_run)
+
+
+def _written(rig) -> str:
+    """The line of the file a freeze wrote: the camera ports frozen into it where the declaration's host
+    states a camera connector, else the file."""
+    host = rig.graph.host()
+    block = blocks.find(host.type) if host is not None else None
+    stated = getattr(getattr(block.describe(), "laws", None), "connectors", tuple)() if block is not None else ()
+
+    return f"froze the camera ports into {rig.path}" if stated else f"froze {rig.path}"
+
+
+def _rows_line(node: str, rows: Dict[str, Any]) -> str:
+    """A node's line of a freeze: its name, then each row and its value."""
+    return f"{node}: " + ", ".join(f"{row} {value}" for row, value in rows.items())
+
+
+def document(outcome) -> dict:
+    """The keys of `outcome` that the `nxs generate --json` document carries: the scan in the kernel's
+    words, beside the files written or kept, its two lists and the Cyphal devices heard."""
+    return {**outcome["kernel"], "hardware": outcome["hardware"], "seeded": outcome["seeded"], "kept": outcome["kept"],
+            "undeclared": outcome["undeclared"], "mismatched": outcome["mismatched"], **outcome["probe"]}
+
+
+def cmd_generate(args, beside: Optional[generate_resident.Beside] = None) -> int:
+    """`nxs generate`, its run reading what runs beside it through `beside`, the command line's; None for
+    nothing (`generate`)."""
     from nxs.suite import default_config_path, stray_declaration
 
     config_path = getattr(args, "config", None) or default_config_path()
     stray = stray_declaration(config_path)
     if stray:
         raise SystemExit(f"nxs generate: {stray}")
-    as_json = bool(getattr(args, "json", False))
+    if getattr(args, "draw", False):
+        return generate_draw.draw(config_path, beside)
+    dry_run = bool(getattr(args, "dry_run", False))
     try:
-        result = generate(config_path, dry_run=bool(getattr(args, "dry_run", False)),
-                          log=lambda line: print(line, file=sys.stderr if as_json else sys.stdout))
-    except Exception as exc:        # no hub, a silent tree, an unwritable path
+        if getattr(args, "freeze", False):
+            lines, status = _freeze(schema.load(config_path), dry_run)
+            print("\n".join(lines))
+            return status
+        result = generate(config_path, dry_run=dry_run, beside=beside, connector=getattr(args, "connector", None))
+    except LockRefused:             # the tool's entry point prints it with its repair
+        raise
+    except blocks.Refused as exc:   # its next steps under its line, as every action prints a refusal
+        raise SystemExit(Finding("", f"nxs generate: {exc}", exc.alternatives))
+    except Exception as exc:        # a silent tree, an unwritable path, no owner here
         raise SystemExit(f"nxs generate: {exc}")
-    if as_json:
+    if getattr(args, "json", False):
         import json
 
-        from nxs.schemas import CONTRACT
-        print(json.dumps({"contract": CONTRACT, "manifest": config_path,
-                          "dry_run": bool(getattr(args, "dry_run", False)),
-                          "hardware": result["hardware"], "seeded": result["seeded"],
-                          "kept": result["kept"], "migrated": result["migrated"],
-                          "undeclared": result["undeclared"],
-                          **result["walk"]}, indent=2))
+        from nxs.schemas import RELEASE
+        print(json.dumps({"nxs": RELEASE, "manifest": config_path, "dry_run": dry_run, **document(result)},
+                         indent=2))
         return 0
     print(result["report"], end="")
-    if getattr(args, "dry_run", False):
-        print(f"dry run: would write {os.path.basename(result.get('hardware') or 'hardware.yaml')}"
-              f" ({result['ports']} port(s))")
-        return 0
-    print(f"wrote {result['hardware']} ({result['ports']} port(s))")
-    if result["seeded"]:
-        print(f"seeded {result['seeded']} ({result['units']} unit(s)); next: nxs tune")
-    elif result["undeclared"]:
-        print(f"kept {result['kept']}; {', '.join(result['undeclared'])} answers and is not "
-              f"declared — nxs tune")
-    elif result["kept"]:
-        print(f"kept {result['kept']}; next: nxs tune")
-    else:
-        print("nothing to seed; connect a unit and run nxs generate again")
+
     return 0
