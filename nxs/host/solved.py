@@ -18,7 +18,7 @@ import dataclasses
 import json
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 if TYPE_CHECKING:
     from nxs.host.table import CaptureMode, PoolSensor
@@ -84,8 +84,9 @@ class HostSolved:
     #: The image the camera block runs on each passive node's head, by the stream place, where the frame
     #: library runs it: a bare head's.
     images: Mapping[int, bytes] = dataclasses.field(default_factory=dict)
-    #: What the root's frame sync hands each stream place's record, by the place: its `timing` and a synced
-    #: pair's `lock` and `gain_db` (`record.paced`); none for a row read from its inputs and in free run.
+    #: What the root hands each stream place's record, by the place: its frame sync's `timing`, a synced
+    #: pair's `lock` and `gain_db`, and the gain and exposure a free run's declaration holds (`held`)
+    #: (`record.paced`); none for a row read from its inputs.
     paced: Mapping[int, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
     #: The test pattern each stream place's camera runs, by the place (`patterns`); none for a row read from
     #: its inputs.
@@ -152,6 +153,24 @@ class HostSolved:
                             stated.get("bit_depth", 0))
 
         return None if index is None else (index, self.table[index])
+
+    def moded(self, streams: Iterable[Stream]) -> dict[str, tuple[Stream, CaptureMode]]:
+        """Each of `streams` a camera link rides, by the link, with its mode's row of the port's capture table
+        (`mode`); a stream that carries no link is left out. A RuntimeError names a link that runs no mode or
+        a mode the table carries no row for."""
+        moded = {}
+        for stream in streams:
+            name, placed = self.links.get(stream.index), self.placed.get(stream.index, {})
+            if name is None:
+                continue
+            if not placed.get("mode"):
+                raise RuntimeError(f"link {name} runs no mode")
+            found = self.mode(stream.index)
+            if found is None:
+                raise RuntimeError(f"link {name}: the port's mode table carries no row for {placed['mode']}")
+            moded[name] = (stream, found[1])
+
+        return moded
 
     def camera(self, place: int) -> str | None:
         """The node of the camera at stream place `place`, None where the entry states none."""
@@ -231,12 +250,16 @@ def patterns(composed, solved: HostSolved) -> dict[int, str]:
 
 
 def _entry_of(composed, view) -> Mapping[str, Any]:
-    """The port entry of the root `composed`: its own where its view stands, else the generation's file of it."""
+    """The port entry of the root `composed`: its own where its view stands, else the generation's file of it.
+    Where the generation's `view` lays that file, the entry boots the file's table: the table the machine boots,
+    which a run moves a link inside and never changes. A compose of a row beside the declared one can top its
+    table's rates otherwise (`boot_table._paired`)."""
     from nxs.host.package import HostPackageError
 
-    if composed.view is not None:
-        return entry(composed)
     laid = view.files.get(ENTRY_FILE.format(root=composed.name)) if view is not None else None
+    if composed.view is not None:
+        found = entry(composed)
+        return found if laid is None else {**found, "boot": json.loads(Path(laid).read_text())["boot"]}
     if laid is None:
         raise HostPackageError(f"{composed.name}: the generation holds no port entry of the root, so nxs compose "
                                f"lays it again")

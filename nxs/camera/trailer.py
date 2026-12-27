@@ -125,23 +125,31 @@ def _records(facts: Facts):
         raise RecordError(f"{facts.name}: {exc}") from None
 
 
+def _controls_gap(missing: Sequence[str], name: str) -> Optional[Tuple[str, str, str]]:
+    """The gap (`apply_gap`) of the facts `name` that lack the controls `missing`, None where they lack none."""
+    if not missing:
+        return None
+    if len(missing) == 1:
+        return f"declares no {missing[0]} control", "it", f"the {missing[0]} control in {name}'s facts"
+    named = f"{', '.join(missing[:-1])} and {missing[-1]}"
+    return f"declares no {named} controls", "them", f"the {named} controls in {name}'s facts"
+
+
 def apply_gap(facts: Facts, params: Sequence[str]) -> Optional[Tuple[str, str, str]]:
     """What a cam personality declares too little of for its image to carry
     a camera map, in its author's terms, as `(what it lacks, what needs
     them, where they go)`. The family's `APPLY_CONTROLS` the facts name
     none of, where the family derives its apply law from those controls;
     else the apply parameters its class declares none of, where the law
-    stages them. None where the image carries the map."""
+    stages them. None where the image carries the map, and where the family
+    derives no law and names no control for it."""
     from nxs.personality.records_family import _APPLY_VALUES
 
     surface = laws.bind(facts)
     if not hasattr(surface, "apply_law"):
         wanted = getattr(laws.family(laws.family_for(facts)), "APPLY_CONTROLS", ())
-        missing = [name for name in wanted if name not in (facts.raw("controls") or {})]
-        named = " and ".join(missing) if len(missing) < 3 else f"{', '.join(missing[:-1])} and {missing[-1]}"
-        controls = "control" if len(missing) == 1 else "controls"
-        return (f"declares no {named} {controls}", "it" if len(missing) == 1 else "them",
-                f"the {named} {controls} in {facts.name}'s facts")
+        declared = facts.raw("controls") or {}
+        return _controls_gap([name for name in wanted if name not in declared], facts.name)
     if surface.apply_law().frame_length is not None and not set(params) & set(_APPLY_VALUES):
         named = ", ".join(_APPLY_VALUES[:-1]) + f" or {_APPLY_VALUES[-1]}"
         return (f"declares no {named} parameter", "one",

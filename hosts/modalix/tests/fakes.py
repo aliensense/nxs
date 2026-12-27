@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 from conformance.tests import booted as view
-from conformance.tests.booted import Node
 from conformance.tests.machine import script
 from hosts.modalix import pipeline
 from nxs.tests.test_host_sima_tuning import _install
@@ -108,7 +107,7 @@ def booted(root: Path, package, solved, sources: Dict[str, bytes]) -> List[Path]
     for target, body in overlays:
         named, channels = _labelled(target)
         entities += named + [found.name for found in body.each() if _ROUTE_NODE.fullmatch(found.name)]
-        entities += _branch_clients(root, adapter, target, body)
+        entities += view.branch_clients(root, adapter, body) if _BRANCH.fullmatch(target) else []
         raw += channels
     probe = root / "sys" / "bus" / "i2c" / "drivers_probe"
     probe.parent.mkdir(parents=True, exist_ok=True)
@@ -131,20 +130,6 @@ def _labelled(target: str) -> Tuple[List[str], List[str]]:
     if _RAW_LABEL.fullmatch(target):
         return [], ["raw-capture.{}.{}".format(*_RAW_LABEL.fullmatch(target).groups())]
     return [], []
-
-
-def _branch_clients(root: Path, adapter: str, target: str, body: Node) -> List[str]:
-    """The media entity of each camera node on the port's mux branch, each bound to its driver where its overlay
-    declares its modes; none for another target."""
-    if not _BRANCH.fullmatch(target):
-        return []
-    entities = []
-    for node in body.children:
-        client = f"{adapter}-{node.cell('reg'):04x}"
-        entities.append(f"nxs-csi2 {client}")
-        if "aliensense,modes" in node.props:
-            (root / "sys" / "bus" / "i2c" / "devices" / client / "driver").mkdir(parents=True, exist_ok=True)
-    return entities
 
 
 def _raw_captures(root: Path, raw: List[str]) -> None:

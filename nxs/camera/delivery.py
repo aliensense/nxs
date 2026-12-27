@@ -8,18 +8,18 @@ get (`missing`), whether every frame of its window came numbered
 (`numbered`) and the window's long intervals (`long_intervals`, the
 first's `first_long_after` and `first_long_ms`).
 
-`deliver` is the check a host's `up` runs. It counts each link in a child
-of the tool's interpreter (`nxs.camera.link_count`): on a seat of the
-frames port where the link's owner serves it, else on a session of the
-child's own, since nxsd starts a root's consumers after its bring-up. On a
-port whose links start together, as a Modalix's do, one child counts every
-link of the port, so every open joins one closing of the port's gate and
-every rate is counted from that one start. The child's waits are bounded and
-its exit closes what it opened before the check returns. `judged` holds one
-count to the rate its link runs. A set by a
-new image runs the same count after its bring-up (`counted`, at the rates
-of the composed root, `rates_of`) and says it in the released words
-(`said`)."""
+`deliver` is the check a host's `up` runs, and it says the rate it
+verified once. It counts each link in a child of the tool's interpreter
+(`nxs.camera.link_count`): on a seat of the frames port where the link's
+owner serves it, else on a session of the child's own, since nxsd starts a
+root's consumers after its bring-up. On a port whose links start together,
+as a Modalix's do, one child counts every link of the port, so every open
+joins one closing of the port's gate and every rate is counted from that
+one start. The child's waits are bounded and its exit closes what it
+opened before the check returns. `judged` holds one count to the rate its
+link runs. A set whose bring-up did not end 0 runs the same count after it
+(`counted`, at the rates of the composed root, `rates_of`) and says what
+each link delivered in the released words (`said`)."""
 
 from __future__ import annotations
 
@@ -97,18 +97,24 @@ def long_words(counted) -> str:
 
 def deliver(port: str, rates: Mapping[str, int], say) -> int:
     """Hold each link of `port` to its rate in `rates` (mfps by link name, 0 for its mode's own), its
-    frames counted by the child (`_frames`): 0 where every link delivers, else `-EIO` once each lacking link
-    is said with the command that shows the port. A restart the child's session made of the port's output
-    is said first, in the child's line."""
+    frames counted by the child (`_frames`). Where every link holds its rate, the rate it verified is said
+    (`said`) and the check answers 0. Where a link lacks its rate, each such link is said with the command
+    that shows the port, and the check answers `-EIO`. A port with no camera link says nothing and answers 0.
+    A restart the child's session made of the port's output is said first, in the child's line."""
     from nxs.finding import Finding
 
-    lacking = 0
-    for link, _rate, _fps, words in _counts(port, rates, say):
+    held, lacking = {}, 0
+    for link, rate, fps, words in _counts(port, rates, say):
+        held[link] = (rate, fps, words is None)
         if words is not None:
             say(Finding(f"{port}/{link}", words, [f"nxs describe {port}"]))
             lacking += 1
+    if lacking:
+        return -errno.EIO
+    if held:
+        say(said(port, held))
 
-    return -errno.EIO if lacking else 0
+    return 0
 
 
 def judged(count: int, seconds: float, rate_mfps: int) -> str | None:

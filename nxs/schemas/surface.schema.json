@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://aliensense.github.io/nxs-docs/schemas/surface.schema.json",
-  "title": "nxs --json surfaces (release 1.3)",
+  "title": "nxs --json surfaces (release 1.4)",
   "description": "Every document an `nxs … --json` command emits, one definition per surface, in the kernel's words: a rig, its roots, their resources and their nodes. Each carries `nxs`, the release it belongs to. Every object is open: a reader ignores a key it does not know.",
   "$defs": {
-    "nxs": {"const": "1.3"},
+    "nxs": {"const": "1.4"},
     "finding": {
       "title": "one finding: the place it names, the fact, the lawful alternatives, and the sentence a person reads",
       "type": "object",
@@ -340,6 +340,19 @@
               }
             }
           }
+        },
+        "csi_outputs": {"$ref": "#/$defs/csi_outputs"}
+      }
+    },
+    "csi_outputs": {
+      "description": "Each CSI output of the node its root's graph image states a GRAPH_PORTS row for, by its port's name: its lanes and the rate of a lane in Mbps, 0 for one compose did not know.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["lanes", "rate_mbps"],
+        "properties": {
+          "lanes": {"type": "integer", "minimum": 0},
+          "rate_mbps": {"type": "integer", "minimum": 0}
         }
       }
     },
@@ -388,6 +401,7 @@
           "description": "The values the node holds, by name, in their rows' units."
         },
         "age_ms": {"type": "integer", "minimum": 0},
+        "csi_outputs": {"$ref": "#/$defs/csi_outputs"},
         "report": {
           "anyOf": [
             {"$ref": "#/$defs/camera_report"},
@@ -416,10 +430,29 @@
       }
     },
     "camera_report": {
-      "description": "A camera node's own fields: the modes and rates its laws offer on its link, and its parameters.",
+      "description": "A camera node's own fields, each optional, one at least: its rows where a describe names the camera, and the facts its block reports.",
       "type": "object",
-      "required": ["sensor", "csi_lanes", "nxs_hub", "modes", "parameters", "trigger_modes"],
+      "anyOf": [{"required": ["rows"]}, {"required": ["probe"]}, {"required": ["parked"]}, {"required": ["settled"]},
+                {"required": ["sections"]}, {"required": ["fault"]}],
       "properties": {
+        "probe": {"type": "string", "description": "The verdict of its head's last probe, in lower case."},
+        "parked": {"type": "string", "description": "Inside a parked resource's state, the part it is declared as."},
+        "settled": {
+          "type": "array",
+          "description": "Each value the root's compose settled at its own ports.",
+          "items": {"type": "object", "required": ["port", "name", "value"]}
+        },
+        "sections": {
+          "type": "array",
+          "description": "Its door's section: a title and its rows, each a name and its text.",
+          "items": {"type": "object", "required": ["title", "rows"]}
+        },
+        "fault": {
+          "type": "object",
+          "required": ["error", "reason"],
+          "description": "The errno of its door's last commit that ended FAULT and the reason the host reads it as.",
+          "properties": {"error": {"type": "integer"}, "reason": {"type": "string"}}
+        },
         "sensor": {"type": "string"},
         "serializer": {"type": "string", "description": "The link's serializer, where the link has one."},
         "csi_lanes": {"type": "integer"},
@@ -504,7 +537,7 @@
         "trigger_modes": {"type": "array", "items": {"type": "string"}},
         "rows": {
           "type": "array",
-          "description": "Each row of the camera's description in its order, in the form `nxs <port>/<link> set` takes it, with its value and its range in effect at the link's camera door.",
+          "description": "Each row of the camera's description in its order, in the form `nxs <port>/<link> set` takes it, with its value and its range in effect at the link's camera door, then the host's `auto_exposure` row.",
           "items": {
             "type": "object",
             "required": ["name", "kind", "unit", "type", "value", "read_only", "note"],
@@ -528,7 +561,7 @@
                 "type": ["number", "string", "null"],
                 "description": "The row's LIVE cell, read once by the document; null where the door was not read."
               },
-              "read_only": {"type": "boolean", "description": "True for a row no run of the tool sets: the device's, the run state, a row another step sets, the mode and the declaration's rows."},
+              "read_only": {"type": "boolean", "description": "True for a row no run of the tool sets: the device's, the run state, a row another step sets, and the declaration's run rows. The mode takes a set."},
               "reason": {"type": "string", "description": "Why a read-only row takes no set, where `read_only` is true."},
               "note": {
                 "type": "string",

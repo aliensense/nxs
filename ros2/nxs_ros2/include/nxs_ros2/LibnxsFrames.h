@@ -14,8 +14,7 @@ namespace nxs_ros2 {
 
 /**
  * @brief   A link's frame session through libnxs and the host's frame
- *          library: the frame source of both owner mains, the camera node
- *          and `nxs-camera-owner`.
+ *          library: the camera node's frame source.
  */
 class LibnxsFrames final : public FrameSourceI {
 public:
@@ -39,6 +38,15 @@ public:
     bool open(const std::string &library, const std::string &data_dir, const nxs_capture &record, uint32_t format,
               std::string &error);
 
+    /**
+     * @brief   Name what runs as a rejoin closes the session, on the loop's
+     *          thread before the close.
+     * @details The frames port forgets the closed session's buffers there
+     *          (`OwnerPort`), so none reaches the new session.
+     * @param   closing  Called at each rejoin; empty for nothing.
+     */
+    void on_rejoin(std::function<void()> closing);
+
     int next(uint64_t timeout_ns, nxs_frame &out) override;
 
     int copy(const nxs_frame &frame, std::span<uint8_t> dst) override;
@@ -57,11 +65,30 @@ public:
     std::optional<nxs::cam::FirstFrame> first_frame(const nxs_capture &record);
 
 private:
+    /**
+     * @brief   Close the session and open it again through the port's start,
+     *          which asked the link to rejoin (`nxs::cam::rejoin_asked`).
+     * @details The open waits inside the start until both links open behind
+     *          one closing of the gate.
+     * @return  0, or `-EPIPE` for a session that did not open again, said in one line.
+     */
+    int rejoin();
+
     nxs_frames *_session{nullptr};
     /// The link's capture file, which the first-frame rule reads.
     nxs::cam::CaptureFile _file{};
     /// The session's open on the boot clock, which the port's restart mark is read against.
     uint64_t _opened_ns{0};
+    /// The capture file the session opened through, empty for a link that names no start.
+    char _path[nxs::cam::PATH_LEN]{};
+    /// The port and the link the session holds, and `port/link` as a line names them.
+    char _port[NXS_NAME_LEN]{};
+    char _link_name[NXS_NAME_LEN]{};
+    std::string _link;
+    /// The `nxs_frame_format` the session hands out.
+    uint32_t _format{0};
+    /// What runs as a rejoin closes the session (`on_rejoin`).
+    std::function<void()> _closing;
 };
 
 } // namespace nxs_ros2

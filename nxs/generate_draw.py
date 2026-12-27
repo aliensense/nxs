@@ -12,14 +12,16 @@ comments and its order of keys kept in the drawn one."""
 from __future__ import annotations
 
 import copy
+import errno
 import filecmp
+import itertools
 import os
-import shutil
+import stat
 from typing import Any, List, Optional, Tuple
 
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-from nxs import roots
+from nxs import roots, suite
 from nxs._generated_constants import NxsMap
 from nxs.generate_resident import Beside
 from nxs.suite import release_key, schema, write
@@ -41,8 +43,13 @@ CAMERA_CONNECTIONS = 3
 
 def draw(path: str, beside: Optional[Beside] = None) -> int:
     """Draw the declaration at `path` and say what was done in one line, an earlier file written again by a
-    run that reads what runs `beside` it (`generate.generate`). DeclarationError where a file of the
-    present form does not read, SystemExit where the rig gives nothing to write an earlier file again from."""
+    run that reads what runs `beside` it (`generate.again`). DeclarationError where no file stands or one
+    of the present form does not read, SystemExit where the rig gives nothing to write an earlier file again
+    from."""
+    from nxs import generate
+
+    if not os.path.exists(path):
+        raise schema.DeclarationError(f"no declaration at {path}", ["nxs generate"])
     doc = schema.read_declaration(path)
     if _earlier(doc):
         _written_again(path, beside)
@@ -51,18 +58,62 @@ def draw(path: str, beside: Optional[Beside] = None) -> int:
     if drawn is None:
         print(f"{path}: nothing to draw")
         return 0
-    shutil.copyfile(path, f"{path}{BEFORE}")
-    write.save(drawn, path)
-    print(f"{path}: drawn to its topics, {count} connections; {path}{BEFORE} keeps the file as it was")
+    kept = _kept(path)
+    generate.save(drawn, path)
+    print(f"{path}: drawn to its topics, {count} connections; {kept} keeps the file as it was")
 
     return 0
 
 
 def seeded(path: str) -> None:
     """Draw in place the seed `nxs generate` has just written at `path`: no file as it was is kept."""
+    from nxs import generate
+
     drawn, _count = _drawn(schema.read_declaration(path), path)
     if drawn is not None:
-        write.save(drawn, path)
+        generate.save(drawn, path)
+
+
+def _kept(path: str) -> str:
+    """Where the file at `path` stands as it was once a drawing lands. A plain file is copied beside itself
+    under `.before-draw` or the next free name (`_free`): its text, landed whole with its mode, its owner and
+    its group (`suite.land`), so the copy is read by whom the file was. A link is not copied. The drawing
+    takes the link's place, the file the link names stays as it was, and that file is the answer: no text of
+    it is laid where others read."""
+    try:
+        held = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as link:
+        if link.errno != errno.ELOOP:
+            raise
+        return os.path.realpath(path)
+    with os.fdopen(held, encoding="utf-8", newline="") as file:
+        seen, text = os.fstat(held), file.read()
+    kept = _free(f"{path}{BEFORE}", text)
+    suite.land(kept, text, (stat.S_IMODE(seen.st_mode), seen.st_uid, seen.st_gid))
+
+    return kept
+
+
+def _free(name: str, text: str) -> str:
+    """The name a copy of `text` takes: `name`, else the first of `<name>.2`, `<name>.3` and on that holds nothing
+    else. An earlier copy may be the only one of a file a person wrote, so no drawing writes over it."""
+    return next(one for one in itertools.chain([name], (f"{name}.{n}" for n in itertools.count(2)))
+                if not _held_by_another(one, text))
+
+
+def _held_by_another(name: str, text: str) -> bool:
+    """Whether anything but a copy of `text` stands at `name`. A link does not count: the copy takes its place, and
+    the file it names stays."""
+    if os.path.islink(name) or not os.path.lexists(name):
+        return False
+    if not os.path.isfile(name):
+        # A pipe is never opened: its read waits for a writer without end.
+        return True
+    try:
+        with open(name, encoding="utf-8", newline="") as file:
+            return file.read() != text
+    except (OSError, UnicodeDecodeError):
+        return True
 
 
 def _earlier(doc: Any) -> bool:
@@ -71,17 +122,13 @@ def _earlier(doc: Any) -> bool:
 
 
 def _written_again(path: str, beside: Optional[Beside]) -> None:
-    """The file at `path` kept under `.before-draw` and written again from the rig (`generate.generate`). The
-    file stays as it was where the probe fails or answers nothing beyond the host."""
+    """The file at `path` kept under `.before-draw` and written again from the rig (`generate.again`). It
+    stands in its place until the new one lands, and stays as it was where the probe fails or answers
+    nothing beyond the host."""
     from nxs import generate
 
-    earlier = f"{path}{BEFORE}"
-    os.replace(path, earlier)
-    try:
-        generate.generate(path, beside=beside)
-    finally:
-        if not os.path.exists(path):
-            shutil.copyfile(earlier, path)
+    earlier = _kept(path)
+    generate.again(path, beside)
     if filecmp.cmp(path, earlier, shallow=False):
         raise SystemExit(f"nxs generate: {path}: the rig answers nothing beyond the host to write the file again "
                          f"from, so it stays as it was")

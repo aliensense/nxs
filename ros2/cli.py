@@ -1,36 +1,18 @@
 """`nxs ros2`: what the bridge addresses, the host node-IDs a shared CAN iface needs, and the run."""
 
 import errno
+import faulthandler
 import os
-import signal
 import sys
+import threading
+import time
 
-#: The bridge's last line when a stop signal ends it.
-STOPPED = "nxs ros2: stopped by a signal"
-
-
-def _stop_at_once(signum, frame) -> None:
-    """A stop before the bridge's loop runs (`run_bridge`): one line, and the
-    process ends where it stands. It holds no stream yet, and an exception
-    raised inside an import or a lock's wait would print an interpreter's
-    traceback."""
-    del signum, frame
-    os.write(2, f"{STOPPED}\n".encode())
-    os._exit(130)
-
-
-if __name__ == "__main__":
-    # nxsd's stop may land inside the imports below: the handler stands before them.
-    signal.signal(signal.SIGTERM, _stop_at_once)
-    signal.signal(signal.SIGINT, _stop_at_once)
-
-import time  # noqa: E402 (after the stop's handler)
-
-from nxs._generated_constants import CyphalDefaults  # noqa: E402
-from nxs.personality.click_facts import is_decodable  # noqa: E402
-from nxs.stamp_modes import STAMP_ITOW, STAMP_MODES, STAMP_SYNCED  # noqa: E402
-from nxs.personality.capabilities import configure_stream  # noqa: E402
-import nxs.personality.transports as transports  # noqa: E402
+from nxs._generated_constants import CyphalDefaults
+from nxs.personality.click_facts import is_decodable
+from nxs.stamp_modes import STAMP_ITOW, STAMP_MODES, STAMP_SYNCED
+from nxs.personality.capabilities import configure_stream
+from nxs._libnxs_consumer import CONSUMER_FD
+import nxs.personality.transports as transports
 
 #: The line a running bridge names the NXS Pods it serves with.
 SERVING = "nxs ros2: serving"
@@ -51,10 +33,12 @@ NO_ANSWER_ERRNOS = (errno.ENXIO, getattr(errno, "EREMOTEIO", 121), errno.ETIMEDO
 #: restarting its personality after a camera run serves them within seconds.
 DESCRIPTOR_ATTEMPTS = 12
 DESCRIPTOR_RETRY_S = 0.5
+#: How soon the bridge sees a stop while its streams start.
+START_LOOK_S = 0.1
+#: How long the shutdown of ROS 2 may take, so a hanging end is over within the 8192 ms nxsd gives a row.
+SHUTDOWN_S = 3.0
 #: The daemon's program, as the holder's lock names the process that holds the roots, and the pid that line ends on.
 NXSD, PID = "nxsd", "(pid "
-#: What names the descriptor of a consumer row the holder started (`nxs_consumer.h`).
-CONSUMER_FD = "NXS_CONSUMER_FD"
 #: The setup file of a ROS 2 distribution, the distribution unnamed.
 ROS2_SETUP = "/opt/ros/<distro>/setup.bash"
 #: The fact of a pod whose runner runs no personality.
@@ -98,12 +82,12 @@ def _allocate_can_local_ids(targets):
         seen.add(iface)
     return targets
 
-def _ros2_targets(args, argv=None, pods=None):
+def _ros2_targets(args, argv=None):
     """Resolve what `ros2` bridges: `(suite_mode, [(name, transport, kwargs)],
     links)`, where a None transport opens via the global flags and `links`
-    names the camera link each declared pod rides (`pod_links`). A pod is
-    bridged over its first route, and ``pods`` defaults to the NXS Pods of
-    the declaration on disk (`nxs.suite.declared_pods`)."""
+    names the camera link each declared pod rides (`pod_links`). A pod of the
+    declaration on disk (`nxs.suite.declared_pods`) is bridged over its first
+    route."""
     from .semantics import pod_links
     from nxs.suite import declaration_pod, declared_pods, default_config_path
     from nxs.suite.schema import DeclarationError
@@ -112,12 +96,11 @@ def _ros2_targets(args, argv=None, pods=None):
     if getattr(args, 'pod', None):
         link = declaration_pod(args.pod).links[0]
         return False, [(args.pod, link.transport, link.client_kwargs())], pod_links(declared_pods(path))
-    if pods is not None or (os.path.exists(path) and not _device_flags_given(argv)):
-        if pods is None:
-            try:
-                pods = declared_pods(path)
-            except (DeclarationError, OSError) as e:
-                raise SystemExit(f"nxs ros2: {e}") from None
+    if os.path.exists(path) and not _device_flags_given(argv):
+        try:
+            pods = declared_pods(path)
+        except (DeclarationError, OSError) as e:
+            raise SystemExit(f"nxs ros2: {e}") from None
         if not pods:
             raise SystemExit(f"nxs ros2: no NXS Pods in {path}")
         targets = [(u.name, u.links[0].transport, u.links[0].client_kwargs())
@@ -204,13 +187,13 @@ def _refuse_beside_nxsd() -> None:
                          f"bridge, so a bridge of your own needs sudo systemctl stop nxsd first")
 
 
-def bridge(args, opener=None, argv=None, pods=None, open_target=None):
+def bridge(args, opener=None, argv=None, open_target=None):
     """Bridge decoded samples onto ROS 2 topics: the whole suite by
-    default (the NXS Pods `pods` names, else the declaration's), one pod
+    default (the declaration's NXS Pods), one pod
     with --pod, or an ad-hoc flag-addressed device, which
     `open_target(args)` opens (the command line hands its pod action's).
     The opener defaults to the one `nxs.personality.transports` holds at the call."""
-    suite_mode, targets, links = _ros2_targets(args, argv, pods=pods)
+    suite_mode, targets, links = _ros2_targets(args, argv)
     run_lock = _hold_run_lock(args, targets)  # noqa: F841 (held for process lifetime)
     _refuse_single_device_flags(args, suite_mode)
     plans, clients, personalities = _plan_targets(
@@ -367,11 +350,14 @@ def _plan_pod(args, name, client, links, suite_mode):
 
 
 def _personality_name(client) -> str:
-    """The pod's personality name, read up to three times 0.2 s apart; empty
+    """The pod's personality name, as its type spells it where the pod serves it
+    cut (`served_name.Served.spelled`), read up to three times 0.2 s apart; empty
     where it names none."""
+    from nxs.personality.served_name import served
+
     personality = ""
     for _attempt in range(3):
-        personality = client.read_personality_name()
+        personality = served(client).spelled()
         if personality:
             break
         time.sleep(0.2)
@@ -492,29 +478,77 @@ def _serve(args, plans, clients) -> int:
 
 def _stream(args, clients, bridge) -> int:
     """Start each pod's stream and run the bridge; the streams stop, the
-    clients close and the bridge shuts down on any way out."""
-    from .bridge import run_bridge
+    clients close and the bridge shuts down on any way out. A stop from here
+    on leaves that end whole (`heard_stops`). One ahead of it ends the process
+    where it stands, since no pod is changed yet."""
+    from .bridge import heard_stops, run_bridge
 
+    stops = heard_stops()
     samples = 0
     try:
-        for client in clients:
-            client.start_stream(configure_stream(client, args.hz))
-        samples = run_bridge(clients, bridge, count=args.count)
+        if _started(clients, args.hz, stops):
+            samples = run_bridge(clients, bridge, count=args.count, stops=stops)
     finally:
         _stop_all(clients)
-        bridge.shutdown()
+        _shut_down(bridge)
 
     return samples
 
 
+def _shut_down(bridge) -> None:
+    """Shut the bridge's ROS 2 side down. A shutdown that hangs in a call of
+    ROS 2 ends the process after `SHUTDOWN_S`, with the traceback that names
+    the call and status 1: no handler of Python's runs in there, so no signal
+    but SIGKILL would. The pods are stopped and closed by then."""
+    faulthandler.dump_traceback_later(SHUTDOWN_S, exit=True, file=sys.__stderr__)
+    try:
+        bridge.shutdown()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _started(clients, hz, stops) -> bool:
+    """Whether every pod's stream started ahead of a stop. A start waits up to
+    10 s for a bus another program holds, so the starts run on a thread of
+    their own, and a stop leaves one that waits. A pod on CAN or USB keeps the
+    rate of a stream nobody stops, so a start under way there ends first."""
+    from .bridge import END_STEP_S
+
+    failed = []
+
+    def start() -> None:
+        try:
+            for client in clients:
+                if not stops:
+                    client.start_stream(configure_stream(client, hz))
+        except BaseException as refused:  # `configure_stream` ends the run by SystemExit
+            failed.append(refused)
+
+    starts = threading.Thread(target=start, daemon=True, name="nxs-streams-start")
+    starts.start()
+    while starts.is_alive() and not stops:
+        starts.join(START_LOOK_S)
+    starts.join(END_STEP_S)
+    if failed:
+        raise failed[0]
+
+    return not stops
+
+
 def _stop_all(clients) -> None:
-    """Stop and close every client, whatever each step raises."""
-    for client in clients:
-        for step in (client.stop_stream, client.close):
-            try:
-                step()
-            except Exception:
-                pass
+    """Stop and close every client, all at once (`for_each`)."""
+    from .bridge import for_each
+
+    for_each(_close, clients)
+
+
+def _close(client) -> None:
+    """Stop and close `client`, whatever each step raises."""
+    for step in (client.stop_stream, client.close):
+        try:
+            step()
+        except Exception:
+            pass
 
 def add_ros2_parser(sub) -> None:
     """Register `nxs ros2`."""
@@ -560,50 +594,3 @@ def add_ros2_parser(sub) -> None:
                              'the encoded copies and the Foxglove launch) for the sourced ROS 2 '
                              'once, and print its setup file: source "$(nxs '
                              'ros2 --package)"')
-
-
-def main(argv=None) -> int:
-    """The pod bridge nxsd runs as a process of its own, `python -m
-    aliensense_nxs_ros2.cli <suite.yaml> [<NXS Pod> ...]`: `nxs ros2`'s bridge on the
-    declaration at the path the daemon names, the generation's file it
-    validated, never the one an operator edits. Each NXS Pod named after it
-    is left out with a line that says so: one the daemon reads on a down or
-    parked link, which answers no read, so NXS Pods that serve nothing beside
-    it still end the bridge on NOTHING_TO_BRIDGE. Every line it prints, its log lines among them, reaches
-    the daemon's journal. A SIGTERM ends it as a SIGINT does: one line before
-    the bridge's loop runs (`_stop_at_once`), and once it runs the loop ends
-    at its next wait, the pods' streams stopped on the way out (`run_bridge`)."""
-    import argparse
-    import logging
-
-    from nxs.suite import declared_pods, use_config_path
-    from nxs.suite.schema import DeclarationError
-
-    paths = sys.argv[1:] if argv is None else list(argv)
-    if not paths:
-        raise SystemExit("usage: python -m aliensense_nxs_ros2.cli <suite.yaml> [<NXS Pod> ...]")
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    signal.signal(signal.SIGTERM, _stop_at_once)
-    signal.signal(signal.SIGINT, _stop_at_once)
-    use_config_path(paths[0])
-    try:
-        declared = declared_pods(paths[0])
-    except (DeclarationError, OSError) as e:
-        raise SystemExit(f"nxs ros2: {e}") from None
-    for name in paths[1:]:
-        print(f"nxs ros2: {name}: its camera link is down or parked — skipped", file=sys.stderr)
-    try:
-        parser = argparse.ArgumentParser(prog="nxs")
-        add_ros2_parser(parser.add_subparsers(dest="command"))
-        return bridge(parser.parse_args(["ros2"]), argv=[],
-                      pods=[pod for pod in declared if pod.name not in paths[1:]])
-    except KeyboardInterrupt:
-        print(STOPPED, file=sys.stderr)
-        return 130
-
-
-if __name__ == "__main__":
-    # The module's own copy, the one `nxs.cli` imports, runs the bridge.
-    from aliensense_nxs_ros2.cli import main as _main
-
-    sys.exit(_main())

@@ -9,18 +9,25 @@ and hands the writer, with the capture node a V4L2 session opens. The mode, the 
 camera names are the `HostSolved`'s: the place's settled mode as a row of the port's capture table, its rate,
 and the entry's names. The host's own lines are its package's `frames.record`, and the subdevice is the one
 the package's machine registers at the stream's address. The image's lines and the camera's exposure and gain ranges are the camera's, read
-from the link's camera description. What a run changed (a held exposure and gain, a pair's lock, a test
-pattern, the capture stack's run) is handed by the program that changed it. What a root whose frame sync
+from the link's camera description. What a set of `auto_exposure=off` holds is the port's file of holds
+beside its records (`holding`), which every write renders, so a bring-up keeps it and a set writes the
+record again (`again`). What else a run changed (a pair's lock, a test pattern, the capture stack's run) is
+handed by the program that changed it. What a root whose frame sync
 paces its port hands each link whose head takes the pulse (`paced`): the trigger frame and the timing facts
 from the camera's laws, and a synced pair's part in its gain. A link whose head takes no pulse free-runs,
-and its record is a free-running link's."""
+and its record is a free-running link's. In free run the declared gain and exposure hold each link of a port
+the host owns, as a set holds them (`parts`). The records' locks are also the loops a host's frame library
+runs (`loops`)."""
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import json
 import os
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from nxs import blocks, store
 from nxs.host import template
@@ -65,23 +72,40 @@ PATTERN_OFF = ("", "0")
 NS_PER_S = 1_000_000_000
 #: The ports of a synced pair's gain connection: the leader's gain into the follower's.
 GAIN, GAIN_IN = "gain", "gain_in"
+#: The suffix of a port's file beside its records that holds each link whose loop a set of `auto_exposure=off`
+#: holds off, with the values its record holds: `<port>.held`.
+HELD = ".held"
 
 
 def write(package: HostPackage, solved: HostSolved, link: str, camera_id: int, held: Mapping[str, float] | None = None,
           lock: str | None = None, gain_db: float | None = None, pattern: str | None = None,
           run: str | None = None, timing: Mapping[str, int] | None = None, node: str | None = None) -> Path | None:
     """Write the capture record of `link` of the port `solved` reads, as the capture stack numbers it
-    (`camera_id`), staged and renamed over the old one so a reader sees a whole record. `held` is what a set
-    holds, `lock` the link's part in a pair (`FOLLOWER`, `LOCKED` at `gain_db`, `LEADER`), with the host's
-    lines of a part (`frames.pair`), `pattern` the test pattern a set started, `run` the capture stack's run
-    and `timing` a synced pair's timing, whose pinned exposure is the window, none where it pins none. `node`
-    is the capture node a V4L2 session opens (`CAPTURE_NODE`). The record's path; None, and no record, where
-    the port carries no such link or its table no row of the link's mode."""
+    (`camera_id`), staged and renamed over the old one so a reader sees a whole record. `held` is what a free
+    run's declared gain and exposure hold, under the port's file of holds, which wins where it names the link
+    (`holding`), so a set's value stays through a bring-up until the next compose ends it, `lock`
+    the link's part in a pair (`FOLLOWER`, `LOCKED` at `gain_db`, `LEADER`), with the host's lines of a part
+    (`frames.pair`), `pattern` the test pattern a set started, `run` the capture stack's run and `timing` a
+    synced pair's timing, whose pinned exposure is the window, none where it pins none. `node` is the capture
+    node a V4L2 session opens (`CAPTURE_NODE`). The record's path; None, and no record, where the port carries
+    no such link or its table no row of the link's mode. It runs under the records' lock (`_holds_locked`), so a
+    set that writes the record again in another process, staged at the same name, waits for it."""
+    with _holds_locked():
+        return _write(package, solved, link, camera_id, held=held, lock=lock, gain_db=gain_db, pattern=pattern,
+                      run=run, timing=timing, node=node)
+
+
+def _write(package: HostPackage, solved: HostSolved, link: str, camera_id: int, held: Mapping[str, float] | None = None,
+           lock: str | None = None, gain_db: float | None = None, pattern: str | None = None,
+           run: str | None = None, timing: Mapping[str, int] | None = None, node: str | None = None) -> Path | None:
+    """`write`, under the records' lock."""
     found = _link_row(solved, link)
     if found is None:
         return None
     place, index, row = found
     target = path(solved.port, link)
+    stood = holding(solved.port, link)
+    held = stood if stood is not None else held
     fps, rate = _rate(solved, place, row, (timing or {}).get(PACED_MFPS))
     window = _window_lines(solved, row, fps, held, timing)
     camera = _camera(solved, place)
@@ -97,6 +121,109 @@ def write(package: HostPackage, solved: HostSolved, link: str, camera_id: int, h
     return target
 
 
+def again(package: HostPackage, solved: HostSolved, link: str) -> Path | None:
+    """The capture record of `link` written again from the port `solved` reads, the image the port runs, with
+    what a set holds now (`holding`). Its capture id, capture node, capture stack's run and test pattern are the
+    standing record's, and its part in a pair the port's (`HostSolved.paced`). None, with nothing written, where
+    no record stands. It runs under the records' lock (`_holds_locked`), so the record renders the hold that
+    stands when it is written."""
+    with _holds_locked():
+        return _again(package, solved, link)
+
+
+def _again(package: HostPackage, solved: HostSolved, link: str) -> Path | None:
+    """`again`, under the records' lock."""
+    try:
+        standing = dict(line.split("=", 1) for line in path(solved.port, link).read_text().splitlines() if "=" in line)
+    except OSError:
+        return None
+    found = _link_row(solved, link)
+    if found is None:
+        return None
+
+    return _write(package, solved, link, int(standing["camera_id"]), pattern=standing.get(TEST_PATTERN),
+                  run=standing.get(CAPTURE_RUN), node=standing.get(CAPTURE_NODE), **solved.paced.get(found[0], {}))
+
+
+def holding(port: str, link: str) -> Dict[str, float] | None:
+    """What link `link` of `port`'s record holds while a set holds its loop off: the exposure in us and the
+    gain in dB (`HELD_EXPOSURE_US`, `HELD_GAIN_DB`), empty where the record holds the lock alone. None while
+    the loop runs free."""
+    found = holds(port).get(str(link))
+
+    return None if found is None else {str(key): float(value) for key, value in found.items()}
+
+
+def hold(port: str, link: str, values: Mapping[str, float] | None) -> None:
+    """Hold link `link` of `port`'s loop off at `values` (`holding`), or free it for None. The port's file is
+    changed under the records' lock (`_holds_locked`) and written whole by the store's writer, so two sets at
+    once keep both holds, and removed where it holds no link."""
+    with _holds_locked():
+        found = holds(port)
+        if values is None:
+            found.pop(str(link), None)
+        else:
+            found[str(link)] = {str(key): float(value) for key, value in values.items()}
+        _held_written(port, found)
+
+
+def move(port: str, link: str, key: str, value: float,
+         declared: Mapping[str, float] | None = None) -> Dict[str, float] | None:
+    """Move the one value `key` link `link` of `port` is held at to `value`, under the records' lock
+    (`_holds_locked`), so a set of the other value in another process keeps its move: the values the link is
+    held at now. A link no set holds is held at `declared`, what a free run's declared gain and exposure hold
+    there (`parts`), with the value moved. None, with nothing written, where the link is held at no values
+    (`holding`) and nothing is declared."""
+    with _holds_locked():
+        found = holds(port)
+        standing = found.get(str(link)) or declared
+        if not standing:
+            return None
+        found[str(link)] = {str(name): float(held) for name, held in {**standing, str(key): value}.items()}
+        _held_written(port, found)
+
+    return {str(name): float(held) for name, held in found[str(link)].items()}
+
+
+def held_ports() -> List[str]:
+    """The ports where a set holds a link's loop off, by name."""
+    return sorted(found.name[:-len(HELD)] for found in _records().glob(f"*{HELD}"))
+
+
+def holds(port: str) -> Dict[str, Dict[str, float]]:
+    """Each link the port's file of holds names, with its values; empty for no file and one that does not
+    read."""
+    try:
+        found = json.loads((_records() / f"{port}{HELD}").read_text())
+    except (OSError, ValueError):
+        return {}
+
+    return dict(found) if isinstance(found, dict) else {}
+
+
+@contextlib.contextmanager
+def _holds_locked():
+    """The records' directory locked exclusive with `flock`, the next taker waiting for it: a change of a port's
+    holds and a record written again run under it. The directory itself is locked, so no lock file is made,
+    whose first open two processes would race."""
+    fd = os.open(store.ensure_dir(_records()), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _held_written(port: str, found: Mapping[str, Mapping[str, float]]) -> None:
+    """The port's file of holds written whole as `found` by the store's writer (`store.write_store_file`), or
+    removed where `found` holds no link."""
+    target = _records() / f"{port}{HELD}"
+    if not found:
+        target.unlink(missing_ok=True)
+        return
+    store.write_store_file(target, json.dumps(found, sort_keys=True) + "\n")
+
+
 def _link_row(solved: HostSolved, link: str) -> tuple[int, int, CaptureMode] | None:
     """The place of `link` on the port `solved` reads, and the index and row of its mode in the port's
     table; None where the port carries no such link or its table no row of the link's mode."""
@@ -107,9 +234,10 @@ def _link_row(solved: HostSolved, link: str) -> tuple[int, int, CaptureMode] | N
 
 def _window_lines(solved: HostSolved, row: CaptureMode, fps: float, held: Mapping[str, float] | None,
                   timing: Mapping[str, int] | None) -> List[str]:
-    """The record's exposure window: what a set holds, else a synced pair's pinned exposure, else none
-    on a direct port, else the row's own at `fps`."""
-    return _held_window(held) or (_pinned(timing) if timing else [] if solved.direct else _window(row, fps))
+    """The record's exposure window: a synced pair's pinned exposure, which the pulse sets whatever a set holds,
+    else what a set holds, else none on a direct port or under a pulse that pins none, else the row's own at
+    `fps`."""
+    return _pinned(timing) or _held_window(held) or ([] if timing or solved.direct else _window(row, fps))
 
 
 def _tail(package: HostPackage, target: Path, run: str | None) -> List[str]:
@@ -289,28 +417,165 @@ def _pattern(code: Optional[str]) -> List[str]:
 
 
 def paced(composed: Any, solved: HostSolved) -> Dict[int, Dict[str, Any]]:
-    """What the root `composed` hands each stream place's record where its frame sync paces the port (the root
-    fact `sync_up`), by the place: a pulsed link's `timing` (`_timing_of`) with the rate the sync paces
-    (`PACED_MFPS`), and a synced pair's part, its `lock` with a locked pair's `gain_db` (`_locks`). None for
-    a place whose mode the port's table carries no row of, nothing for a link whose head takes no pulse, which
-    free-runs at the rate the root settled for it, and nothing in free run."""
-    from nxs.camera import settled
-
-    if not composed.facts.get(settled.SYNC_UP):
-        return {}
-    found = {place: _link_facts(composed, solved.camera(place)) for place in solved.links}
-    pulsed = [place for place in solved.links if found[place].get(settled.PULSED)]
-    rate = next((int(found[place][settled.RATE_MFPS]) for place in pulsed), None)
-    out = {place: {"timing": {**_timing_of(solved, place, found[place]), **({PACED_MFPS: rate} if rate else {})}}
-           for place in pulsed if solved.mode(place) is not None}
-    for place, part in _locks(composed, solved, found).items():
+    """What the root `composed` hands each stream place's record, by the place: a pulsed link's `timing` where
+    its frame sync paces the port (`_timings`), and each link's part in its gain (`parts`)."""
+    cameras = {place: (solved.camera(place), str(solved.placed.get(place, {}).get("compatible", "")))
+               for place in solved.links}
+    out = _timings(composed, solved)
+    for place, part in parts(composed, cameras).items():
         out.setdefault(place, {}).update(part)
 
     return out
 
 
-def _link_facts(composed: Any, camera: Optional[str]) -> Mapping[str, Any]:
-    """The link facts the root settled at the camera node `camera`'s own end, none for no camera."""
+def _timings(composed: Any, solved: HostSolved) -> Dict[int, Dict[str, Any]]:
+    """Each pulsed link's `timing` by its place, where the root `composed`'s frame sync paces the port (the
+    root fact `sync_up`): its timing facts (`_timing_of`) with the rate the sync paces (`PACED_MFPS`). None
+    for a place whose mode the port's table carries no row of, nor for a link whose head takes no pulse,
+    which free-runs at the rate the root settled for it, and none in free run."""
+    from nxs.camera import settled
+
+    if not composed.facts.get(settled.SYNC_UP):
+        return {}
+    found = {place: link_facts(composed, solved.camera(place)) for place in solved.links}
+    pulsed = [place for place in solved.links if found[place].get(settled.PULSED)]
+    rate = next((int(found[place][settled.RATE_MFPS]) for place in pulsed), None)
+
+    return {place: {"timing": {**_timing_of(solved, place, found[place]), **({PACED_MFPS: rate} if rate else {})}}
+            for place in pulsed if solved.mode(place) is not None}
+
+
+def parts(composed: Any, cameras: Mapping[int, tuple]) -> Dict[int, Dict[str, Any]]:
+    """The part each stream place's link plays in its gain, by the place, as the root `composed` settles it:
+    under its frame sync a synced pair's `lock` (`_locks`), in free run the gain and the exposure a declaration
+    holds (`_held`) on a port the host owns (`_owned`). `cameras` gives each place's camera node and
+    compatible."""
+    from nxs.camera import settled
+
+    found = _found(composed, cameras)
+    if composed.facts.get(settled.SYNC_UP):
+        return _locks(composed, cameras, found)
+
+    return _held(found) if _owned(composed) else {}
+
+
+def _found(composed: Any, cameras: Mapping[int, tuple]) -> Dict[int, Dict[str, Any]]:
+    """The link facts of each place of `cameras` on the root `composed`."""
+    return {place: dict(link_facts(composed, node)) for place, (node, _kind) in cameras.items()}
+
+
+def _owned(composed: Any) -> bool:
+    """Whether the host owns the port of the root `composed`. A port it does not own has records that say
+    `PASSIVE`: the host writes neither the exposure nor the gain there, and they run no loop."""
+    from nxs.camera import settled
+
+    return int(composed.facts.get(settled.OWNED, 1)) != 0
+
+
+def _held(found: Mapping[int, Mapping[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    """What a declaration holds on each free-running link, by its place, from its link facts `found`: the
+    declared gain and exposure, as a set holds them, where both are declared and the exposure is not 0, which
+    holds none. A held link's record locks its loop with no line of a synced pair (`frames.pair`)."""
+    from nxs.camera import settled
+
+    return {place: {"held": {HELD_EXPOSURE_US: int(facts.get(settled.EXPOSURE_US, 0)),
+                             HELD_GAIN_DB: int(facts[settled.GAIN_MDB]) / 1000}}
+            for place, facts in found.items()
+            if facts.get(settled.GAIN_MDB) is not None and facts.get(settled.EXPOSURE_US)}
+
+
+def places(composed: Any) -> Dict[int, Any]:
+    """The stream places of the root `composed` that compose writes a capture record for, by the place
+    (`boot_table.Place`): each whose output carries a link's stream, as `HostSolved.links` names them. A
+    link the composition leaves out carries none."""
+    from nxs.host import boot_table
+    from nxs.host.boot_records import NO_STREAM
+
+    return {place.index: place for place in boot_table.places(composed)
+            if place.vc is not None and int(place.vc) != NO_STREAM}
+
+
+def loops(composed: Any, cameras: Mapping[int, tuple]) -> List[int]:
+    """The places of `cameras` whose capture record leaves the frame library's exposure loop running, as
+    `parts` judges the root `composed`: each whose link is neither a follower, nor locked, nor held, none on
+    a port the host does not own, whose records say `PASSIVE`."""
+    if not _owned(composed):
+        return []
+    found = parts(composed, cameras)
+
+    return [place for place in cameras
+            if found.get(place, {}).get("lock") not in (FOLLOWER, LOCKED) and "held" not in found.get(place, {})]
+
+
+def looped(composed: Any) -> List[str]:
+    """The camera nodes of the root `composed` whose capture record leaves the frame library's exposure loop
+    running (`loops`), in their places' order."""
+    placed = places(composed)
+    cameras = {index: (place.camera, place.compatible) for index, place in placed.items()}
+
+    return [placed[index].camera for index in loops(composed, cameras)]
+
+
+def gain_parts(composed: Any) -> Dict[str, Tuple[str, Mapping[str, Any]]]:
+    """Each camera node of the root `composed` that compose writes a capture record for, with its link and
+    the part the link plays in its gain as the records hold it (`parts`), empty for a link that plays none."""
+    placed = places(composed)
+    found = parts(composed, {index: (place.camera, place.compatible) for index, place in placed.items()})
+
+    return {place.camera: (place.link, found.get(index, {})) for index, place in placed.items()}
+
+
+def declared_gain(composed: Any) -> Optional[tuple]:
+    """The declared gain as the records of the root `composed` lock or hold it, whether or not the host owns
+    the port: the node that declares it (`solve.declaring`), the links it locks or holds by their camera
+    node, and the gain in dB. None where that node declares no gain or the gain locks no link."""
+    from nxs.camera import settled
+    from nxs.camera.port import PortView
+    from nxs.camera.solve import GAIN_ROW, declaring
+
+    peer = declaring(PortView.of(composed.view))
+    if peer is None or GAIN_ROW not in peer.declared:
+        return None
+    placed = places(composed)
+    cameras = {index: (place.camera, place.compatible) for index, place in placed.items()}
+    found = _found(composed, cameras)
+    locked = _locked(composed, cameras, found)
+    if not locked:
+        return None
+
+    return (peer.node, {placed[index].camera: placed[index].link for index in locked},
+            int(found[locked[0]][settled.GAIN_MDB]) / 1000)
+
+
+def _locked(composed: Any, cameras: Mapping[int, tuple], found: Mapping[int, Mapping[str, Any]]) -> List[int]:
+    """The places of `cameras` a declared gain locks under the frame sync of the root `composed` (`_locks`), or
+    holds in free run (`_held`), whether or not the host owns the port; `found` gives their link facts."""
+    from nxs.camera import settled
+
+    held = _locks(composed, cameras, found) if composed.facts.get(settled.SYNC_UP) else _held(found)
+
+    return [index for index, part in held.items() if part.get("lock") == LOCKED or "held" in part]
+
+
+def uncopied(composed: Any) -> Optional[Tuple[str, str, List[str]]]:
+    """The leader and the follower of the gain connection of the root `composed` where nothing copies the gain,
+    with the nodes of the two that sit behind no camera door. The executor reads the one's gain at its door and
+    commits the other's at its own. None for a root with no such connection, a pair with a door each, one whose
+    gain a declared gain locks or holds (`_locked`), which needs no copy, and a camera the composition leaves out."""
+    from nxs.camera import settled
+
+    follow = _follow(composed) or ()
+    cameras = {index: (place.camera, place.compatible) for index, place in places(composed).items()}
+    found = _found(composed, cameras)
+    held = _locked(composed, cameras, found)
+    runs = {camera: index in held or bool(found[index].get(settled.DOOR)) for index, (camera, _) in cameras.items()}
+    bare = [camera for camera in follow if not runs[camera]]
+
+    return (*follow, bare) if bare else None
+
+
+def link_facts(composed: Any, camera: Optional[str]) -> Mapping[str, Any]:
+    """The link facts the root `composed` settled at the camera node `camera`'s own end, none for no camera."""
     from nxs.camera import settled
 
     return next((facts for facts in composed.attributes.get(camera or "", {}).values() if settled.LINE_NS in facts),
@@ -370,24 +635,37 @@ def _law(laws: Any, name: str, mode: str, line: int, scale: int, key: str) -> Di
         return {}
 
 
-def _locks(composed: Any, solved: HostSolved, found: Mapping[int, Mapping[str, Any]]) -> Dict[int, Dict[str, Any]]:
+def _locks(composed: Any, cameras: Mapping[int, tuple],
+           found: Mapping[int, Mapping[str, Any]]) -> Dict[int, Dict[str, Any]]:
     """The part each link of a synced pair plays in its gain, by its place: both `LOCKED` at the gain the
     root settled where one is declared, else the leader and the follower of the pair's gain connection
-    (`_follow`). None for a link that takes no pulse, a lone link, two sensor kinds, two heads at one address,
-    one head behind a door and one not, and a pair whose gains no connection joins."""
+    (`_leads`). `cameras` gives each place's camera node and compatible, `found` its link facts. None for a
+    port no gain locks (`solve.locks_pair`: a link that takes no pulse, a lone link, two sensor kinds)."""
     from nxs.camera import settled
+    from nxs.camera.solve import locks_pair
 
-    places = list(solved.links)
-    if len(places) != 2 or not all(found[place].get(settled.PULSED) for place in places) \
-            or len({solved.placed[place].get("compatible") for place in places}) > 1:
+    places = list(cameras)
+    if not locks_pair([(str(cameras[place][1]), bool(found[place].get(settled.PULSED))) for place in places]):
         return {}
     if (gain := found[places[0]].get(settled.GAIN_MDB)) is not None:
         return {place: {"lock": LOCKED, "gain_db": int(gain) / 1000} for place in places}
+
+    return _leads(composed, cameras, found)
+
+
+def _leads(composed: Any, cameras: Mapping[int, tuple],
+           found: Mapping[int, Mapping[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    """The `LEADER` and the `FOLLOWER` of a synced pair's gain connection (`_follow`), by their places, the
+    pair given as `_locks` has it. None for two heads at one address, a head behind no door, whose gain nothing
+    copies, and a pair whose gains no connection joins."""
+    from nxs.camera import settled
+
+    places = list(cameras)
     if len({found[place].get(settled.ADDRESS) for place in places}) < 2 \
-            or len({bool(found[place].get(settled.DOOR)) for place in places}) > 1:
+            or not all(found[place].get(settled.DOOR) for place in places):
         return {}
     follow = _follow(composed)
-    by_camera = {solved.camera(place): place for place in places}
+    by_camera = {cameras[place][0]: place for place in places}
     if follow is None or not set(follow) <= set(by_camera):
         return {}
 
@@ -397,10 +675,9 @@ def _locks(composed: Any, solved: HostSolved, found: Mapping[int, Mapping[str, A
 def _follow(composed: Any) -> Optional[tuple]:
     """The nodes of the root's gain connection, the leader's `gain` into the follower's `gain_in`, as its image
     holds it; None for none."""
-    from nxs.image_program import load
-    from nxs.records.graph import read_records
+    from nxs.records.graph import read_image
 
-    records = read_records({int(t): bytes(p) for t, p in load(composed.image).trailer})
+    records = read_image(composed.image, composed.name)
     names = {block.block: block.name for block in records.blocks}
 
     return next(((names.get(c.producer), names.get(c.consumer)) for c in records.connections

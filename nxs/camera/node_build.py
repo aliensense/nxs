@@ -209,6 +209,11 @@ def needs(node: SourceNode, lacking: Sequence[str]) -> PackageError:
                         f"  - sudo apt install -y {' '.join(lacking)}")
 
 
+def building_line(node: SourceNode) -> str:
+    """The line the node's install prints as its build starts, so a build of minutes shows it runs."""
+    return f"building {node.subject}"
+
+
 def installed_line(node: SourceNode, version: str, target: str) -> str:
     """The one line the node's install prints: the node, the tool's
     `version`, and what it built for, `target`."""

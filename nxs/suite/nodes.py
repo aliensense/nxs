@@ -491,16 +491,24 @@ def _parse_cable(graph: Graph, line: Tuple[End, End], where: str, lenient: bool)
 
 
 def _parse_plain_end(graph: Graph, line: Tuple[End, End], plain: End, where: str, lenient: bool) -> None:
-    """A connector joined to `plain`, a port of another type: refused unless `_member_joint` takes it."""
+    """A connector joined to `plain`, a port of another type: refused unless `_member_joint` takes it. The refusal
+    names the members it may join, or where none takes it the port of the same node that does."""
     connector = line[1] if plain == line[0] else line[0]
     node = graph.nodes[connector[0]]
     if _member_joint(graph, connector, plain, where, lenient):
         return
+    joins = _member_lines(graph, connector, plain)
+    other = graph.nodes[plain[0]]
+    elsewhere = [] if joins else _alternatives(other, plain[1], node, connector[1])
+    if elsewhere:
+        word = desc.port_type_word(graph.port_of(plain).type)
+        raise DeclarationError(f"{where}: {end_text(connector)} is a connector, and none of its members takes "
+                               f"{end_text(plain)}, a {word}", elsewhere)
     carried = [end_text((node.name, m.name)) for m in members(node.description, connector[1])]
     raise DeclarationError(
         f"{where}: {end_text(connector)} is a connector and {end_text(plain)} is none: a "
         f"connector joins a connector, and {end_text(plain)} joins one of its members, "
-        f"{', '.join(carried) or 'none'}", _member_lines(graph, connector, plain) or carried)
+        f"{', '.join(carried) or 'none'}", joins or carried)
 
 
 def _member_joint(graph: Graph, connector: End, plain: End, where: str, lenient: bool) -> bool:

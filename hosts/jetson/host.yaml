@@ -4,7 +4,7 @@
 # overlay's templates take, the boot loader, the camera kernel package, the
 # operator's system files, the frame library and the encoders.
 host: jetson
-nxs: "1.3"
+nxs: "1.4"
 product: Jetson
 # The carrier's compatible entries (JETSON_COMPATIBLE_P3768 of NVIDIA's
 # tegra234-p3767-0000-common.h), and the file of a Jetson Linux image.
@@ -63,19 +63,21 @@ boot:
               control: boot/control.dts, ctrl: boot/ctrl.dts, enable: boot/enable.dts, second: boot/second.dts}
   name: tegra234-p3767-camera-p3768-aliensense_universal-$port-${lanes}lane-${direct_word}overlay
 # The camera kernel package per Jetson Linux release, from its release
-# page, with the release's Python and ROS 2 distribution.
+# page, with the release's Python and ROS 2 distribution, and the name its
+# vendor gives the system, which an install on another release says.
 system_package:
   repository: aliensense/nxs-jetson
   file: nxs-jetson_${release}_arm64.deb
   releases:
-    "36.4.4": {python: "3.10", ros2: humble}
-    "39.2.1": {python: "3.12", ros2: jazzy}
+    "39.2.1": {python: "3.12", ros2: jazzy, name: JetPack 7.2.1}
 # The operator's system files: the camera buses by name with the capture
 # nodes and the door driver's node the operator's, the capture service's
 # stop, start and restart the operator's, the service's socket removed at
 # its stop, nxsd ordered after the service, and apport's report of the
 # service ignored (Ubuntu 24.04 reads report-ignore, 22.04 blacklist.d).
-# systemd reads both drop-ins at the daemon-reload of nxsd's unit.
+# systemd reads both drop-ins at the daemon-reload of nxsd's unit. The
+# operator's shared memory, which the camera nodes' Fast DDS segments are,
+# is kept past their last login session (read at the next boot).
 system:
   files:
     /etc/udev/rules.d/99-nxs-jetson.rules: system/access.rules
@@ -85,30 +87,33 @@ system:
     /etc/apport/report-ignore/nxs-nvargus-daemon: system/apport-ignore
     /etc/apport/blacklist.d/nxs-nvargus-daemon: system/apport-ignore
     /etc/tmpfiles.d/nxs-tuning.conf: system/tuning.conf
+    /etc/systemd/logind.conf.d/nxs-jetson.conf: system/logind.conf
   modes: {/etc/sudoers.d/nxs-capture: "0440"}
   commands:
     - [udevadm, control, --reload]
     - [udevadm, trigger, --subsystem-match=i2c-dev]
     - [udevadm, trigger, --subsystem-match=misc, --sysname-match=nxs-door]
     - [systemd-tmpfiles, --create, /etc/tmpfiles.d/nxs-tuning.conf]
-# The Argus frame library: a consumer's ring of 4 frames, a link owner's of
-# 8, the output's restart after 1000 ms with no first frame, and a lost
-# link's pipe taking the other link's stream, since nvargus-daemon stalls
-# the host's other sessions while it tears one down. Each link's capture
+# The Argus frame library: a consumer's ring of 4 frames, the output's
+# restart after 1000 ms with no first frame, and a lost link's pipe taking
+# the other link's stream, since nvargus-daemon stalls the host's other
+# sessions while it tears one down. Each link's capture
 # record states the ring, the lock file that takes the host's sessions one
 # at a time under the state store ($state), and its own path, which the
 # session's exposure loop reads at each step. A colour link's session makes
 # rgb8, else nv12, in the camera's order. A link of a synced pair runs the
 # ISP at unity gain with its filters off, so the pair's two images match.
-frames: {source: libnxs-argus.so, depth: 4, link_owner_depth: 8, restart_ms: 1000, stand_in: true,
+frames: {source: libnxs-argus.so, depth: 4, restart_ms: 1000, stand_in: true,
+         sink: "videoconvert ! autovideosink",
          encoding: {color: [rgb8, nv12], mono: [mono8]},
          record: {frames_depth: 4, capture_turn: "$state/capture-turn.lock", record: true},
          pair: {isp_gain_unity: 1, isp_filters_off: 1}}
 programs: [setup, boot, up, recover, view, install]
-# The encoders, one row per GStreamer element in the order compose tries
-# them: the codec, the chain after the session's device buffer, the session
-# encodings it takes there, and whether it encodes in hardware. An rgb8
-# session's device buffer is RGBA, which nvvidconv reads in device memory.
+# The hardware encoders, one row per GStreamer element in the order compose
+# tries them: the codec, the chain after the session's device buffer, the
+# session encodings it takes there, and whether it encodes in hardware. An
+# rgb8 session's device buffer is RGBA, which nvvidconv reads in device
+# memory. Compose tries the software rows x264enc and jpegenc after them.
 encoders:
   nvv4l2h264enc:
     codec: h264
@@ -122,15 +127,3 @@ encoders:
     chain: "nvvidconv ! video/x-raw(memory:NVMM),format=I420 ! nvjpegenc quality={jpeg_quality}"
     takes: [nv12, rgb8]
     hardware: true
-  x264enc:
-    codec: h264
-    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc tune=zerolatency
-      speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={fps} ! h264parse config-interval=-1
-      ! video/x-h264,stream-format=byte-stream,alignment=au"
-    takes: [nv12, rgb8, mono8]
-    hardware: false
-  jpegenc:
-    codec: jpeg
-    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! jpegenc quality={jpeg_quality}"
-    takes: [nv12, rgb8, mono8]
-    hardware: false

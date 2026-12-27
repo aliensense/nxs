@@ -89,8 +89,10 @@ struct RecordIdentity {
  *          with the link's bring-up as its step. Where the file names the
  *          link's lone start, the session opens behind the port's gate,
  *          which every link of the port that opens at the same time joins,
- *          and a port another link streams on is refused before any switch
- *          (`PortStart.h`). The session is on
+ *          in the streaming thread. A start of another link beside the
+ *          stream asks it to rejoin: once the pipeline gave back every frame
+ *          it carries, the session closes and opens again inside one start
+ *          of the whole port (`PortStart.h`). The session is on
  *          record in the state store while it is open (`ConsumerSession.h`),
  *          and a link another live process holds is refused.
  *
@@ -306,11 +308,42 @@ private:
     /// The session on record, where no other live process holds the link's; false with the refusal posted.
     bool take_session(GstElement *element);
 
+    /// The link's claim held for the session it opens itself (`take_link_claim`); false with the refusal posted.
+    bool take_claim(GstElement *element);
+
+    /// The claim no session took, released.
+    void release_claim();
+
     /// The frame library the capture file names, loaded; false with the refusal posted.
     bool load_library(GstElement *element);
 
     /// The frame library loaded and the session opened, behind the port's gate where the capture file names a lone start.
     bool open_session(GstElement *element);
+
+    /**
+     * @brief   The lone start `open_alone` left to the streaming thread, run
+     *          where the session is first needed: a copy's first frame, after
+     *          PLAYING, else the first negotiation, which takes the first frame.
+     * @details The first negotiation of a live source holds the source's
+     *          live lock, which the pipeline's move to PLAYING waits for. A
+     *          copy's start therefore waits for its rejoin in `create`.
+     * @param   element  The element, which a refusal is posted on.
+     * @return  true where the session is open, or none waited; false with the refusal posted.
+     */
+    bool open_pending(GstElement *element);
+
+    /**
+     * @brief   The lone session closed and opened again inside the port's
+     *          start, which asked the link to rejoin (`nxs::cam::rejoin_asked`).
+     * @details The session closes once the pipeline gave back every frame
+     *          it carries. Until then the stream waits, and a flush or a
+     *          start that stopped asking ends the wait with the session
+     *          open: the start refused beside it, and it streams on.
+     * @param   element  The element, which the line and a refusal are posted on.
+     * @return  true where a session is open, the new one or the one that
+     *          stayed; false with the refusal posted.
+     */
+    bool rejoin(GstElement *element);
 
     /**
      * @brief   The session opened as the capture file names the port's start (`nxs::cam::start_link`).
@@ -353,6 +386,19 @@ private:
 
     /// A frame after a wait that was said: how long since `asked_ns`, the wait's start, said once.
     void delivered(GstElement *element, int64_t asked_ns);
+
+    /**
+     * @brief   The frames lost before `frame`, the gap in the frames'
+     *          numbers, counted, and a warning at the first gap.
+     * @details A gap is frames downstream did not take, which the session
+     *          replaced, or frames the capture numbered and never handed
+     *          out. The warning names both. A number at or below the last
+     *          one counts nothing and goes on from there: an owner's new
+     *          stream numbers its frames again.
+     * @param   element  The element, which the warning is posted on.
+     * @param   frame    The frame the session handed.
+     */
+    void count_lost(GstElement *element, const nxs_frame &frame);
 
     /**
      * @brief   The owner's new stream arrived: the link's timing read again,
@@ -538,6 +584,10 @@ private:
     /// The format the caps carry: the capture file's, or an attached session's stream's.
     uint32_t _stream_format{0};
     std::atomic<bool> _flushing{false};
+    /// The last frame's number, once `_numbered`, and the frames lost since the start.
+    uint64_t _last_number{0};
+    uint64_t _lost{0};
+    bool _numbered{false};
     uint32_t _measured{0};
     Memory _memory{Memory::COPY};
     bool _first_held{false};
@@ -546,6 +596,8 @@ private:
     bool _starved{false};
     bool _announced{false};
     bool _recorded{false};
+    /// Whether this element holds the link's claim for a session no share took yet.
+    bool _claimed{false};
     /// Whether the session is a seat on the link's owner.
     bool _attached{false};
     /// Whether the owner's stream arrived since the last frame, whose geometry the caps must then match.
@@ -556,6 +608,8 @@ private:
     bool _owned{false};
     /// Whether the link's owner had not bound its socket at the start: the first negotiation waits for it.
     bool _awaiting{false};
+    /// Whether the lone start waits for the streaming thread, which opens it (`open_pending`).
+    bool _lone_pending{false};
 };
 
 } // namespace nxs_gst

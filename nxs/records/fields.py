@@ -308,14 +308,25 @@ def _u_none(value: Any, bits: int, what: str) -> int:
 
 def _row_name(value: Any, size: int, what: str, allow_empty: bool = False) -> bytes:
     """A name for a NUL-padded field of `size` bytes that keeps its last byte
-    NUL: ASCII, 1 to `size - 1` characters, or none with `allow_empty`."""
+    NUL: ASCII with no NUL of its own, 1 to `size - 1` characters, or none
+    with `allow_empty`. A reader ends the name at its first NUL."""
     try:
         raw = str(value).encode("ascii")
     except UnicodeEncodeError:
         raise RecordError(f"{what}: {value!r} is not ASCII") from None
+    if b"\0" in raw:
+        raise RecordError(f"{what}: {value!r} carries a NUL")
     if (not raw and not allow_empty) or len(raw) >= size:
         raise RecordError(f"{what}: {value!r} takes 1 to {size - 1} characters")
     return raw
+
+def _field_name(raw: bytes, what: str) -> str:
+    """The name a NUL-padded field `raw` holds: its bytes to the first NUL, as the kernel's parse reads it
+    (`copy_name`), the whole field where it holds none. RecordError for a byte of the name past ASCII."""
+    try:
+        return bytes(raw).split(b"\0", 1)[0].decode("ascii")
+    except UnicodeDecodeError:
+        raise RecordError(f"{what} carries a byte past ASCII") from None
 
 def _printable(text: Any, what: str, limit: Optional[int] = None) -> bytes:
     """Text a host prints as it is: printable ASCII, `limit` characters at
@@ -338,6 +349,12 @@ def _check_list(names: Sequence[str], limit: int, what: str, counted: str, twice
     doubled = sorted({name for name in names if names.count(name) > 1})
     if doubled:
         raise RecordError(f"{what}: {', '.join(doubled)} {twice}")
+
+def _check_graph_count(count: int, most: int, counted: str, what: str) -> None:
+    """Refuse more than `most` rows of a graph record, `<what>: <count> <counted>, a graph carries <most> at
+    most`, on write and in the graph records' reader (`nxs.records.graph`), as the kernel's parse does."""
+    if count > most:
+        raise RecordError(f"{what}: {count} {counted}, a graph carries {most} at most")
 
 def _text(value: str, limit: int, what: str) -> bytes:
     raw = str(value).encode("ascii", errors="strict")

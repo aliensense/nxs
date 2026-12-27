@@ -9,7 +9,7 @@ description: >
   or a kernel driver, or when nxs answers that nothing installed
   describes a node's type.
 allowed-tools: Read WebFetch WebSearch Write Bash Glob Grep
-argument-hint: [part number, Click board or datasheet URL] [setting file or driver source]
+argument-hint: "[part number, Click board or datasheet URL] [setting file or driver source]"
 ---
 
 # Generate an NXS personality

@@ -18,7 +18,7 @@ import struct
 from typing import List, Optional, Sequence, Tuple
 
 from nxs._generated_constants import NxsDriverImage, NxsMap
-from nxs.records.fields import RecordError, _row_name, _u, _u_none
+from nxs.records.fields import RecordError, _field_name, _row_name, _u, _u_none
 from nxs.records.stages import STAGE_SIZE, decode_stages, encode_stages
 
 GRAPH_BLOCKS = NxsDriverImage.TrailerRecord.GRAPH_BLOCKS
@@ -68,36 +68,21 @@ def _back(value: int) -> Optional[int]:
     return None if value == NONE else int(value)
 
 
-def _text(raw: bytes, what: str) -> str:
-    try:
-        return raw.rstrip(b"\0").decode("ascii")
-    except UnicodeDecodeError:
-        raise RecordError(f"{what} carries a byte past ASCII") from None
-
-
 def encode_blocks(blocks: Sequence[GraphBlock], what: str = "graph") -> bytes:
     """The GRAPH_BLOCKS payload: the rows in rising index, each block and
     each name once, then each block's base staging in that order."""
-    indices = [int(b.block) for b in blocks]
-    if indices != sorted(set(indices)):
-        raise RecordError(f"{what}: the blocks are each named once, in rising index")
+    _check_order([int(b.block) for b in blocks], what)
     names = [b.name for b in blocks]
     if len(set(names)) != len(names):
         raise RecordError(f"{what}: a block is named once")
-    if len(blocks) > NxsMap.CONTEXT_SLICES_MAX:
-        raise RecordError(f"{what}: {len(blocks)} blocks, a port Context holds {NxsMap.CONTEXT_SLICES_MAX} at most")
+    _check_count(len(blocks), what)
     _check_processing(blocks, what)
     rows = bytearray()
     stages = bytearray()
     for b in blocks:
         where = f"{what} block {b.name or b.block}"
-        if not 0 <= int(b.block) < NxsMap.CONTEXT_SLICES_MAX:
-            raise RecordError(f"{where}: index {b.block} past the {NxsMap.CONTEXT_SLICES_MAX} slices "
-                              f"a port Context holds")
-        # A step stages its entry into the parameter, an entry of the block's list.
-        if b.entry_param is not None and not 0 <= int(b.entry_param) < _PARAMS_MAX:
-            raise RecordError(f"{where}: entry parameter {b.entry_param} past the {_PARAMS_MAX} "
-                              f"parameters its list holds")
+        _check_index(b.block, where)
+        _check_entry_param(b.entry_param, where)
         rows += _BLOCK.pack(int(b.block), _u_none(b.resource, 8, f"{where} resource"),
                             _u(b.addr, 7, f"{where} address"), len(b.staging),
                             _u_none(b.entry_param, 8, f"{where} entry parameter"),
@@ -108,6 +93,44 @@ def encode_blocks(blocks: Sequence[GraphBlock], what: str = "graph") -> bytes:
                             _u(b.image_crc, 32, f"{where} image CRC"))
         stages += encode_stages(b.staging, _PARAMS_MAX, where)
     return bytes(rows + stages)
+
+
+def _check_count(count: int, what: str) -> None:
+    """Refuse no block and more blocks than a port Context holds, on write and in the graph records' reader, as
+    the kernel's parse does."""
+    if count == 0:
+        raise RecordError(f"{what}: no block, and a graph image holds one at least")
+    if count > NxsMap.CONTEXT_SLICES_MAX:
+        raise RecordError(f"{what}: {count} blocks, a port Context holds {NxsMap.CONTEXT_SLICES_MAX} at most")
+
+
+def _check_index(index: int, where: str) -> None:
+    """Refuse a block index past the slices of a port Context, on write and in the graph records' reader."""
+    if not 0 <= int(index) < NxsMap.CONTEXT_SLICES_MAX:
+        raise RecordError(f"{where}: index {index} past the {NxsMap.CONTEXT_SLICES_MAX} slices a port Context holds")
+
+
+def _check_names(b: GraphBlock, where: str) -> None:
+    """Refuse a name, a runner or an image that fills its field, and no runner, in the graph records' reader by
+    the writer's rule (`_row_name`), as the kernel's parse does. A block's name and image may be empty there."""
+    _row_name(b.name, _NAME_LEN, f"{where} name", allow_empty=True)
+    _row_name(b.runner, _NAME_LEN, f"{where} runner")
+    _row_name(b.image, _NAME_LEN, f"{where} image", allow_empty=True)
+
+
+def _check_order(indices: Sequence[int], what: str) -> None:
+    """Refuse blocks not each named once in rising index: the writer's check, which the graph records' reader
+    (`nxs.records.graph`) runs too, as the kernel's parse does."""
+    if list(indices) != sorted(set(indices)):
+        raise RecordError(f"{what}: the blocks are each named once, in rising index")
+
+
+def _check_entry_param(entry_param: Optional[int], where: str) -> None:
+    """Refuse an entry parameter past the block's parameter list, on write and in the graph records' reader: a
+    step stages its entry into that parameter, an entry of the list."""
+    if entry_param is not None and not 0 <= int(entry_param) < _PARAMS_MAX:
+        raise RecordError(f"{where}: entry parameter {entry_param} past the {_PARAMS_MAX} "
+                          f"parameters its list holds")
 
 
 def _check_processing(blocks: Sequence[GraphBlock], what: str) -> None:
@@ -144,9 +167,9 @@ def decode_blocks(payload: bytes) -> List[GraphBlock]:
     for index, resource, addr, count, entry, retries, delay_ms, name, runner, image, crc in heads:
         staging = decode_stages(payload, pos, count)
         pos += count * STAGE_SIZE
-        blocks.append(GraphBlock(block=index, name=_text(name, "GRAPH_BLOCKS name"),
-                                 runner=_text(runner, "GRAPH_BLOCKS runner"), addr=addr,
-                                 resource=_back(resource), image=_text(image, "GRAPH_BLOCKS image"),
+        blocks.append(GraphBlock(block=index, name=_field_name(name, "GRAPH_BLOCKS name"),
+                                 runner=_field_name(runner, "GRAPH_BLOCKS runner"), addr=addr,
+                                 resource=_back(resource), image=_field_name(image, "GRAPH_BLOCKS image"),
                                  image_crc=crc, staging=staging, entry_param=_back(entry), retries=retries,
                                  retry_delay_ms=delay_ms))
     if pos != len(payload):

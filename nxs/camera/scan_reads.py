@@ -18,26 +18,51 @@ from nxs.camera import nxs_camera
 from nxs.camera.pod_source import (UnreadableSocket, head_verdict, read_pod_personality, socket_name,
                                    stored_pod_personalities, stored_text)
 from nxs.personality.description_pod import inspect
+from nxs.version import is_earlier_interface
+
+#: The line of an NXS Pod that runs firmware of an earlier interface.
+EARLIER = "runs firmware of an earlier interface; nxs compose updates its firmware"
 
 
 class Pod(NamedTuple):
     """An NXS Pod that answered: its address, the cam personality it runs by its compatible, the
-    click personality it runs by its name, each None for none, and its lines."""
+    click personality it runs by its name, each None for none, its lines, and its serial in hex, ''
+    where it reads none."""
 
     address: int
     camera: Optional[str]
     click: Optional[str]
     lines: Tuple[str, ...]
+    serial: str = ""
+    click_bus: str = ""
 
 
 def answering_pod(hold, addresses: Iterable[int]) -> Optional[Pod]:
     """The first NXS Pod of `addresses` that answers on `hold`, asked as the pod door's probe asks so
-    one NAK hides no pod, with what it runs and stores; None for none."""
+    one NAK hides no pod, with what it runs and stores; None for none. A pod of an earlier interface
+    runs and stores nothing this nxs reads: its one line names the step that updates its firmware."""
     for address in addresses:
         answer = _answer(hold, address)
-        if answer is not None:
-            return _runs(hold, address, answer.personality)
+        if answer is None:
+            continue
+        if _earlier(hold, address):
+            return Pod(address, None, None, (EARLIER,), answer.serial)
+        pod = _runs(hold, address, answer.personality)
+        unread = (answer.unread,) if answer.unread else ()
+        return pod._replace(serial=answer.serial, lines=(*pod.lines, *unread), click_bus=answer.click_bus)
     return None
+
+
+def _earlier(hold, address: int) -> bool:
+    """Whether the NXS Pod at `address` runs firmware of an earlier interface, by the release it serves."""
+    client = I2cPod.on_bus(hold, address)
+    try:
+        release = getattr(client, "release", None)
+        return release is not None and is_earlier_interface(release() or 0)
+    except (OSError, NotImplementedError):
+        return False
+    finally:
+        client.close()
 
 
 def _answer(hold, address: int):

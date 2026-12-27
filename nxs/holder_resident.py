@@ -9,7 +9,9 @@ its own, which the serve shuts down and joins before it returns. A row's
 needs and inputs, and a followed value, are fields of a block's slice:
 their bits are read here from the root's slices, once, and libnxs reads
 them at each step. A park waits for its root's consumers'
-ends (`Holder.ends_by`). A followed value that moves hands the root
+ends, and a bring-up of a root from its first step, a request's or the
+root's own due work, runs with the root's consumers ended, which start
+again once it ended (`Holder.consumers_by`). A followed value that moves hands the root
 the image its values want (`Holder.follow`) on a thread of the serve's,
 so the root's own thread never waits for the action lock an action holds
 (`Holder.acting`), and the root's machine makes that bring-up due. After each request the roots of a generation activated
@@ -21,18 +23,24 @@ first and added again at the next sync. An idle tick runs in libnxs alone."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import errno
 import os
 import socket
 import threading
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from nxs import _libnxs_resident as libres
-from nxs import blocks, consumers, generations
+from nxs import blocks, consumers, generations, holder_roots
 from nxs.consumers import Need
 from nxs.holder import Holder
-from nxs.image_program import load
 from nxs.records import graph as rg
+from nxs.suite import schema
+
+
+#: How long a root waits whose follow a device does not judge yet, until it is asked again: a look's period.
+ASK_AGAIN_S = 0.5
 
 
 @dataclasses.dataclass
@@ -73,7 +81,7 @@ def serve(holder: Holder, listen: socket.socket, served: Callable[[socket.socket
 
     resident = libres.Resident(connection=lambda fd: connections.serve(served_then_synced, fd),
                                moved=follows.moved, log=say, now=now, wake=wake)
-    holder.ends_by(resident.ended)
+    holder.consumers_by(resident.ended, lambda name: _held(resident, name, say))
     holder.closes_by(lambda name: _let_go(resident, name, handed))
     follows.start()
     try:
@@ -85,24 +93,26 @@ def serve(holder: Holder, listen: socket.socket, served: Callable[[socket.socket
     finally:
         connections.end()
         follows.end()
-        holder.ends_by(None)
+        holder.consumers_by(None, None)
         holder.closes_by(None)
         resident.close()
 
 
-def rows(generation: Any, root: str) -> List[Tuple[libres.Row, Tuple[Any, ...]]]:
+def rows(generation: Any, root: str, together: bool = False) -> List[Tuple[libres.Row, Tuple[Any, ...]]]:
     """The consumer rows of the root `root` of `generation` as libnxs takes
-    them, each with the arrays its pointers name. LookupError for a row
-    whose resource, schedule, need or input the root's image lacks."""
+    them, each with the arrays its pointers name, and `together` in each
+    (`Holder.starts_together`). LookupError for a row whose resource,
+    schedule, need or input the root's image lacks."""
     composed = generation.root(root)
-    records = _records(composed.image)
+    records = _records(composed.image, root)
     out = []
     for row in map(consumers.row_of, composed.consumers):
         out.append(libres.row(row.name, row.argv, consumers.env_lines(row), row.claim,
                               [field(generation, root, need) for need in row.needs],
                               [field(generation, root, need) for need in row.inputs],
                               _index(records.resource, row.resource, root, "resource"), row.restarts,
-                              _index(records.schedule, row.on_error, root, "schedule"), row.open_ms, row.grace_ms))
+                              _index(records.schedule, row.on_error, root, "schedule"), row.open_ms, row.grace_ms,
+                              together))
 
     return out
 
@@ -117,6 +127,21 @@ def unreached(generation: Any) -> Iterator[Tuple[Any, Any]]:
         block = None if node.name in reached else blocks.find(node.module)
         if block is not None:
             yield node, block
+
+
+def reached(generation: Any) -> Iterator[Tuple[Any, Any, str]]:
+    """Each pod node of `generation`'s declaration that a root reaches, with its block and the first root that
+    reaches it, in the declaration's order (`suite.declared_pods`): a node whose type no block plans is left out."""
+    from nxs.suite import declared_pods
+
+    reaching = {}
+    for name in generation.roots():
+        for member in generation.root(name).slices:
+            reaching.setdefault(member, name)
+    for node in declared_pods(str(generation.declaration_file())):
+        block = blocks.find(node.module) if node.name in reaching else None
+        if block is not None:
+            yield node, block, reaching[node.name]
 
 
 def lone(generation: Any) -> Dict[str, List[Tuple[libres.Row, Tuple[Any, ...]]]]:
@@ -134,10 +159,12 @@ def lone(generation: Any) -> Dict[str, List[Tuple[libres.Row, Tuple[Any, ...]]]]
 
 
 def followed(generation: Any, root: str) -> List[libres.Value]:
-    """The values of the root `root` of `generation` that read what its followed rows run: each followed row's
-    value of the same name, where its block states one."""
+    """The values of the root `root` of `generation` a holder follows: each followed row's value of the same name,
+    where its block states one, and the value each block tells a restart of its device by (`configured_by`)."""
+    composed, rig = generation.root(root), schema.load(str(generation.declaration_file()))
+    told = [(node, getattr(holder_roots.block_of(rig, node), "configured_by", None)) for node in composed.slices]
     out = []
-    for node, row in generation.root(root).follows:
+    for node, row in (*composed.follows, *((node, value) for node, value in told if value is not None)):
         try:
             out.append(field(generation, root, Need(node, row)))
         except LookupError:
@@ -166,19 +193,43 @@ def _sync(resident: libres.Resident, holder: Holder, handed: _Handed, say: Calla
     does not hold from that generation: a root it does not step yet is added first. A root or a lone node that
     generation lacks is dropped first, and each root the holder's activation left out is then closed
     (`Holder.release`). A root or a node whose add or rows the resident refuses is said in one line with
-    `say`, and the roots and nodes after it are handed on. Nothing before the holder loads one, as where it
-    refused the current generation's declaration."""
+    `say`, and the roots and nodes after it are handed on. Where a root's file does not read, which nodes no root
+    reaches is not known: that is said, the nodes stay as they are, and the roots go on. Nothing before the
+    holder loads one, as where it refused the current generation's declaration."""
     generation = holder.generation
     if generation is None:
         return
-    nodes = lone(generation)
-    for name in [name for name in handed.rows if name not in generation.roots() and name not in nodes]:
+    gone = list(holder.dropped())
+    try:
+        nodes = lone(generation)
+        gone = [name for name in handed.rows if name not in generation.roots() and name not in nodes]
+    except rg.RecordError as refused:
+        say(f"nxsd: {refused}")
+        nodes = {}
+    for name in gone:
         # The generation lacks it: its consumers end before its root closes.
         _let_go(resident, name, handed)
     for name in holder.dropped():
         holder.release(name)
     _hand_roots(resident, holder, generation, handed, say)
     _hand_nodes(resident, generation, nodes, handed, say)
+
+
+@contextlib.contextmanager
+def _held(resident: libres.Resident, name: str, say: Callable[[str], None]) -> Iterator[None]:
+    """The consumers of the root `name` ended across the `with` body and started again by `resident` after it
+    (`nxs._libnxs_resident.Resident.hold`). A root the resident does not step yet, as one an activation opens
+    before the next sync, runs no consumer, so nothing is held. The release never replaces what the body
+    returned or raised: a root dropped while the hold stood holds no hold to give back, and any other refusal
+    is said."""
+    held = resident.hold(name)
+    if held not in (0, -errno.ENOENT):
+        raise OSError(-held, os.strerror(-held), f"{name}: the hold of its consumers")
+    try:
+        yield
+    finally:
+        if held == 0 and (released := resident.release(name)) not in (0, -errno.ENOENT):
+            say(f"nxsd: {name}: the release of its consumers: {os.strerror(-released)}")
 
 
 def _let_go(resident: libres.Resident, name: str, handed: _Handed) -> None:
@@ -199,7 +250,7 @@ def _hand_roots(resident: libres.Resident, holder: Holder, generation: Any, hand
         if name not in handed.added:
             _checked(resident.add(holder.root_owner(name).open_root()), name)
             handed.added.add(name)
-        _rows(resident, generation, name)
+        _rows(resident, generation, name, holder.starts_together(name))
 
     for name, read in holder.read().items():
         if read.here and name in generation.roots():
@@ -230,16 +281,17 @@ def _once(handed: _Handed, name: str, generation: int, say: Callable[[str], None
         say(f"nxsd: {refused}")
 
 
-def _rows(resident: libres.Resident, generation: Any, name: str) -> None:
-    """Hand `resident` the consumer rows and the followed values of the root `name` of `generation`. A row
+def _rows(resident: libres.Resident, generation: Any, name: str, together: bool) -> None:
+    """Hand `resident` the consumer rows and the followed values of the root `name` of `generation`, `together` in
+    each row. A row
     set the resident does not take, or one row of it past a row's bounds, is refused in one line that names
     why and that the root runs with no consumers, with its next step, a compose that writes the rows again."""
     try:
-        built = rows(generation, name)
+        built = rows(generation, name, together)
         refused = resident.rows(name, [row for row, _kept in built])
         why = os.strerror(-refused) if refused != 0 else None
     except ValueError as past:
-        why = str(past)
+        why = str(past).split("\n")[0]  # a finding's fact: its next steps stand under this line
     if why is not None:
         raise LookupError(f"{name}: its consumer rows are refused ({why}), so {name} runs with no consumers\n"
                           "  - nxs compose")
@@ -261,9 +313,10 @@ def _index(find: Callable[[str], Optional[int]], name: Optional[str], root: str,
     return found
 
 
-def _records(image: bytes) -> rg.GraphRecords:
-    """The records of `image`: its resources and schedules by name."""
-    return rg.read_records({int(t): bytes(p) for t, p in load(image).trailer})
+def _records(image: bytes, root: str) -> rg.GraphRecords:
+    """The records of the root `root`'s image `image`: its resources and schedules by name. RecordError,
+    naming the root, for an image a reader refuses."""
+    return rg.read_image(image, root)
 
 
 class _Connections:
@@ -339,7 +392,11 @@ class _Follows:
 
     def _run(self) -> None:
         while (root := self._next()) is not None:
-            _moved(self._holder, root, self._say)
+            if not _moved(self._holder, root, self._say):
+                with self._wake:
+                    if not self._ended:
+                        self._wake.wait(ASK_AGAIN_S)
+                self.moved(root)
 
     def _next(self) -> Optional[str]:
         """The next root named, None once `end` came."""
@@ -349,12 +406,18 @@ class _Follows:
             return None if self._ended else self._due.pop(0)
 
 
-def _moved(holder: Holder, root: str, say: Callable[[str], None]) -> None:
-    """Hand the root `root` the image its moved values want; a root the holder does not hold is said."""
+def _moved(holder: Holder, root: str, say: Callable[[str], None]) -> bool:
+    """Hand the root `root` the image its moved values want; a root the holder does not hold, and an image of it
+    the reader refuses, is said, and the thread goes on. False where a device does not say yet whether somebody
+    chose its value (`holder_roots.Untold`): the root is asked again."""
     try:
         holder.follow(root)
-    except LookupError as refused:
+    except holder_roots.Untold:
+        return False
+    except (LookupError, rg.RecordError) as refused:
         say(str(refused))
 
+    return True
 
-__all__ = ["field", "followed", "lone", "rows", "serve", "unreached"]
+
+__all__ = ["field", "followed", "lone", "reached", "rows", "serve", "unreached"]

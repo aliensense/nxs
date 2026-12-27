@@ -3,7 +3,7 @@ to this host; `nxs generate` transcribes reality into it, `nxs compose`
 converges reality to it, `nxs describe` reports every node against it. Learned
 state lives apart."""
 import os
-from typing import Optional
+from typing import Optional, Tuple
 
 _SYSTEM_CONFIG = "/etc/aliensense/suite.yaml"
 #: The group the system declaration's directory is made for, which the I2C devices' group is.
@@ -45,6 +45,22 @@ def declaration_directory(path: str) -> Optional[str]:
     root.run(["install", "-d", "-m", "2775", *group, target])
 
     return f"declaration directory {target}"
+
+
+def land(path: str, text: str, like: Optional[Tuple[int, int, int]] = None) -> None:
+    """`text` at `path` whole (`write.landed`), with the mode, the owner and the group of `like` where one
+    is given: how a declaration, its `hardware.yaml` and a copy kept beside it land. Where this user may not
+    write there the root helper writes it, the system declaration's directory first made for its group
+    where it does not stand (`declaration_directory`). `privileged.RootRefused`, which is no OSError, where
+    the helper cannot write it either, and an OSError as the system raised it."""
+    from nxs.install import privileged as root
+    from nxs.suite import write
+
+    try:
+        write.landed(path, text, like)
+    except PermissionError:
+        declaration_directory(path)
+        root.write_text(path, text, like)
 
 
 _config_override: Optional[str] = None
@@ -103,11 +119,12 @@ def stray_declaration(config_path: str) -> Optional[str]:
 
 
 def default_state_path() -> str:
-    """/var/lib when writable (a provisioned host), else the XDG data dir."""
-    from nxs.store import SYSTEM_STATE_DIR
+    """`/var/lib/aliensense/state.yaml` where the machine has a shared store (`store.has_shared_store`), else
+    the XDG data dir's."""
+    from nxs import store
 
-    if os.path.isdir(SYSTEM_STATE_DIR) and os.access(SYSTEM_STATE_DIR, os.W_OK):
-        return os.path.join(SYSTEM_STATE_DIR, "state.yaml")
+    if store.has_shared_store():
+        return os.path.join(store.SYSTEM_STATE_DIR, "state.yaml")
     base = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
     return os.path.join(base, "aliensense", "state.yaml")
 

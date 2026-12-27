@@ -44,6 +44,10 @@ EARLIER_PERSONALITY_DIR = "/opt/aliensense/patches"
 STORE_ENV = "NXS_PERSONALITIES"
 #: A sealed image's file suffix.
 IMAGE_SUFFIX = ".nxs"
+#: What the files of a personality's source end in, and the archives of one that `nxs install` takes.
+SOURCE_SUFFIXES, PACKED_SUFFIXES = (".py", ".yaml"), (".tar.gz", ".tgz")
+#: The next command of a refusal that a personality's source, installed into the store, ends.
+SOURCE_INSTALL = "nxs install <directory>"
 #: The directory of the store the model assets sit in, beside the images.
 MODELS_DIR = "models"
 #: The release asset a store of another release belongs to.
@@ -83,11 +87,21 @@ def personality_file(name: str, ext: str, personalities_dir: Optional[str] = Non
     node's own (`_installed_roots`)."""
     installed = _installed_roots()
     for directory in personality_dirs(personalities_dir):
-        flat = () if directory in installed else (os.path.join(directory, f"{name}.{ext}"),)
-        for candidate in (os.path.join(directory, name, f"{name}.{ext}"), *flat):
+        own, *flat = forms(directory, name, flat=directory not in installed)
+        for candidate in (os.path.join(own, f"{name}.{ext}"), *(path for path in flat if path.endswith(f".{ext}"))):
             if os.path.exists(candidate):
                 return candidate
     return None
+
+
+def forms(directory: str, name: str, flat: bool = True) -> Tuple[str, ...]:
+    """Each entry of `directory` a reader takes the personality or the block type `name` from, in the order
+    it takes them: the directory `<name>/`, which holds a source package or the image `nxs install
+    <file>.nxs` lands, then a flat source pair, `<name>.py` and `<name>.yaml`, where `flat`. A store and a
+    source tree hold both forms, an installed node package's root the first alone (`_installed_roots`)."""
+    own = os.path.join(directory, name)
+
+    return (own, f"{own}.py", f"{own}.yaml") if flat else (own,)
 
 
 def _installed_roots() -> Set[str]:
@@ -162,9 +176,10 @@ def _manifest(store: str) -> Tuple[str, str]:
     """The release and the build the store's manifest.yaml names, empty
     where it names none; OSError or yaml.YAMLError where it does not read."""
     import yaml
+    from nxs.store import load_yaml
 
     with open(os.path.join(store, "manifest.yaml"), encoding="utf-8") as fh:
-        doc = yaml.safe_load(fh)
+        doc = load_yaml(fh)
     if not isinstance(doc, dict):
         return "", ""
     return str(doc.get("version", "")), str(doc.get("build") or "")
@@ -217,11 +232,12 @@ def installed_model(name: str) -> Optional[Dict[str, str]]:
     import hashlib
 
     import yaml
+    from nxs.store import load_yaml
 
     store = store_dir()
     try:
         with open(os.path.join(store, "manifest.yaml"), encoding="utf-8") as fh:
-            manifest = yaml.safe_load(fh) or {}
+            manifest = load_yaml(fh) or {}
     except (OSError, yaml.YAMLError):
         return None
     if not isinstance(manifest, dict):
@@ -492,14 +508,14 @@ class ClickPersonalityNotFound(Exception):
 
 
 def kind_of(doc: dict, where: str) -> str:
-    """`meta.kind`, or the kind the facts' shape implies. ValueError names
-    the file where neither tells."""
+    """`meta.kind`, or the kind the facts' shape implies. A kind of neither
+    word is read by the shape too, so the kind's schema refuses it as it
+    refuses any key it does not know. ValueError names the file where
+    neither tells."""
     meta = doc.get("meta") or {}
     kind = meta.get("kind")
     if kind in (CLICK, CAM):
         return kind
-    if kind is not None:
-        raise ValueError(f"{where}: meta.kind must be {CLICK} or {CAM}, got {kind!r}")
     if "params" in doc or "personality" in meta:
         return CLICK
     if "compatible" in meta or "registers" in doc:
@@ -512,6 +528,7 @@ def _is_camera_personality(directory: str, name: str) -> bool:
     """Whether the store entry is a cam personality; both kinds share the
     `<name>/<name>.py` layout and only the facts beside the module tell."""
     import yaml
+    from nxs.store import load_yaml
 
     for candidate in (os.path.join(directory, name, f"{name}.yaml"),
                       os.path.join(directory, f"{name}.yaml")):
@@ -519,7 +536,7 @@ def _is_camera_personality(directory: str, name: str) -> bool:
             continue
         try:
             with open(candidate) as handle:
-                doc = yaml.safe_load(handle)
+                doc = load_yaml(handle)
             return kind_of(doc if isinstance(doc, dict) else {}, candidate) == CAM
         except (OSError, yaml.YAMLError, ValueError):
             return False          # unreadable: let the loader say why
@@ -528,7 +545,8 @@ def _is_camera_personality(directory: str, name: str) -> bool:
 
 def known_click_personalities(personalities_dir: Optional[str] = None) -> List[str]:
     """The click personalities the tool can load: the store first, then the
-    installed packages' and a source tree's; a store name shadows a shipped
+    installed packages' and a source tree's, then each Click the store holds
+    as its image alone (`installed_clicks`); a store name shadows a shipped
     one. Cam personalities and the law families beside them are skipped. An
     installed node package offers only its click personality packages
     (`<name>/<name>.py` beside its facts), never a module of its own root."""
@@ -538,6 +556,7 @@ def known_click_personalities(personalities_dir: Optional[str] = None) -> List[s
         if os.path.isdir(directory):
             names += [name for name in (_click_name(directory, entry, directory in installed)
                                         for entry in sorted(os.listdir(directory))) if name is not None]
+    names += installed_clicks(personalities_dir)
     seen: set = set()
     return [n for n in names if not (n in seen or seen.add(n))]
 
@@ -575,15 +594,13 @@ def is_click_personality(name: str, personalities_dir: Optional[str] = None) -> 
     return not _is_camera_personality(directory, name)
 
 
-def click_personality_for(active: str, personalities_dir: Optional[str] = None) -> Optional[str]:
-    """The personality module whose class compiles to the personality name the
-    device reports (`Fxos8700` -> `fxos8700`), or None."""
+def click_personality_for(served, personalities_dir: Optional[str] = None) -> Optional[str]:
+    """The click personality a device names by what it serves (`served_name.Served`): the one whose image carries
+    that name (`carried_name`, `Fxos8700` -> `fxos8700`), installed as its source or as its image alone, or
+    None. An image with no facts file of its own names its type by its class's name."""
     for name in known_click_personalities(personalities_dir):
-        try:
-            cls = load_click_personality(name, personalities_dir)
-        except ClickPersonalityNotFound:
-            continue
-        if cls.__name__ == active:
+        carried = carried_name(name, personalities_dir) or ""
+        if served.names(carried, name, carried):
             return name
     return None
 
@@ -641,6 +658,125 @@ def click_facts(name: str, personalities_dir: Optional[str] = None) -> dict:
     return load_facts_file(beside)
 
 
+# ── block images installed alone ─────────────────────────────────────
+
+def installed_images(personalities_dir: Optional[str] = None) -> Dict[str, Path]:
+    """Each image `nxs install <file>.nxs` landed in the store, `<store>/<type>/<type>.nxs` in the type's
+    directory (`forms`), by the compatible its IDENTITY record names: the store given, else PERSONALITY_DIR,
+    the one an install writes. Each file is judged as the install judges it (`_compatible`), a `.nxs`
+    of another name than its directory's is none an install wrote, and one the install refuses is passed
+    over."""
+    store = personalities_dir if personalities_dir is not None else PERSONALITY_DIR
+    found: Dict[str, Path] = {}
+    for entry in sorted(os.listdir(store)) if os.path.isdir(store) else ():
+        path = Path(forms(store, entry)[0], f"{entry}{IMAGE_SUFFIX}")
+        compatible = _compatible(path) if path.is_file() else None
+        if compatible is not None:
+            found.setdefault(compatible, path)
+    return found
+
+
+def installed_image(compatible: str, personalities_dir: Optional[str] = None) -> Optional[Path]:
+    """The image a store holds of the type `compatible` (`installed_images`), that exact compatible: what
+    a Click's readers take, a Click's type being its name. None for none."""
+    return installed_images(personalities_dir).get(compatible)
+
+
+def installed_head(name: str, personalities_dir: Optional[str] = None) -> Optional[Path]:
+    """The camera head's image a store holds (`installed_images`) by its personality's name: the model its
+    compatible names after the vendor (`IdentityHead.name`), the name its source installs under. A Click's
+    image is none. None for none."""
+    from nxs.records.identity import IdentityHead
+
+    return next((path for compatible, path in installed_images(personalities_dir).items()
+                 if IdentityHead(compatible=compatible).name == name and not _loop(path)), None)
+
+
+def _compatible(path: Path) -> Optional[str]:
+    """The compatible the IDENTITY record of the image at `path` names, judged as `nxs install` judges it
+    (`store._judged`), its format among them; None for a file the install refuses."""
+    from nxs.personality.store import PersonalityError, _judged
+
+    try:
+        return _judged(str(path), path.read_bytes())[1]
+    except (OSError, PersonalityError):
+        return None
+
+
+def _loop(path: Path) -> bool:
+    """Whether the image at `path` is a Click's, a loop image; False for a file that does not read."""
+    from nxs.image import ExecutionModel, peek_format
+
+    try:
+        return peek_format(path.read_bytes())[2] == ExecutionModel.LOOP
+    except (OSError, ValueError):
+        return False
+
+
+def installed_clicks(personalities_dir: Optional[str] = None) -> List[str]:
+    """The type of each Click the store holds as its image alone (`installed_images`), a loop image's
+    compatible."""
+    return [compatible for compatible, path in installed_images(personalities_dir).items() if _loop(path)]
+
+
+def installed_click(name: str, personalities_dir: Optional[str] = None) -> Optional[bytes]:
+    """The image of the click personality `name` a store holds alone, its bytes: a loop image of that
+    compatible (`installed_image`). It runs ahead of a source of the name an installed node package or this
+    tool ships, as a source installed into the store does, and an install leaves the store no source of its
+    type beside it. None for none."""
+    path = installed_image(name, personalities_dir)
+    return path.read_bytes() if path is not None and _loop(path) else None
+
+
+def carried_name(name: str, personalities_dir: Optional[str] = None) -> Optional[str]:
+    """The name the image of the click personality `name` carries, its class's: read from the image a store
+    holds alone (`installed_click`), else its source's class; None for a personality that does not load."""
+    from nxs.image_program import load
+
+    try:
+        image = installed_click(name, personalities_dir)
+        return load(image).name if image is not None else load_click_personality(name, personalities_dir).__name__
+    except Exception:       # noqa: BLE001 (a personality that does not load is known by its key alone)
+        return None
+
+
+def unbuilt(name: str, config: Dict[str, Any], personalities_dir: Optional[str] = None) -> Optional[Tuple]:
+    """The first run row of the image the click personality `name` runs alone (`installed_click`) that
+    `config` sets to another value than the image was built with, as `(row, declared, built)`; None where
+    none does, and for a personality the store holds no image of."""
+    from nxs.image_program import load
+
+    image = installed_click(name, personalities_dir)
+    return _unbuilt(load(image), config) if image is not None else None
+
+
+def _unbuilt(compiled, config: Dict[str, Any]) -> Optional[Tuple]:
+    """The first run row of `compiled` that `config` sets to another value than the image's params section
+    holds, `(row, declared, built)`; None for none. A run row's value is a part of the program (`ParamKind`
+    RUN), so another value needs a compile from the source, whether the image patches it or not. An apply
+    row's or a gate row's value leaves the program as it is."""
+    return next(((param.name, config[param.name], param.current) for param in compiled.params
+                 if param.kind == "run" and param.name in config and config[param.name] != param.current), None)
+
+
+def compiled_click(name: str, config: Dict[str, Any], personalities_dir: Optional[str] = None):
+    """The click personality `name` at the values `config` declares: the image a store holds alone
+    (`installed_click`) read back with no compile, each declared value in its params section, else its
+    source's class compiled. The NXS Pods' declaration law refuses a run row's value the image was not built
+    with (`unbuilt`) before a declaration reaches here. ClickPersonalityNotFound for a name neither holds."""
+    from nxs.image_program import load
+
+    image = installed_click(name, personalities_dir)
+    if image is None:
+        return load_click_personality(name, personalities_dir)().compile(config)
+    compiled = load(image)
+    for param in compiled.params:
+        param.current = config.get(param.name, param.current)
+    compiled.config = {param.name: param.current for param in compiled.params}
+
+    return compiled
+
+
 def _hand_the_laws_their_loader() -> None:
     """This module handed again to the camera laws a process has imported, as `forget_modules` does once the
     family `nxs install` installed imports. The camera package hands it at its own import, so a process
@@ -650,11 +786,11 @@ def _hand_the_laws_their_loader() -> None:
         laws.use_loader(sys.modules[__name__])
 
 
-def found_click(pod_node: str, click: Optional[str]) -> List[Found]:
-    """The Click `click` on the mikroBUS socket of the NXS Pod `pod_node`, as a scan names what it
-    found; none for none or for a personality the tool does not know (`known_click_personalities`)."""
+def found_click(pod_node: str, click: Optional[str], bus: str = "") -> List[Found]:
+    """The Click `click` on the mikroBUS socket of the NXS Pod `pod_node`, as a scan names what it found, on `bus` where
+    its personality starts with another; none for no Click and for one the tool does not know."""
     if click is None or click not in known_click_personalities():
         return []
-    name = f"click-{pod_node}"
+    name, rows = f"click-{pod_node}", {"bus": bus} if bus else {}
 
-    return [Found(name, click, connections={f"{name}.mikrobus": (f"{pod_node}.mikrobus",)})]
+    return [Found(name, click, rows, connections={f"{name}.mikrobus": (f"{pod_node}.mikrobus",)})]

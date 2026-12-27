@@ -19,6 +19,7 @@ device masters, the output rows that device states settle the places
 
 from __future__ import annotations
 
+import dataclasses
 from decimal import Decimal
 from typing import (Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Protocol, Sequence, Tuple,
                     runtime_checkable)
@@ -44,7 +45,7 @@ ParamId, PortType, PortDirection = NxsMap.ParamId, NxsMap.PortType, NxsMap.PortD
 Names = Dict[str, int]
 #: The rows a port declares its gain in, in mdB, and its exposure in, in us: the NXS Hub's, and on
 #: a lone head the camera's.
-GAIN_ROW, EXPOSURE_ROW = "gain", "exposure"
+GAIN_ROW, EXPOSURE_ROW = laws.GAIN_ROW, laws.EXPOSURE_ROW
 #: The trigger value a head converts the NXS Hub's pulse at.
 FAST = "fast"
 
@@ -70,8 +71,9 @@ class _Owner(Protocol):
 
 def settle(view: RootView) -> Settled:
     """The attributes, the root facts, the copies and the variants the root `view` reads settles.
-    `blocks.Refused` for a shape the port laws refuse, a declared gain or exposure a head does not take and,
-    under the declared sync, a pulsed link whose camera does not convert the pulse (`_unconverted`).
+    `blocks.Refused` for a shape the port laws refuse, under the declared sync a pulsed link whose camera
+    does not convert the pulse (`_unconverted`), and a declared gain or exposure a head does not take or the
+    port's lock does not fit (`gain`).
     Nothing for a root that holds no camera link and whose owner publishes no laws of the camera
     family's kind (`_owner`): another family's root."""
     port = PortView.of(view)
@@ -80,17 +82,12 @@ def settle(view: RootView) -> Settled:
     asked = _ask(port)
     links = tuple(link for link in port.links if not link.left_out)
     cameras = tuple(link for link in links if link.camera is not None)
-    gained = gain(port, cameras)
-    told = {link.name: _link_facts(view, port, asked, link, gained) for link in links}
     _unconverted(port, asked, links)
-    attributes: Dict[End, Dict[str, Any]] = {}
-    for link in links:
-        for end in _ends(view, link):
-            attributes.setdefault(end, {}).update(told[link.name])
+    gained = gain(view, port, asked, cameras)
+    told = {link.name: _link_facts(view, port, asked, link, gained) for link in links}
+    attributes = _along(view, links, told)
     timed_link = _timed_stream(asked, cameras, told)
-    member = _connector_member(view, port)
-    if member is not None:
-        attributes.setdefault(member, {}).update(_member_names(view, port, asked, cameras, told, timed_link))
+    _at_member(attributes, view, port, asked, cameras, told, timed_link)
     if port.nxs_hub is not None:
         attributes[(port.nxs_hub.node, port.nxs_hub.port)] = stand_in(view, port, asked)
     is_owned = owned(view, port)
@@ -98,6 +95,24 @@ def settle(view: RootView) -> Settled:
                    own_values=own_values(port, cameras),
                    facts={settled.OWNED: is_owned, settled.FLASHED: flashed(view, port, is_owned),
                           settled.SYNC_UP: sync_up(port)})
+
+
+def _at_member(attributes: Dict[End, Dict[str, Any]], view: RootView, port: PortView, asked: _Asked,
+               cameras: Sequence[Link], told: Mapping[str, Names], timed_link: Optional[Link]) -> None:
+    """Lay over `attributes` what settles at the owner's connector member (`_member_names`), nothing where the
+    root reaches no member."""
+    member = _connector_member(view, port)
+    if member is not None:
+        attributes.setdefault(member, {}).update(_member_names(view, port, asked, cameras, told, timed_link))
+
+
+def _along(view: RootView, links: Sequence[Link], told: Mapping[str, Names]) -> Dict[End, Dict[str, Any]]:
+    """Each link's facts `told` laid at every end along it (`_ends`), by the end."""
+    attributes: Dict[End, Dict[str, Any]] = {}
+    for link in links:
+        for end in _ends(view, link):
+            attributes.setdefault(end, {}).update(told[link.name])
+    return attributes
 
 
 def _ask(port: PortView) -> _Asked:
@@ -249,7 +264,7 @@ def _unconverted(port: PortView, asked: _Asked, links: Sequence[Link]) -> None:
     if stuck is not None:
         raise _refused(f"nodes.{port.nxs_hub.node}.ports.{stuck.port}",
                        f"link {stuck.name}'s personality offers no trigger conversion, so its head takes no pulse",
-                       [f"nodes.{port.nxs_hub.node}.parameters.{laws.SYNC_ROW}: free"])
+                       [laws.free_way(port.nxs_hub)])
 
 
 def _conversion(asked: _Asked, link: Link) -> Optional[bool]:
@@ -284,15 +299,66 @@ def reached(port: PortView, asked: _Asked, link: Link) -> Names:
 
 # ── the gain ─────────────────────────────────────────────────────────────
 
-def gain(port: PortView, cameras: Sequence[Link]) -> Names:
-    """The declared gain in mdB, the NXS Hub's or on a lone head the camera's, held to every head's
-    gain row; none where none is declared."""
-    declaring = port.nxs_hub or (cameras[0].camera if cameras else None)
-    if declaring is None or not cameras or GAIN_ROW not in declaring.declared:
+def gain(view: RootView, port: PortView, asked: _Asked, cameras: Sequence[Link]) -> Names:
+    """The declared gain in mdB on the node that declares it (`declaring`), held to every head's gain row,
+    in free run to a declared exposure as the root `view`'s declaration states both (`_unexposed`) and under
+    the frame sync to a pair the lock fits (`_unfit`); none where none is declared."""
+    peer = declaring(port)
+    if peer is None or not cameras or GAIN_ROW not in peer.declared:
         return {}
-    mdb = _scaled(declaring, GAIN_ROW, 3)
-    _held(f"nodes.{declaring.node}.parameters.{GAIN_ROW}", mdb, [link.camera for link in cameras])
+    mdb = _scaled(peer, GAIN_ROW, 3)
+    where = f"nodes.{peer.node}.parameters.{GAIN_ROW}"
+    _held(where, mdb, [link.camera for link in cameras])
+    _unexposed(port, dataclasses.replace(peer, declared=dict(view.graph.nodes[peer.node].values)), where)
+    _unfit(port, asked, cameras, where)
     return {settled.GAIN_MDB: mdb}
+
+
+def declaring(port: PortView) -> Optional[blocks.Peer]:
+    """The node a port declares its gain and its exposure on: the NXS Hub, else a lone head's camera; None
+    for neither. The gain's judge (`gain`) and the capture records' (`nxs.host.record`) read it."""
+    cameras = [link.camera for link in port.links if link.camera is not None and not link.left_out]
+    return port.nxs_hub or (cameras[0] if cameras else None)
+
+
+def locks_pair(heads: Sequence[Tuple[str, bool]]) -> bool:
+    """Whether one gain locks the camera links of a frame-synced port, each head given as its sensor kind
+    (its compatible) and whether it takes the pulse: a pair of one sensor kind whose heads both take it.
+    The gain's judge (`_unfit`) and the capture records' (`nxs.host.record`) read it."""
+    return len(heads) == 2 and len({kind for kind, _pulsed in heads}) == 1 and all(taken for _kind, taken in heads)
+
+
+def _unfit(port: PortView, asked: _Asked, cameras: Sequence[Link], where: str) -> None:
+    """Refuse at `where` a gain declared where the frame sync paces the port (`sync_up`) on a port the lock
+    does not fit (`locks_pair`), naming what does not fit: two sensor kinds, else a head that takes no
+    pulse."""
+    heads = {link.name: (link.camera.description.identity.compatible, bool(_conversion(asked, link)))
+             for link in cameras}
+    if not sync_up(port) or locks_pair(list(heads.values())):
+        return
+    kinds = list(dict.fromkeys(kind for kind, _taken in heads.values()))
+    if len(kinds) > 1:
+        fact = "under frame sync the gain locks a pair of one sensor kind, and the port runs " + " beside ".join(
+            f"link {name}'s {kind}" for name, (kind, _taken) in heads.items())
+    else:
+        fact = "under frame sync the gain locks a pair whose heads take the pulse, and " + " and ".join(
+            f"link {name}'s {kind}" for name, (kind, taken) in heads.items() if not taken) + " takes none"
+    raise _refused(where, fact, [laws.free_way(port.nxs_hub)])
+
+
+def _unexposed(port: PortView, stated: blocks.Peer, where: str) -> None:
+    """Refuse at `where` a gain the node `stated` declares in free run beside no exposure or an exposure of
+    0, `stated` holding the rows its declaration states and none a live set lays over. In free run the gain
+    locks the cameras at the declared exposure, which a frame sync's pulse sets in its place. So a set of a
+    lone head's gain, which its declaration does not state, is not judged here."""
+    paced = port.nxs_hub is not None and port.nxs_hub.declared.get(laws.SYNC_ROW) in laws.SYNC_PACED
+    if GAIN_ROW not in stated.declared or paced or (EXPOSURE_ROW in stated.declared
+                                                   and _scaled(stated, EXPOSURE_ROW, 0)):
+        return
+    exposure = f"nodes.{stated.node}.parameters.{EXPOSURE_ROW}"
+    told = "is 0" if EXPOSURE_ROW in stated.declared else "states none"
+    raise _refused(where, f"in free run the gain locks the {'cameras' if port.nxs_hub else 'camera'} at a "
+                   f"declared exposure, and {exposure} {told}", [exposure])
 
 
 def _held(where: str, mdb: int, heads: Sequence[blocks.Peer]) -> None:

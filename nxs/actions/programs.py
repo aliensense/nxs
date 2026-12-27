@@ -20,13 +20,12 @@ import dataclasses
 import zlib
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from nxs import generations
+from nxs import generations, owner
 from nxs.actions.address import Address, NoAddress, boxed, resolve, spoken
-from nxs.actions.roots import DONE, FAILED, REBOOT, REFUSED, elsewhere, worst
+from nxs.actions.roots import DONE, FAILED, REBOOT, REFUSED, elsewhere, step_taken, worst
 from nxs.actions.session import Session
 from nxs.personality.description_pod import POD_TYPES
 from nxs.finding import Finding
-from nxs.image_program import load
 from nxs.records import graph as rg
 from nxs.suite import schema
 
@@ -119,7 +118,7 @@ def _scheduled(generation: Optional[generations.Generation], found: Optional[Add
     if found is None or found.root is None:
         return {}
     composed = generation.root(found.root)
-    records = rg.read_records({int(t): bytes(p) for t, p in load(composed.image).trailer})
+    records = rg.read_image(composed.image, found.root)
     names = {block.block: block.name for block in records.blocks}
     stated: Dict[str, Tuple[str, List[Optional[str]]]] = {}
     for row in records.programs:
@@ -192,15 +191,20 @@ def _asked(session: Session, root: str, block: str, name: str, wanted: Sequence[
 
 
 def _ended(subject: str, name: str, end: Any, session: Session) -> int:
-    """The status of a program's run `end`, its line said where it did not end done."""
-    if end.state == "REBOOT":
+    """The status of a program's run `end`, each root step it staged taken by the session first (`step_taken`),
+    its line said where it did not end done. A run that needs a boot, by the root's verdict or by its own answer
+    on a root that stays up, says its line once each step is done, else ends on the steps' status."""
+    taken = worst([step_taken(session, step) for step in end.steps])
+    if end.state == "REBOOT" or end.rc == -owner.REBOOT:
+        if taken != DONE:
+            return taken
         session.say(f"{subject}: reboot needed")
         return REBOOT
     if end.rc != 0:
         session.say(f"{subject}: {name} stopped: {end.report}")
-        return FAILED
+        return worst([FAILED, taken])
 
-    return DONE
+    return taken
 
 
 def _files(session: Session) -> Dict[Tuple[str, int], bytes]:
@@ -296,19 +300,41 @@ def _merged(args: argparse.Namespace, own: argparse.Namespace) -> argparse.Names
 
 def _pod_program(name: str, brief: str, usage: str, build, handler, *,
                  mutating: Union[bool, Callable[[argparse.Namespace], bool]] = True,
-                 needs_device: bool = True, alone=None, refusal=None) -> Program:
+                 needs_device: bool = True, alone=None, refusal=None, strapped=None,
+                 after: Optional[Callable[[Reached, argparse.Namespace], None]] = None) -> Program:
     """A program the pod runs over its own client (`flagged_pod.with_pod`).
     `mutating` says whether a run changes the pod, or how its arguments
     say so (a program with a read form). `refusal` names the device that
-    refuses the program in the pod's place (`map_cli.nxs_camera_refusal`)."""
+    refuses the program in the pod's place (`map_cli.nxs_camera_refusal`).
+    `strapped` runs it where a silent declared pod straps (`strapped.run`), and `after` says what follows
+    a run that passed."""
     from nxs.personality.flagged_pod import with_pod
 
     def run(node: Reached, argv: Sequence[str], args: argparse.Namespace) -> int:
         merged = _merged(args, _parse(node, name, build, argv))
         changes = mutating(merged) if callable(mutating) else mutating
-        return with_pod(merged, node.pod, name, handler, mutating=changes,
-                        needs_device=needs_device, alone=alone, refusal=refusal)
+        status = with_pod(merged, node.pod, name, handler, mutating=changes,
+                          needs_device=needs_device, alone=alone, refusal=refusal, strapped=strapped)
+        if status == DONE and after is not None:
+            after(node, merged)
+
+        return status
     return Program(name, brief, usage, run)
+
+
+def _flashed_back(node: Reached, args: argparse.Namespace) -> None:
+    """Say that the pushed image `args.firmware` stays until the port of the NXS Pod of `node` flashes the build its
+    generation holds: at its next bring-up, or at a join of the link, which nxsd starts for a camera that restarted.
+    Nothing where the image is that build, and for an NXS Pod no root reaches."""
+    from nxs.describe import document
+    from nxs.personality.declared_firmware import image_identity, runs_build
+
+    if node.root is None or node.pod is None:
+        return
+    held = document.recorded(generations.current()).get("firmware", {}).get(node.pod)
+    if held is not None and not runs_build(image_identity(args.firmware), held):
+        print(f"  {node.pod}: the next bring-up of {node.root}, or a join of its link, flashes {held} again, the build "
+              f"of its declaration")
 
 
 def _commissions(args: argparse.Namespace) -> bool:
@@ -371,6 +397,7 @@ class _Inline:
 def pod_programs() -> Dict[str, Program]:
     """Every pod's programs: the contract's `upload` and `firmware`, then the
     pod package's own."""
+    from nxs.actions import strapped
     from nxs.personality import calibrate, map_cli, pod_cli, stream_cli
 
     return {program.name: program for program in (
@@ -383,7 +410,8 @@ def pod_programs() -> Dict[str, Program]:
                                  "update path", "<image> [--allow-downgrade]", _firmware_args,
                      pod_cli.cmd_push_fw, needs_device=False,
                      refusal=map_cli.nxs_camera_refusal("firmware",
-                                                        "its bitstream updates out of band")),
+                                                        "its bitstream updates out of band"),
+                     strapped=strapped.run, after=_flashed_back),
         _pod_program("identify", "light the status LED for 10 s", "", _no_args,
                      pod_cli.cmd_identify, mutating=False),
         _pod_program("reboot", "cold-reset the NXS Pod; a staged update swaps in", "", _no_args,
@@ -425,29 +453,54 @@ def _view_program() -> Program:
 
 
 def _views(targets: Sequence[str]) -> int:
-    """A window per camera link of each `<root>[/<link>]` of `targets` (each root the host owns for none), by
-    the host block's `view` run in the tool (`nxs.host.view`): 0 where each window ended 0, else 1. A host
-    package that states no sink chain refuses, naming the key and the source's own command."""
-    from nxs import blocks
+    """A window per camera link of each `<root>[/<link>]` of `targets` (each root the host owns for none), a
+    link named twice once, its command line the host block's `view`'s (`nxs.host.view`). Each window is a child
+    of the tool, all of them open at once (`view.show`), and the view answers as they ended (`_windows_ended`). A host
+    package that states no sink chain refuses, naming the key and the source's own command. A host that opens
+    no window refuses before any opens (`view.check`)."""
     from nxs.host import view
     from nxs.host.package import HostPackageError
 
-    generation = generations.current()
-    host = schema.load(str(generation.declaration_file())).graph.host() if generation is not None else None
-    block = blocks.find(host.type) if host is not None else None
+    generation, host, block = _host_block()
     if block is None:
         print(Finding("", "the current generation holds no host node", ["nxs compose"]))
         return REFUSED
-    ends = []
+    windows: Dict[str, List[str]] = {}
     for target in targets or _owned_roots(generation, host):
         try:
-            ends += _target_views(generation, host, block, target)
+            for name, command in _target_views(generation, host, block, target):
+                windows.setdefault(name, command)
         except HostPackageError as exc:
             root, _, link = target.partition("/")
             print(Finding(target, str(exc), [view.own_command(root, link or "<link>")]))
             return REFUSED
+    try:
+        view.check()
+    except view.NoViewer as exc:
+        print(Finding("", str(exc), exc.steps))
+        return REFUSED
 
-    return DONE if not any(ends) else FAILED
+    return _windows_ended(view.show(windows))
+
+
+def _host_block() -> Tuple[Optional[generations.Generation], Any, Any]:
+    """The current generation, its host node and that node's block, each None where the one before it is."""
+    from nxs import blocks
+
+    generation = generations.current()
+    host = schema.load(str(generation.declaration_file())).graph.host() if generation is not None else None
+
+    return generation, host, blocks.find(host.type) if host is not None else None
+
+
+def _windows_ended(statuses: Mapping[str, int]) -> int:
+    """The view's answer from each window's exit status by its name: 0 where each ended 0, else 1 with a line
+    naming each window that did not and its status."""
+    failed = {name: status for name, status in statuses.items() if status != 0}
+    for name, status in failed.items():
+        print(Finding(name, f"its window ended with status {status}"))
+
+    return FAILED if failed else DONE
 
 
 def _owned_roots(generation: generations.Generation, host: Any) -> List[str]:
@@ -455,8 +508,10 @@ def _owned_roots(generation: generations.Generation, host: Any) -> List[str]:
     return [name for name in generation.roots() if _owner(Address(name, None, name, None)) == host.name]
 
 
-def _target_views(generation: generations.Generation, host: Any, block: Any, target: str) -> List[int]:
-    """How each window of `target`, `<root>[/<link>]`, ended: its link alone, else each link of its root."""
+def _target_views(generation: generations.Generation, host: Any, block: Any,
+                  target: str) -> List[Tuple[str, List[str]]]:
+    """The windows of `target`, `<root>[/<link>]`, each its name `<root>/<link>` and the command line the host
+    block's `view` answers for it: its link alone, else each link of its root."""
     from nxs.host.solved import HostSolved
     from nxs.owner import Run
 
@@ -467,7 +522,7 @@ def _target_views(generation: generations.Generation, host: Any, block: Any, tar
     programs = block.programs(composed, view=view)
     links = [link] if link else HostSolved.of(composed, root, block.describe().laws, view).links.values()
 
-    return [programs["view"](Run(each, 0)) for each in links]
+    return [(f"{root}/{each}", programs["view"](Run(each, 0))) for each in links]
 
 
 def _install_program() -> Program:

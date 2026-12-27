@@ -25,8 +25,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional
-
-import yaml
+from nxs.store import load_yaml
 
 from nxs import blocks
 from nxs.camera import node_build
@@ -38,7 +37,7 @@ PackageError = node_build.PackageError
 
 #: The node's own directory: its facts, and the element's sources in `nxs_gst/`.
 PACKAGE_DIR = Path(__file__).resolve().parent
-FACTS = yaml.safe_load((PACKAGE_DIR / "node.yaml").read_text())
+FACTS = load_yaml((PACKAGE_DIR / "node.yaml").read_text())
 NAME = str(FACTS["type"])
 #: The plugin's file: GStreamer names the plugin `nxs` by it.
 PLUGIN = str(FACTS["plugin"])
@@ -73,15 +72,16 @@ NODE = node_build.SourceNode(name=NAME, tree="gstreamer", package="nxs_gst", mar
 
 
 def install(say: Callable[[str], None], named: bool) -> None:
-    """Install the node, said in one line: the build's packages the host lacks (`_build_packages`), then the
-    element built and installed for the operator (`build`). A host whose frames come through no frame library, or
-    a machine no host package claims, installs nothing, a refusal where the node is `named`. InstallError where
-    the node cannot install."""
+    """Install the node, its start said in one line and its end in another: the build's packages the host
+    lacks (`_build_packages`), then the element built and installed for the operator (`build`). A host whose
+    frames come through no frame library, or a machine no host package claims, installs nothing, a refusal
+    where the node is `named`. InstallError where the node cannot install."""
     lacks = _lacks_frames(_claiming())
     if lacks is not None:
         if named:
             raise InstallError(f"{lacks}, so the {NAME} node has no frames to hand on", "nxs install")
         return
+    say(node_build.building_line(NODE))
     try:
         _build_packages()
         version = build(out=subprocess.DEVNULL)
@@ -138,12 +138,12 @@ def state() -> Optional[Dict[str, object]]:
 
 
 def page_line(node: Mapping[str, object]) -> str:
-    """The node's line on the host page from its `state`: whether `nxssrc` is installed, and the GStreamer
+    """The text of the node's row on the host page from its `state`: whether `nxssrc` is installed, and the GStreamer
     series it is built for."""
     if not node["installed"]:
-        return "gstreamer: not installed"
+        return "not installed"
 
-    return f"gstreamer: nxssrc installed for GStreamer {release_of(str(node['gstreamer']))}"
+    return f"nxssrc installed for GStreamer {release_of(str(node['gstreamer']))}"
 
 
 def encoder_path(environ: Mapping[str, str]) -> Path:

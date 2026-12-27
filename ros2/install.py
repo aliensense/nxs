@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 import yaml
+from nxs.store import load_yaml
 
 from nxs import blocks, extras
 from nxs.camera import node_build
@@ -47,7 +48,7 @@ NAME = "ros2"
 #: The file that names the OS release's codename (`UBUNTU_CODENAME`, else `VERSION_CODENAME`).
 OS_RELEASE_FILE = "/etc/os-release"
 #: The node's own ROS 2 recipe, Ubuntu's, for a host whose package ships none.
-RECIPE = yaml.safe_load((Path(__file__).resolve().parent / "node.yaml").read_text())["ros2"]
+RECIPE = load_yaml((Path(__file__).resolve().parent / "node.yaml").read_text())["ros2"]
 #: The file a host package ships its own ROS 2 recipe in, beside its `host.yaml`.
 HOST_RECIPE = "ros2.yaml"
 #: Each key of a ROS 2 recipe and what it holds: one text, else a list of words.
@@ -64,8 +65,8 @@ ROS_ENVIRONMENT_KEYS = ROS_ENVIRONMENT_REQUIRED + (
 
 
 def install(say: Callable[[str], None], named: bool) -> None:
-    """Install the node, said in one line, and in a second the Foxglove
-    packages its ROS 2 lacks. A machine no host package claims, and a host
+    """Install the node, its build's start said in one line and its end in
+    another, and in a third the Foxglove packages its ROS 2 lacks. A machine no host package claims, and a host
     that names no frame library, installs nothing, a refusal where the node
     is `named`. A host whose package names no ROS 2, in a shell that sourced
     none, installs nothing either: a refusal where the node is `named`, else
@@ -85,6 +86,7 @@ def install(say: Callable[[str], None], named: bool) -> None:
     except RootRefused as exc:
         raise InstallError(f"the {NAME} node's packages: {exc}", "nxs install") from exc
     environ = _environ(row, distro, shell)
+    say(node_build.building_line(ros2_package.NODE))
     _build(row, distro, environ, say)
     ros2_package.write_record(ros_environment(environ))
     say(node_build.installed_line(ros2_package.NODE, tool_version(), distro))
@@ -131,12 +133,12 @@ def state() -> Optional[Dict[str, object]]:
 
 
 def page_line(node: Mapping[str, Any], lacking: Sequence[str] = ()) -> str:
-    """The node's line on the host page from its `state` and the Foxglove packages its ROS 2 lacks
+    """The text of the node's row on the host page from its `state` and the Foxglove packages its ROS 2 lacks
     (`lacks`): whether it is installed, for which distribution, whether the camera node is built, and
     what a build without those packages leaves out."""
     if not node["installed"]:
-        return "ros2: not installed"
-    line = f"ros2: installed for {node['distro']}" + ("" if node["built"] else ", its camera node not built")
+        return "not installed"
+    line = f"installed for {node['distro']}" + ("" if node["built"] else ", its camera node not built")
 
     return line + (f", without {', '.join(lacking)} ({extras.ros2_costs(lacking)})" if lacking else "")
 
@@ -157,7 +159,7 @@ def recipe(host) -> Mapping[str, Any]:
     if not path.is_file():
         return RECIPE
     try:
-        found = yaml.safe_load(path.read_text())
+        found = load_yaml(path.read_text())
     except yaml.YAMLError as exc:
         raise InstallError(f"{path}: does not read as YAML: {str(exc).splitlines()[0]}",
                            "correct it, then nxs install") from None

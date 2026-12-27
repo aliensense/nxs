@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-import yaml
+from nxs.store import load_yaml
 
 from nxs._generated_constants import FieldSemantics, GpsTime
 
@@ -455,7 +455,7 @@ def load_map(path: str) -> List[Publication]:
     """Parse a --map YAML (a list of {message, topic, mapping, constants} blocks)
     into publications; the explicit map replaces the auto plan entirely."""
     with open(path) as fh:
-        doc = yaml.safe_load(fh)
+        doc = load_yaml(fh)
     if not isinstance(doc, list):
         raise SystemExit(f"nxs ros2: --map {path}: expected a list of "
                          f"{{message, topic, mapping}} blocks")

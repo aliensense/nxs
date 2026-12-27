@@ -64,13 +64,16 @@ class Scan(NamedTuple):
 def scanned(doc, parse: Callable[[Any], Any], dry_run: bool = False, taken: Taken = _untaken,
             skip: Collection[str] = frozenset()) -> Scan:
     """Lay every scan law's nodes into `doc`, pass after pass, each pass reading the rig `parse`
-    makes of it, until a pass changes nothing. A `dry_run` asks the laws as a dry run (`laws.dry`).
+    makes of it, until a pass changes nothing. The lines are every pass's, each once: a node a pass
+    lays is read otherwise by the next, as a declared NXS Pod at its link's aliases, so the line it was
+    found with stays. A `dry_run` asks the laws as a dry run (`laws.dry`).
     Each hold opened is held by `taken` (the root's name and the hold) until the scan returns, then
     closed. No root `skip` names is read (`unmastered`). Refused naming the nodes still changing after
     `PASSES_MAX` passes."""
     opened: Dict[str, Any] = {}
     ends: Dict[str, Tuple[Tuple[str, str], ...]] = {}
     start, declared, undeclared, unverified, named = set(doc.get("nodes") or {}), None, {}, {}, {}
+    said: Dict[str, None] = {}
     with contextlib.ExitStack() as holds:
         if dry_run:
             holds.enter_context(laws.dry())
@@ -81,9 +84,10 @@ def scanned(doc, parse: Callable[[Any], Any], dry_run: bool = False, taken: Take
             undeclared.update(dict.fromkeys(_lacked(found, where, start, declared)))
             unverified.update(dict.fromkeys(one.node for one in found if isinstance(one, laws.Unverified)))
             named.update(where)
+            said.update(dict.fromkeys(line for one in found for line in one.lines))
             lay(doc, found)
             if doc == before:
-                lines = (*(line for one in found for line in one.lines), *refused)
+                lines = (*said, *refused)
                 return Scan(lines, tuple(opened), tuple(one for one in found if isinstance(one, laws.Mismatch)),
                             tuple(undeclared), tuple(unverified), tuple(named), _held(rig, ends))
     moved = sorted(n for n in doc["nodes"] if doc["nodes"][n] != before["nodes"].get(n))

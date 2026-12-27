@@ -121,7 +121,7 @@ def _trailer_of(path: str):
 
     token = path
     located = None
-    if os.path.isdir(path) or path.endswith((".tar.gz", ".tgz")):
+    if os.path.isdir(path) or path.endswith(discovery.PACKED_SUFFIXES):
         located = locate(path)
         if located.py_path is None:
             discard(located)

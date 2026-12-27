@@ -12,6 +12,7 @@ from nxs.personality.client import (
     SupportsIdentify, SupportsRecovery)
 from nxs import description
 from nxs.personality import description_pod
+from nxs.personality.description_pod import whole_name
 from nxs.personality import params as device_params
 from nxs import probe_words
 from nxs.personality import pod_status
@@ -157,8 +158,12 @@ def _format_allowed(p) -> str:
 def cmd_caps(t, args):
     """The personality the pod runs and its parameters at their current
     values, the second half of `nxs describe <pod>`. A pod that runs none
-    is a state the description names, not a failure."""
-    name = t.read_personality_name()
+    is a state the description names, not a failure. An image loaded into
+    RAM whose name this host keeps no record of serves its parameters as
+    any other (`running_personality`)."""
+    from nxs.personality.status import running_personality
+
+    name = running_personality(t)
     if not name:
         print("No personality loaded.")
         return 0
@@ -169,24 +174,37 @@ def cmd_caps(t, args):
         print("  (no parameters)")
         return 0
 
-    # Single-value enums are compile-time fixed (e.g. `bus` on a SPI-only
-    # chip); list them apart from what `describe` shows as runtime-tunable.
-    tunable = [p for p in caps if len(p.get('values') or []) > 1]
-    fixed   = [p for p in caps if len(p.get('values') or []) <= 1]
+    _print_parameters(caps)
+    return 0
+
+def _print_parameters(caps) -> None:
+    """Each tunable parameter on a line of its own, then the fixed ones on one line. Single-value enums are
+    compile-time fixed (e.g. `bus` on a SPI-only chip); they are listed apart from what `describe` shows as
+    runtime-tunable."""
+    tunable = [p for p in caps if _tunable(p)]
+    fixed = [p for p in caps if not _tunable(p)]
 
     if not tunable:
         print("  (no tunable parameters)")
-    else:
-        for p in tunable:
-            applies = "  [apply]" if p.get('kind') == 'apply' else ""
-            unit = f"  unit={p['unit']}" if p['unit'] else ""
-            print(f"  {p['name']}: {_format_allowed(p)}  "
-                  f"current={p['current']}  default={p['default']}{unit}{applies}")
+    for p in tunable:
+        print(_parameter_line(p))
 
     if fixed:
         summary = ', '.join(f"{p['name']}={p['current']}" for p in fixed)
         print(f"  fixed: {summary}")
-    return 0
+
+def _tunable(p) -> bool:
+    """Whether a parameter admits more than one value, so a run can set it."""
+    return len(p.get('values') or []) > 1
+
+def _parameter_line(p) -> str:
+    """A tunable parameter's line: its allowed values, its current and default values, its unit, and `[apply]`
+    for one of kind `apply`."""
+    applies = "  [apply]" if p.get('kind') == 'apply' else ""
+    unit = f"  unit={p['unit']}" if p['unit'] else ""
+
+    return (f"  {p['name']}: {_format_allowed(p)}  "
+            f"current={p['current']}  default={p['default']}{unit}{applies}")
 
 def pod_report(t) -> Optional[dict]:
     """The pod's own fields in its `node` document: its identity, the
@@ -198,7 +216,7 @@ def pod_report(t) -> Optional[dict]:
     serial = t.read_serial()
     report = {"serial": serial.hex() if serial and any(serial) else None,
               "firmware": t.read_fw_version() or None,
-              "personality": t.read_personality_name() or None}
+              "personality": whole_name(t) or None}
     report.update(_parameters(t))
     return report
 
@@ -233,7 +251,7 @@ def _no_parameter(t, name: str) -> int:
     or the one that runs is coming up, and the read is worth another try."""
     caps = t.read_capabilities() or []
     if not caps:
-        running = t.read_personality_name()
+        running = whole_name(t)
         print((f"the personality {running} answers no parameters yet, so none named {name}: "
                f"it is coming up\n  - try again\n  - nxs describe" if running else
                f"no personality runs on the NXS Pod, so none named {name}\n  - nxs compose"),
@@ -305,7 +323,13 @@ def _set_personality(t, args) -> int:
         return 1
 
     old = p['current']
-    t.set_param(args.param, value)
+    streamed = pod_status.streams(t)
+    try:
+        t.set_param(args.param, value)
+    except DeviceRefused as e:
+        if not pod_status.said_stopped(t, args, value, streamed, e, _target_flags(args)):
+            raise
+        return 1
     time.sleep(0.3)
     new = t.get_param(args.param)['current']
     print(f"{args.param}: {old} → {new}")
@@ -408,7 +432,7 @@ def cmd_status(t, args):
     state = t.read_vm_state()
     error = t.read_error_code()
     count = t.read_sample_count()
-    name = t.read_personality_name()
+    name = whole_name(t)
     runner_state = t.read_runner_state()
     probe_retries = t.read_probe_retries()
     serial = t.read_serial()
@@ -474,7 +498,7 @@ def _click_fails_its_probe(t, args, verdict: Optional[int]) -> str:
     (`verdict_fact`), under the NXS Pod's name with the Click's personality
     after a fact that does not name it, then the next step."""
     pod = getattr(args, 'pod', None) or f"NXS Pod @ {describe_target(args)}"
-    name = t.read_personality_name()
+    name = whole_name(t)
     what = name.lower() if name else "its personality"
     return _fact_lines(pod, verdict_fact(t, verdict, what, "its socket"), what,
                        "take the Click's node out of the declaration")

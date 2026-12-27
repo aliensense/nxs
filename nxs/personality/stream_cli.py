@@ -8,6 +8,7 @@ from typing import Optional
 
 from nxs.personality.capabilities import configure_stream
 from nxs.personality.client import SupportsCalibration
+from nxs.personality.description_pod import running_click, whole_name
 from nxs.personality.click_facts import (
     effective_scale_fields, is_decodable, parse_sample, sample_width)
 from nxs.term import status_line
@@ -227,11 +228,9 @@ def cmd_stream(t, args):
     """Stream samples over any transport, rendering the decoded `Sample`s from
     iter_samples() the same way whatever the transport."""
     name = _running_name(t)
-    cal_record = _calibration(t)
     personality_name = name or args.personality
     if not personality_name:
-        print("No personality loaded.")
-        return 1
+        return _none_named(t, args)
     sample_size = t.read_sample_size()
     every_nth = configure_stream(t, args.hz)
     fields, local_fields = _stream_fields(t, name, args, sample_size)
@@ -242,19 +241,38 @@ def cmd_stream(t, args):
         return refused
     human = args.units != 'si' and not as_json
     _print_header(personality_name, fields, sample_size, every_nth, args, as_json, human)
+    valued = as_json or not (args.raw or args.quiet)
+    # Only the decode of this host's own reads the record here: the client's stream reads its own.
+    cal_record = _calibration(t) if local_fields and valued else None
     rows = _Rows(t, args, fields, local_fields, cal_record, name, human, as_json)
-    _read(t, args, every_nth, rows)
+    _read(t, args, every_nth, rows, valued)
 
     return rows.end(personality_name)
 
 
+def _none_named(t, args) -> int:
+    """The refusal of a view that knows no personality's name, exit 1. A pod
+    that runs none says so. The I²C map names a stored image alone, and no
+    read serves the checksum of an image loaded into RAM, so one whose name
+    this host keeps no record of is named by the caller with `-p`."""
+    from nxs.personality.pod_cli import _target_flags
+    from nxs.personality.status import RAM_IMAGE, running_personality
+
+    if running_personality(t) != RAM_IMAGE:
+        print("No personality loaded.")
+        return 1
+    print(f"the NXS Pod runs {RAM_IMAGE} whose name this host keeps no record of\n"
+          f"  - nxs {_target_flags(args)} run view -p <personality>", file=sys.stderr)
+    return 1
+
+
 def _running_name(t) -> str:
-    """The personality the device names. read_personality_name's first
+    """The personality the device names. The name's first
     GetDriverInfo transfer can drop on a fresh link; retry so a flaky
     round-trip doesn't refuse a running device."""
     name = ""
     for attempt in range(3):
-        name = t.read_personality_name()
+        name = whole_name(t)
         if name:
             break
         if attempt < 2:
@@ -263,13 +281,9 @@ def _running_name(t) -> str:
 
 
 def _calibration(t):
-    """The device's calibration record, None where it serves none or the read fails."""
-    if not isinstance(t, SupportsCalibration):
-        return None
-    try:
-        return t.read_calibration()
-    except (RuntimeError, OSError, TimeoutError):
-        return None
+    """The device's calibration record, None where it serves none. A read that fails ends the view: values
+    without their calibration would look like any other."""
+    return t.read_calibration() if isinstance(t, SupportsCalibration) else None
 
 
 def _stream_fields(t, name: str, args, sample_size: int):
@@ -278,7 +292,7 @@ def _stream_fields(t, name: str, args, sample_size: int):
     device serves none. A field type this nxs cannot decode streams raw
     bytes, and a size the descriptors do not fit is warned."""
     device_fields = t.read_outputs()
-    local_fields = [] if device_fields else (_get_output_fields(name, t) if name
+    local_fields = [] if device_fields else (_get_output_fields(t) if name
                                              else _get_output_fields_by_name(args.personality))
     fields = device_fields or local_fields
     if fields and not is_decodable(fields):
@@ -347,15 +361,16 @@ def _print_header(personality_name: str, fields, sample_size: int, every_nth: in
               f"every_nth={every_nth}, ctrl-C to stop)\n")
 
 
-def _read(t, args, every_nth: int, rows: _Rows) -> None:
-    """Each sample of the stream handed to `rows` until it took its count or
+def _read(t, args, every_nth: int, rows: _Rows, valued: bool) -> None:
+    """Each sample of the stream handed to `rows`, with its calibration where
+    `rows` shows its values (`valued`), until it took its count or
     ctrl-C, the stream stopped after. A finite read gets a silence deadline:
     without one a muted sensor holds the loop until an outer timeout kills
     the process, skipping the `finally`."""
     silence = STREAM_SILENCE_S if args.count is not None else None
     try:
         t.start_stream(every_nth)
-        for s in t.iter_samples(timeout=1.0, max_silence_s=silence):
+        for s in t.iter_samples(timeout=1.0, calibrated=valued, max_silence_s=silence):
             if rows.take(s):
                 break
     except KeyboardInterrupt:
@@ -460,11 +475,11 @@ def warn_parameters_unread(error: Exception) -> None:
           f"decode with compiled defaults, which would print plausible "
           f"but wrong values", file=sys.stderr)
 
-def _get_output_fields(personality_name, t):
+def _get_output_fields(t):
     """Get output field descriptors by compiling the click personality
-    locally, with the device's current parameter values so scales match
-    its configuration."""
-    cls = _click_class(personality_name)
+    the device runs locally, with the device's current parameter values so
+    scales match its configuration."""
+    cls = _click_class(running_click(t) or "")
     if cls is None:
         return []
 

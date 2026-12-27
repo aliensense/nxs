@@ -72,14 +72,14 @@ class CaptureMode:
     #: YUV 4:2:2 stream. None where they are the depth, a RAW stream's.
     pixel_bits: Optional[int] = None
 
-    def csi_pix_clk_hz(self, lanes: int) -> Optional[int]:
+    def csi_pix_clk_hz(self, lanes: int, rate_mbps: Optional[int] = None) -> Optional[int]:
         """The pixel clock of the CSI stream itself: the lanes' bits per
-        second over the bits one pixel takes on the wire. A receiver that
-        sees the sensor's lanes times them with it; None without the link
-        rate."""
-        if self.rate_mbps is None:
+        second over the bits one pixel takes on the wire, at `rate_mbps` a
+        lane, the sensor's own link rate by default. None without a rate."""
+        rate = rate_mbps or self.rate_mbps
+        if rate is None:
             return None
-        return int(round(self.rate_mbps * 1_000_000 * int(lanes) / (self.pixel_bits or self.bit_depth)))
+        return int(round(rate * 1_000_000 * int(lanes) / (self.pixel_bits or self.bit_depth)))
 
     @property
     def key(self) -> tuple:
@@ -174,8 +174,9 @@ class HostRows:
     None where the host states no such row) and the Bayer phases its frame session serves a colour link
     in (`<connector>_phases`, each its index in `PIXEL_PHASES`, empty where the host states no such row),
     the floor and the ceiling of the frame width and height it captures (`<connector>_width`,
-    `<connector>_height`, each empty where the owner states no such row) and the node a line names
-    the rows by, `host` on a host."""
+    `<connector>_height`, each empty where the owner states no such row), the auto-exposure loops its
+    frame library runs at once (`<connector>_exposure_loops`, None where the host states no such row)
+    and the node a line names the rows by, `host` on a host."""
 
     connector: str
     formats: Optional[int] = None
@@ -185,13 +186,15 @@ class HostRows:
     phases: Tuple[int, ...] = ()
     widths: Tuple[int, ...] = ()
     heights: Tuple[int, ...] = ()
+    exposure_loops: Optional[int] = None
     owner: str = "host"
 
     @classmethod
     def of(cls, view) -> "HostRows":
         """The owner's rows of the root's connector, as the root `view` (`roots.RootView`) composes them:
         the formats row's value, the sizes and data type rows' values, the table formats row's
-        value and the phases row's values, read as the timing laws read its frame gap row."""
+        value, the phases row's values and the exposure loops row's value, read as the timing laws
+        read its frame gap row."""
         owner, connector = view.node(view.root.owner), view.root.port
         stated = {row.name: row for row in owner.description.rows}
 
@@ -204,7 +207,7 @@ class HostRows:
         return cls(connector, value(f"{connector}_formats"), values(f"{connector}_isp_sizes"),
                    values(f"{connector}_data_type"), value(f"{connector}_table_formats"),
                    values(f"{connector}_phases"), values(f"{connector}_width")[:2],
-                   values(f"{connector}_height")[:2])
+                   values(f"{connector}_height")[:2], value(f"{connector}_exposure_loops"))
 
     @classmethod
     def declared(cls, declaration) -> "HostRows":
@@ -250,6 +253,21 @@ def refuse_capture(rows: HostRows, links: Sequence[Judged], table: Callable[[], 
     _refuse_frames(rows, links)
     _refuse_formats(rows, links, table)
     _refuse_isp_sizes(rows, links, table)
+
+
+def refuse_loops(rows: HostRows, links: Sequence[str], ways: Sequence[str]) -> None:
+    """Refuse the camera links `links` whose capture records leave the host's auto exposure running, where
+    the host's `<connector>_exposure_loops` row runs fewer loops at once, naming both numbers, with the ways
+    out `ways`. A host that states no such row runs a loop on every link.
+
+    Raises:
+        InfeasibleConfig: The fact, with the links, the loops they run and the row's value.
+    """
+    if rows.exposure_loops is None or len(links) <= rows.exposure_loops:
+        return
+    raise InfeasibleConfig(
+        f"{rows.connector}: auto exposure runs on links {' and '.join(links)}, {len(links)} loops, and "
+        f"{rows.owner}.{rows.connector}_exposure_loops is {rows.exposure_loops}", alternatives=list(ways))
 
 
 def _refuse_table_formats(rows: HostRows, links: Sequence[Judged], table: Callable[[], Sequence[CaptureMode]]) -> None:

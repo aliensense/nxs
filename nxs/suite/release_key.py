@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Aliensense.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A declaration's release, its first key `nxs`: the release's major and minor numbers as text, `nxs: "1.3"`.
+"""A declaration's release, its first key `nxs`: the release's major and minor numbers as text, `nxs: "1.4"`.
 The one parse reads it (`nodes.parse_graph`) against the tool's release (`nxs.version.RELEASE`). A file of
 the tool's major is read, a later minor among them, as the growth rule reads every document. A file with no
 key, or of a release before the first that states one, draws no topic, and `nxs generate --draw` draws it.

@@ -1,7 +1,7 @@
 # NXS Pod with a Click: an NXS Pod with an FXOS8700 Click on link A of the NXS Hub on CAM1, no camera.
 # Install: the NXS Hub on CAM1; the NXS Pod on link A, the FXOS8700 Click on its mikroBUS socket.
 # Guide: Getting started with the NXS Pod.
-nxs: "1.3"
+nxs: "1.4"
 nodes:
   host:
     type: jetson

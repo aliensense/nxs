@@ -23,14 +23,17 @@ says which form reads no root, so the tool runs it itself."""
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 from nxs import blocks, describe_settled, generations, holder, store
 from nxs.actions import address as addresses
+from nxs.actions import silence
 from nxs.actions.address import Address
 from nxs.actions.session import Session
 from nxs.describe import document, findings, render
+from nxs.finding import as_data
 from nxs.suite import schema
 
 #: The statuses: no finding, and a finding that stands.
@@ -52,8 +55,11 @@ def describe(session: Session, args: argparse.Namespace) -> int:
     generation = generations.current()
     target = getattr(args, "target", None)
     if target is None:
-        return _say(session, document.rig(generation, _reads(session), session.resident,
-                                          getattr(args, "config", None) or default_config_path()),
+        reads = _reads(session)
+        silent = _silent(session, generation, reads)
+        return _say(session, document.rig(generation, _unread(reads, silent), session.resident,
+                                          getattr(args, "config", None) or default_config_path(),
+                                          {name: _live(session, name) for name in reads}, silent),
                     describe_settled.lines(generation))
 
     return _target(session, args, generation, target)
@@ -66,14 +72,37 @@ def _target(session: Session, args: argparse.Namespace, generation: Optional[gen
     page = _host_page(generation, target, found)
     if found is None:
         return _unfound(session, generation, target, page)
-    if found.node is not None and not session.resident and _is_pod(generation, found.node):
-        return _own_report(session, args, generation, found)
     reads = _reads(session)
+    silent = _silent(session, generation, {name: read for name, read in reads.items() if name == found.root})
+    reads = _unread(reads, silent)
     if found.node is None:
-        return _say(session, document.root(generation, found.root, reads[found.root], session.resident),
+        return _say(session, document.root(generation, found.root, reads[found.root], session.resident,
+                                           live=_live(session, found.root), silent=silent.get(found.root)),
                     describe_settled.lines(generation))
+    if not silent and not session.resident and _is_pod(generation, found.node):
+        return _own_report(session, args, generation, found)
 
-    return _node(session, generation, found, reads, page)
+    return _node(session, generation, found, reads, page, silent.get(found.root))
+
+
+def _silent(session: Session, generation: Optional[generations.Generation],
+            reads: Mapping[str, holder.RootRead]) -> Dict[str, silence.Silence]:
+    """The silence of each root of `reads` one of whose blocks does not answer (`silence.seen`), by root. It is asked
+    before anything behind that block is read."""
+    asked = {name: silence.seen(session.holder, generation, read) for name, read in reads.items()}
+
+    return {name: said for name, said in asked.items() if said is not None}
+
+
+def _unread(reads: Dict[str, holder.RootRead], silent: Mapping[str, silence.Silence]) -> Dict[str, holder.RootRead]:
+    """`reads` with no value of a root that is `silent`: each one stored is of a moment when its blocks answered."""
+    return {name: dataclasses.replace(read, values={}) if name in silent else read for name, read in reads.items()}
+
+
+def _live(session: Session, root: str) -> Any:
+    """The composed root of the live image the session's holder runs for `root` (`Holder.live`), None where it
+    runs the one its generation handed it or holds none."""
+    return session.holder.live(root) if session.holder is not None else None
 
 
 def _unfound(session: Session, generation: Optional[generations.Generation], target: str, page) -> int:
@@ -84,7 +113,7 @@ def _unfound(session: Session, generation: Optional[generations.Generation], tar
         if session.json:
             session.say(json.dumps(page[1], indent=2))
         return DONE
-    if target in (held := document.subsystems_of(generation)):
+    if target in (held := _subsystems(generation)):
         return _box(session, target, held[target])
     if (earlier := _earlier_names(generation, target)) is not None:
         session.say(earlier)
@@ -94,9 +123,14 @@ def _unfound(session: Session, generation: Optional[generations.Generation], tar
 
 
 def _node(session: Session, generation: Optional[generations.Generation], found: Address,
-          reads: Dict[str, holder.RootRead], page) -> int:
-    """The node `found` names as its document, under the host page where it is the host node."""
-    doc = document.node(generation, found, reads.get(found.root) if found.root else None, session.resident)
+          reads: Dict[str, holder.RootRead], page, silent: Optional[silence.Silence] = None) -> int:
+    """The node `found` names as its document, under the host page where it is the host node. Its block's sets are
+    judged on the live image the holder runs, where it runs one (`Holder.live`), as a set is. The finding of its
+    root's `silent` block is its one finding, whatever the node: none behind that block can be judged."""
+    live = _live(session, found.root)
+    doc = document.node(generation, found, reads.get(found.root) if found.root else None, session.resident, live)
+    if silent is not None:
+        doc["findings"] = as_data([silent.finding])
     if page is not None:
         _say_page(session, page[0])
         doc = {**page[1], **doc}
@@ -108,6 +142,8 @@ def _node(session: Session, generation: Optional[generations.Generation], found:
         session.say(f"  program {program['name']}: {program['brief']}")
     for line in doc.get("lines", ()):
         session.say(f"{found.node}: {line}")
+    if silent is not None:
+        session.say(silent.finding)
 
     return FOUND if doc.get("findings") else DONE
 
@@ -122,13 +158,13 @@ def _placed(generation: generations.Generation, node: str) -> Any:
 def _host_page(generation: Optional[generations.Generation], target: str,
                found: Optional[Address]) -> Optional[tuple]:
     """The host page of the block that claims this machine (`HostBlock.page`), its rows and its document,
-    where `target` names the host: `host`, or the host node of `generation`'s declaration. None for any other
-    target."""
+    where `target` names the host: `host`, or the host node of `generation`'s declaration, which stands in the root of
+    a camera port where the rig has one. None for any other target."""
     from nxs.host.block import HOST_NODE
 
     if found is not None:
         host = schema.load(str(generation.declaration_file())).graph.host()
-        named = found.root is None and host is not None and found.node == host.name
+        named = host is not None and found.node == host.name
     else:
         named = target == HOST_NODE
     claimed = blocks.claiming() if named else None
@@ -165,14 +201,19 @@ def alone(args: argparse.Namespace) -> bool:
 
 def _generations(session: Session) -> int:
     """`--generations`: each kept generation as its document or its lines (`render.generations`). A current
-    generation an earlier release recorded is named with `nxs compose`, 1."""
+    generation an earlier release recorded is named with `nxs compose`, 1. Generations the tool does not read are
+    named in place of none (`generations.left_behind`)."""
     import sys
 
     if (earlier := generations.earlier()) is not None:
         print(f"nxs: {earlier}", file=sys.stderr)
         return FOUND
     doc = document.generations()
-    for line in [json.dumps(doc, indent=2)] if session.json else render.generations(doc):
+    if session.json:
+        said = [json.dumps(doc, indent=2)]
+    else:
+        said = [behind] if (behind := generations.left_behind()) is not None else render.generations(doc)
+    for line in said:
         session.say(line)
 
     return DONE
@@ -304,15 +345,29 @@ def _found(generation: Optional[generations.Generation], target: str) -> Optiona
         return None
 
 
+def _subsystems(generation: Optional[generations.Generation]) -> Dict[str, Dict[str, Any]]:
+    """Each subsystem line of `generation`'s declaration (`document.subsystems_of`), none for a declaration file
+    that does not read, whose line `describe.findings.unread` states."""
+    try:
+        return document.subsystems_of(generation)
+    except schema.DeclarationError:
+        return {}
+
+
 def _earlier_names(generation: Optional[generations.Generation], target: str) -> Optional[str]:
-    """The line of `generation` an earlier release recorded (`describe.findings.unread`) where `target` names one
-    of its roots or of its declaration's nodes, which this release does not read; None otherwise."""
+    """The line of `generation` this host does not read (`describe.findings.unread`) where `target` names one of
+    its roots or of its declaration's nodes, and for every target where that declaration's file does not read
+    or holds no mapping of nodes, since no name of it then tells its nodes apart; None otherwise."""
     earlier = findings.unread(generation)
     if earlier is None:
         return None
-    nodes = (schema.read_declaration(str(generation.declaration_file())) or {}).get("nodes") or {}
+    try:
+        document = schema.read_declaration(str(generation.declaration_file()))
+    except schema.DeclarationError:
+        return earlier
+    nodes = document.get("nodes") if isinstance(document, dict) else None
 
-    return earlier if target in generation.roots() or target in nodes else None
+    return earlier if not isinstance(nodes, dict) or target in generation.roots() or target in nodes else None
 
 
 def _reads(session: Session) -> Dict[str, holder.RootRead]:
@@ -327,14 +382,15 @@ def _reads(session: Session) -> Dict[str, holder.RootRead]:
 
 def _say(session: Session, doc: Dict[str, Any], settled: Optional[Dict[str, str]] = None) -> int:
     """`doc` as JSON or as its lines with each root's `settled` line: 1 where a finding stands in it or in
-    one of its roots."""
+    one of its roots, and where it is the page of a root whose bring-up stopped for good (`ended`)."""
     if session.json:
         session.say(json.dumps(doc, indent=2))
     else:
         for line in render.lines(doc, settled):
             session.say(line)
 
-    found = doc["findings"] or any(root["findings"] for root in (doc.get("roots") or {}).values())
+    found = (doc["findings"] or any(root["findings"] for root in (doc.get("roots") or {}).values()) or
+             ("ended" in doc and "bringing_up" not in doc))
 
     return FOUND if found else DONE
 

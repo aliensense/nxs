@@ -12,7 +12,8 @@ say theirs in its line, the farthest one's before the state and the others
 after it, from the far end in, and a parked resource's state holds what a
 riding block notes of it (`PARKED`). A block with no report is printed by its
 name, its type, its state and its values. The chip sections a block reports
-(`SECTIONS`) follow the resources."""
+(`SECTIONS`) follow the resources, then each CSI output a node's graph row
+states, with its lanes and lane rate."""
 
 from __future__ import annotations
 
@@ -40,7 +41,8 @@ def lines(doc: Mapping[str, Any], settled: Optional[Mapping[str, str]] = None) -
         return _bringing_up(root, doc["bringing_up"])
     owned = [f"{root}: owned by {doc['owner']}: read-only"] if doc.get("here") is False else []
 
-    return owned + _nodes(root, doc) + _sections(root, doc) + ([said[root]] if root in said else []) + _ends(root, doc)
+    return (owned + _nodes(root, doc) + _sections(root, doc) + _outputs(root, doc)
+            + ([said[root]] if root in said else []) + _ends(root, doc))
 
 
 def _bringing_up(root: str, bringing_up: Mapping[str, Any]) -> List[str]:
@@ -100,6 +102,16 @@ def _sections(root: str, doc: Mapping[str, Any]) -> List[str]:
             for line in (f"{root}: {held['title']}", *(f"  {name} {text}" for name, text in held["rows"]))]
 
 
+def _outputs(root: str, doc: Mapping[str, Any]) -> List[str]:
+    """Each CSI output a node's graph row states (`csi_outputs`), one line each: `cam0: receiver csi.csi 2 lanes at
+    2400 Mbps`, a field compose knows none of as unknown."""
+    from nxs.records.graph_ports import settled
+
+    return [f"{root}: {name} {port} {settled(held['lanes'], held['rate_mbps'])}"
+            for name, entry in (doc.get("nodes") or {}).items()
+            for port, held in (entry.get("csi_outputs") or {}).items()]
+
+
 def _ends(root: str, doc: Mapping[str, Any]) -> List[str]:
     """What ends the root's text: a reboot it waits for, its stopped
     bring-up with the refusal's next steps, then each finding."""
@@ -113,8 +125,8 @@ def _ends(root: str, doc: Mapping[str, Any]) -> List[str]:
 
 def _rig(doc: Mapping[str, Any], settled: Mapping[str, str]) -> List[str]:
     """The rig: its verdict, each finding marked and headed by its place where it names one, then each root's
-    lines, then the lines of each node no root reaches by its name, as a root's node that rides no resource
-    says them, then the Cyphal devices."""
+    lines, then the lines of each pod node its block reads now by its name, as a root's node that rides no
+    resource says them, then the Cyphal devices."""
     findings = doc.get("findings") or ()
     out = [f"declaration: OUT OF TUNE ({len(findings)} finding(s))" if findings else "declaration: IN TUNE"]
     for finding in findings:

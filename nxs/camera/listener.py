@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Mapping, Tuple
 
 from nxs import consumers, generations, store
+from nxs.finding import LockRefused
 
 #: The store's directory of the frames sockets and their locks.
 FRAMES_DIR = "frames"
@@ -73,7 +74,7 @@ def bind(name: str, output: str, program: str) -> Listener:
     try:
         lock = store.take(f"{where}.lock", f"{program} (pid {os.getpid()})")
     except store.Held as held:
-        raise OSError(errno.EBUSY, f"{name}/{output}: {held.holder} serves the link already\n"
+        raise OSError(errno.EBUSY, f"{name}/{output}: {held.holder or store.NO_LINE} serves the link already\n"
                                    f"  - attach to it, or end it first") from None
     listening = socket.socket(socket.AF_UNIX, KIND)
     try:
@@ -93,11 +94,15 @@ def serve(name: str, output: str, program: str, command: Callable[[int], List[st
           popen: Callable[..., Any] = subprocess.Popen) -> int:
     """The program a start runs on the output's listener: `command` gives its line for the listener's
     descriptor, and it runs with the listener and the holder's descriptor (`holder`). Its exit status, after
-    the listener closed; 1, said under `subject`, where another start serves the output."""
+    the listener closed; 1, said under `subject`, where another start serves the output or the store refuses the
+    output's lock, the lock's fact and its repair."""
     try:
         held = bind(name, output, program)
     except OSError as refused:
         print(f"{subject}: {refused}", file=sys.stderr)
+        return 1
+    except LockRefused as refused:
+        print(f"{subject}: {refused.text}", file=sys.stderr)
         return 1
     try:
         return waited(popen(command(held.fileno()), pass_fds=(held.fileno(), *holder(os.environ))))
@@ -112,7 +117,8 @@ def owned(port: str, link: str) -> bool:
     if generation is None or port not in generation.roots():
         return False
 
-    return any(consumers.row_of(row).claim == f"{port}-{link}" for row in generation.root(port).consumers)
+    return any(consumers.row_of(row).claim == consumers.link_claim(port, link)
+               for row in generation.root(port).consumers)
 
 
 def holder(environ: Mapping[str, str]) -> Tuple[int, ...]:

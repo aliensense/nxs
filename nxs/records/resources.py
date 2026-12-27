@@ -16,7 +16,7 @@ import struct
 from typing import List, Optional, Sequence
 
 from nxs._generated_constants import NxsDriverImage, NxsMap
-from nxs.records.fields import RecordError, _row_name, _u
+from nxs.records.fields import RecordError, _check_graph_count, _field_name, _row_name, _u
 
 GRAPH_RESOURCES = NxsDriverImage.TrailerRecord.GRAPH_RESOURCES
 NONE = NxsMap.GRAPH_NONE
@@ -44,9 +44,7 @@ class Resource:
 def encode_resources(resources: Sequence[Resource], what: str = "graph") -> bytes:
     """The GRAPH_RESOURCES payload, `GRAPH_RESOURCES_MAX` rows at most, each
     name once."""
-    if len(resources) > NxsMap.GRAPH_RESOURCES_MAX:
-        raise RecordError(f"{what}: {len(resources)} resources, a graph carries "
-                          f"{NxsMap.GRAPH_RESOURCES_MAX} at most")
+    _check_graph_count(len(resources), NxsMap.GRAPH_RESOURCES_MAX, "resources", what)
     names = [str(r.name) for r in resources]
     if len(set(names)) != len(names):
         raise RecordError(f"{what}: a resource is named once")
@@ -71,11 +69,7 @@ def decode_resources(payload: bytes) -> List[Resource]:
         index, block, required, ready, name = _RESOURCE.unpack_from(payload, pos)
         if index != pos // _RESOURCE.size or required > 1:
             raise RecordError(f"GRAPH_RESOURCES row {pos // _RESOURCE.size} is not its own")
-        try:
-            text = name.rstrip(b"\0").decode("ascii")
-        except UnicodeDecodeError:
-            raise RecordError("GRAPH_RESOURCES name carries a byte past ASCII") from None
-        out.append(Resource(block=block, name=text, required=bool(required),
+        out.append(Resource(block=block, name=_field_name(name, "GRAPH_RESOURCES name"), required=bool(required),
                             ready=None if ready == NONE else ready))
     return out
 

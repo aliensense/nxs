@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 import yaml
+from nxs.store import load_yaml
 
 from nxs import discovery
 from nxs._generated_constants import NxsDriverImage
@@ -62,7 +63,7 @@ def _of_kind(entry, kind: str) -> bool:
     if entry.name.startswith("_") or not py.is_file() or not yaml_path.is_file():
         return False
     try:
-        doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        doc = load_yaml(yaml_path.read_text(encoding="utf-8")) or {}
         return discovery.kind_of(doc, str(yaml_path)) == kind
     except (OSError, yaml.YAMLError, ValueError):
         return False

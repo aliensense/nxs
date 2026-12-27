@@ -268,20 +268,16 @@ def undeclared_overlays(current: List[str], port: str,
 
 
 def label_overlay_order(current: List[str], port: str, names: List[str], boot_dir: Path,
-                        companions: Optional[Dict[str, str]] = None,
-                        declared: Optional[Collection[str]] = None) -> List[str]:
+                        companions: Optional[Dict[str, str]] = None) -> List[str]:
     """The boot label's OVERLAYS with this port's overlays replaced in place by
-    the newly compiled ones under ``boot_dir``, the overlays of a port outside
-    ``declared`` left out (`undeclared_overlays`), a retired companion left
-    out, and everything else kept in order. ``companions`` fills in the
-    package's."""
+    the newly compiled ones under ``boot_dir``, a retired companion left out,
+    and everything else kept in order. ``companions`` fills in the package's."""
     fresh = {n: str(boot_dir / n) for n in names}
-    undeclared = undeclared_overlays(current, port, declared)
     out: List[str] = []
     slot = None
     for entry in current:
         name = Path(entry).name
-        if entry in undeclared or name.endswith(RETIRED_OVERLAY_SUFFIX):
+        if name.endswith(RETIRED_OVERLAY_SUFFIX):
             continue
         if f"-{port}-" not in name:
             out.append(entry)
@@ -310,8 +306,6 @@ BOOT_DTB_DIR, BASE_DTB_DIR = "/boot/dtb", "/boot"
 BACKUP_SUFFIX = ".bak-nxs"
 #: What the last line of an installed change asks.
 REBOOT_TO_APPLY = "reboot to apply: sudo reboot"
-#: The suffix of a port's overlay source among its boot files, and of the overlay the loader installs.
-SOURCE_SUFFIX, DTBO_SUFFIX = ".dts", ".dtbo"
 
 
 def loader(package: HostPackage) -> "Extlinux":
@@ -333,7 +327,7 @@ class Extlinux:
         ports beside it, each port's in place of its own under the generated label, for the declared ports
         `declared` (None for every port the label names)."""
         text = self._text()
-        dtbos = _compiled(files)
+        dtbos = host_boot.compiled_overlays(files, BOOT_DTBO_DIR)
         current = carried_overlays(text, GENERATED_LABEL)
         order = self._order(current, dtbos, port, declared)
         kept = [entry for entry in order if entry in dtbos or self._stands(entry)]
@@ -346,7 +340,7 @@ class Extlinux:
             dropped = tuple(_dropped(current, port, declared))
             lines = (*dropped, *_installed(changed, dtbos),
                      *self._label_lines(text, [entry for entry in order if entry not in kept], fdt, carried))
-            changed.update(self._backup(text))
+            changed = {**self._backup(text), **changed}
         elif changed:
             lines = tuple(_installed(changed, dtbos))
         act = Act(name=f"{self._package.name}-boot-{port}", files=changed, modes={}, commands=())
@@ -354,13 +348,14 @@ class Extlinux:
         return host_boot.Change(act=act, wanted=wanted, installed=installed, lines=lines, dropped=dropped)
 
     def _order(self, current: List[str], dtbos: Mapping[str, bytes], port: str, declared) -> List[str]:
-        """The label's overlays `current` with each port's overlays of `dtbos` in place of its own: an overlay
-        names its port, else it is `port`'s."""
+        """The label's overlays `current` without those of a port outside `declared` (`undeclared_overlays`), and
+        with each port's overlays of `dtbos` in place of its own: an overlay names its port, else it is `port`'s."""
         ported = {path: overlay_port(path) or port for path in dtbos}
-        order = current
+        undeclared = undeclared_overlays(current, port, declared)
+        order = [entry for entry in current if entry not in undeclared]
         for each in sorted(set(ported.values())):
             order = label_overlay_order(order, each, [Path(path).name for path, at in ported.items() if at == each],
-                                        Path(BOOT_DTBO_DIR), self._companions(), declared)
+                                        Path(BOOT_DTBO_DIR), self._companions())
         return order
 
     def entry(self, fdt: Optional[str]) -> host_boot.Change:
@@ -380,7 +375,7 @@ class Extlinux:
         changed = {path: data for path, data in wanted.items() if installed[path] != data}
         missing = [entry for entry in current if entry not in kept]
         lines = self._entry_lines(text, missing, bool(changed), bare, named, carried)
-        changed.update(self._backup(text) if changed else {})
+        changed = {**self._backup(text), **changed} if changed else {}
         act = Act(name=f"{self._package.name}-boot", files=changed, modes={}, commands=())
 
         return host_boot.Change(act=act, wanted=wanted, installed=installed, lines=lines)
@@ -450,13 +445,15 @@ class Extlinux:
 
     def _refuse_bare_boot(self, text: str, own: Optional[str]) -> None:
         """Refuse where the generated label, the DEFAULT, booted with every file it names standing and the
-        machine holds no camera bus: what `fdtoverlay` says of its first overlay on its FDT, and `--fdt`."""
+        machine holds no camera bus: what `fdtoverlay` says of its first overlay on its FDT, and `--fdt`. A
+        label written since the boot began has not booted (`roles.waits`), whatever the marker names."""
         from nxs.finding import InfeasibleConfig
+        from nxs.host import roles
 
         overlays = label_overlays(text, GENERATED_LABEL)
         if (default_label(text) != GENERATED_LABEL or self._booted_label() != GENERATED_LABEL
                 or not self._stands(own) or not all(self._stands(entry) for entry in overlays)
-                or not self._package.boots_no_camera_bus()):
+                or not self._package.boots_no_camera_bus() or roles.waits(self._package, EXTLINUX)):
             return
         said = fdtoverlay_result(str(self._package.on_machine(own)),
                                  str(self._package.on_machine(overlays[0]))) if overlays else None
@@ -529,15 +526,10 @@ class Extlinux:
         return lines + [f"boot label {GENERATED_LABEL} (DEFAULT) written; {REBOOT_TO_APPLY}{kept}"]
 
     def _backup(self, text: str) -> Dict[str, bytes]:
-        """The original extlinux.conf kept beside it, once."""
+        """The original extlinux.conf kept beside it, once: the first of its act's files. An act stopped
+        after the new file and before it would leave the next change the tool's own file to keep."""
         backup = EXTLINUX + BACKUP_SUFFIX
         return {backup: text.encode()} if text and not self._stands(backup) else {}
-
-
-def _compiled(files: Mapping[str, bytes]) -> Dict[str, bytes]:
-    """Each overlay source of `files` compiled, by the machine's path it installs at in the boot directory."""
-    return {f"{BOOT_DTBO_DIR}/{Path(name).stem}{DTBO_SUFFIX}": host_boot.compiled(name, source)
-            for name, source in files.items() if name.endswith(SOURCE_SUFFIX)}
 
 
 def _installed(changed: Mapping[str, bytes], dtbos: Mapping[str, bytes]) -> List[str]:

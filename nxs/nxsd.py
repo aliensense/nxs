@@ -14,11 +14,13 @@ compose activates hands the resident the roots it added. Each action
 but `describe` holds the holder's action lock for its whole run
 (`Holder.acting`), so two actions on a root never interleave, and a
 describe reads the roots during another command's bring-up. What an
-action's own runs change, as an NXS Pod's flash or upload, goes to its
-client as well as to the journal (`Holder.relaying`). It runs as the
-operator, in the foreground, in one mode, and exits with the status of its
-stop, 0 for SIGTERM. A socket file a dead nxsd left is removed before the
-bind, under the holder's lock, and nxsd removes its own when it ends."""
+action's own runs change, as an NXS Pod's flash or upload, and what the
+programs of a root's owner say there, as the rate a delivery check
+verified, go to its client as well as to the journal (`Holder.relaying`).
+It runs as the operator, in the foreground, in one mode, and exits with the
+status of its stop, 0 for SIGTERM. A socket file a dead nxsd left is removed
+before the bind, under the holder's lock, and nxsd removes its own when it
+ends."""
 
 from __future__ import annotations
 
@@ -131,10 +133,17 @@ def _load(held: Holder) -> None:
     """Load the current generation: each root that runs here is opened on the image it wants, and its machine
     brings up each one not up on it once the resident steps it. Nothing where none is current. A generation
     whose declaration this release refuses, as one from before NXS 1.3.0 that an update leaves current, is
-    said in the refusal's line and holds no root, so nxsd serves the compose that records the next one."""
+    said in the refusal's line and holds no root, so nxsd serves the compose that records the next one. A
+    generation at home that is loaded while the shared store's root keeps some is said first
+    (`generations.passed_over`). A start
+    in the boot a compose stopped for names the generation that waited for it current first
+    (`generations.settle_at_start`)."""
+    generations.settle_at_start(lambda line: _say(f"nxsd: {line}"), holding=True)
+    if (passed := generations.passed_over("nxsd")) is not None:
+        _say(passed)
     current = generations.current()
     if current is None:
-        _say("nxsd: no generation is current: nxs compose records one")
+        _say(generations.left_behind("nxsd") or "nxsd: no generation is current: nxs compose records one")
         return
     try:
         held.load(current)

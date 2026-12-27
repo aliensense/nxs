@@ -1,6 +1,6 @@
 # The Jetson rig's declaration (a p3767 Orin Nano on JetPack 7.2.1): an NXS Hub on cam0 with an
 # NXS Pod and an IMX900 head on each link. A compose of it on a booted board changes no boot.
-nxs: "1.3"
+nxs: "1.4"
 nodes:
   host:
     type: jetson

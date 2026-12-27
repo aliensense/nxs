@@ -21,20 +21,25 @@ import contextlib
 import errno
 import zlib
 from pathlib import PurePosixPath
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional, Tuple
 
 from nxs import description, discovery
+from nxs._generated_constants import NxsMap
 from nxs.personality import transports
 from nxs.blocks import Frozen
 from nxs.personality.client import DeviceRefused, save_removing_first, store_sockets
 from nxs.personality._libnxs_cyphal import DEFAULT_BAUD, DEFAULT_CAN_MTU, HOST_NODE_ID
 from nxs.consumers import Consumer
 from nxs.image import MODEL_NAMES
-from nxs.personality.converge import Cameras, converge_pod
+from nxs.personality.converge import converge_pod
+from nxs.personality.description_pod import whole_name
 from nxs.image_program import load
 from nxs.personality.records_model import Model
+from nxs.personality.served_name import TypeUnread, names_personality, running_entry, stored
 from nxs.personality.state import SuiteState
 from nxs.personality.status import PodStatus, collect_status
+from nxs.records.fields import RecordError
+from nxs.records.identity import own_identity
 from nxs.suite import default_state_path
 from nxs.suite import write
 from nxs.suite.schema import LinkSpec, PodSpec, SuiteConfig
@@ -49,19 +54,21 @@ TIME_PUSH, TIME_ROW = "nxs-time-push", "time"
 BESIDE_NODE_ID = HOST_NODE_ID - 1
 
 
-def converge_device(pod: PodSpec, view, say: Callable[[str], None], dry: bool, cameras: Cameras,
-                    seen: Optional[Dict[str, str]] = None) -> int:
-    """The device `pod`, a declared NXS Pod or NXS Module no root reaches, brought to the generation
-    `view` shows of it over its first route that answers (`converge_pod`), its report said through
-    `say` as the pods step prints it, and the state file it records in saved. `cameras` answers the cam
-    personalities this host holds, and `seen` the serial each earlier device of the run answered with, by
-    serial. 0, or -EIO where the device failed."""
+def converge_device(pod: PodSpec, view, say: Callable[[str], None], dry: bool,
+                    seen: Optional[Dict[str, str]] = None, scheduled: bool = False,
+                    within: Callable[[], ContextManager[None]] = contextlib.nullcontext) -> int:
+    """The device `pod`, a declared NXS Pod or NXS Module, brought to the generation `view` shows of it
+    over its first route that answers (`converge_pod`), its report said through `say` as the pods step
+    prints it, and the state file it records in saved. `seen` holds the serial each earlier device of the
+    run answered with, by serial. A device a root's schedule flashes is `scheduled`: a build that drifted
+    from its pin is refused, and never flashed a second time. Its transfers alone run inside `within()`, the
+    hold of the port's bus it stands on. 0, or -EIO where the device failed."""
     kept = sorted(path for name, path in view.files.items() if PurePosixPath(name).parts[0] == FIRMWARE)
     state = SuiteState.load(default_state_path())
     report = converge_pod(pod, state, dry_run=dry, opener=transports.open_client,
                           firmware_dir=str(kept[0].parent) if kept else "", personalities_dir=None,
-                          cameras=cameras, seen_serials=seen, models=_models(pod, view),
-                          builds=None if kept else {})
+                          seen_serials=seen, ran=scheduled, models=_models(pod, view),
+                          builds=None if kept else {}, within=within)
     if not dry:
         saved(state, say)
     for line in report.lines():
@@ -71,15 +78,15 @@ def converge_device(pod: PodSpec, view, say: Callable[[str], None], dry: bool, c
 
 
 def status_device(pod: PodSpec, resident: bool = False) -> PodStatus:
-    """What the device `pod`, a declared NXS Pod no root reaches, reads now over its first route that
+    """What the device `pod`, a declared NXS Pod, reads now over its first route that
     answers (`collect_status`): its state, its personality and outputs, its firmware, its serial and
     calibration verdicts, and its drift judged against the state file. Under nxsd (`resident`) its time push
     holds the route it times the pod over: a CAN route is read at `BESIDE_NODE_ID`, and a pod timed over its
     serial port is not read, its row `held` with that route."""
-    timed = _timed(pod) if resident else None
-    if timed is not None and timed.transport == "cyphal-serial":
-        return PodStatus(name=pod.name, link=timed.describe(), held=True)
-    beside = {"opener": _beside} if resident else {}
+    over = timed(pod) if resident else None
+    if over is not None and over.transport == "cyphal-serial":
+        return PodStatus(name=pod.name, link=over.describe(), held=True)
+    beside = {"opener": beside_push} if resident else {}
     (row,) = collect_status(SuiteConfig(pods=[pod]), SuiteState.load(default_state_path()), **beside)
 
     return row
@@ -90,31 +97,35 @@ def freeze_device(pod: PodSpec, dry: bool = False) -> Frozen:
     route that answers: the live values of the click personality it runs into its click's node, and the pod's
     own declared rows at the values it serves into its node. Each value that changed is a line under
     `✓ <pod>: froze`, `would freeze` on a `dry` run, else the pod is `unchanged`. A pod that runs no
-    personality of its panel, or another revision of one, refuses the whole freeze in `✗ <pod>: failed` with
-    the reason under it. A pod nothing answers on fails with that reason and refuses nothing."""
+    personality of its panel, or another revision of one, or whose Click's type does not read, refuses the whole
+    freeze in `✗ <pod>: failed` with the reason under it. A pod nothing answers on fails with that reason and
+    refuses nothing."""
     try:
-        panel = [(spec, discovery.load_click_personality(spec.personality)().compile(spec.config))
-                 for spec in pod.sensors]
+        panel = [(spec, discovery.compiled_click(spec.personality, spec.config)) for spec in pod.sensors]
     except Exception as exc:        # noqa: BLE001 (why the declared panel does not compile is the pod's reason)
         return _failed(pod, str(exc) or type(exc).__name__)
-    client = _answering(pod)
+    client = answering(pod)
     if client is None:
         return _failed(pod, f"no response on {' or '.join(route.describe() for route in pod.links)}", refuses=False)
     with contextlib.closing(client):
-        refusal = _unfrozen(client, panel)
+        try:
+            runs = running_entry(client, panel)
+        except TypeUnread as unread:
+            return _failed(pod, str(unread))
+        refusal = _unfrozen(client, runs)
         if refusal is not None:
             return _failed(pod, refusal)
-        lines, rows = _panel_frozen(client, panel)
+        lines, rows = _panel_frozen(client, runs)
         drift = _served_drift(pod, client)
 
     return _frozen(pod, lines, rows, drift, dry)
 
 
-def _panel_frozen(client, panel: List[Tuple[Any, Any]]) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
-    """The live values of the click personality `client` runs, of `panel`, into its click's node: a line for
-    each value that changed, and the node's values where one did."""
-    spec, compiled = next((spec, compiled) for spec, compiled in panel
-                          if compiled.name == client.read_personality_name())
+def _panel_frozen(client, runs: Tuple[Any, Any]) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
+    """The live values of the click personality `client` runs, `runs` its declared click and its compiled
+    personality, into its click's node: a line for each value that changed, and the node's values where one
+    did."""
+    spec, compiled = runs
     live = _shown(spec.personality, live_values(client.read_capabilities(), compiled))
     desired = _shown(spec.personality, declared_values(compiled))
     lines = [f"{name}: {desired[name]}→{live[name]}" for name in sorted(desired) if desired[name] != live[name]]
@@ -144,16 +155,17 @@ def _failed(pod: PodSpec, reason: str, refuses: bool = True) -> Frozen:
     return Frozen((f"✗ {pod.name}: failed", f"    {reason}"), ok=False, refuses=refuses)
 
 
-def _answering(pod: PodSpec):
-    """The client of `pod`'s first route that answers a probe, in declared order; None where none answers."""
-    return next((client for route in pod.links if (client := open_device(route)) is not None), None)
+def answering(pod: PodSpec, opener=None):
+    """The client of `pod`'s first route that answers a probe, in declared order, opened by `opener`
+    (`open_device`); None where none answers."""
+    return next((client for route in pod.links if (client := open_device(route, opener)) is not None), None)
 
 
-def open_device(route: LinkSpec):
+def open_device(route: LinkSpec, opener=None):
     """The client of the device at the far end of `route`, once it answers a probe; None where the route does
-    not open or nothing answers there. The caller closes it."""
+    not open or nothing answers there. `opener` opens it, `transports.open_client` where None. The caller closes it."""
     try:
-        client = transports.open_client(route.transport, **route.client_kwargs())
+        client = (opener or transports.open_client)(route.transport, **route.client_kwargs())
     except (OSError, ValueError, RuntimeError):
         return None
     if client.probe():
@@ -167,25 +179,65 @@ def store_image(client, image: bytes, say: Callable[[str], None]) -> Tuple[int, 
     """Put `image` in the store of the device `client` reaches, in the socket the device picks for it (the map's
     `SAVE`): the socket that holds it, and whether it was uploaded. An image a socket holds by its model and its
     CRC-32 is not uploaded again. The store writes a replacement beside the image it replaces, and where it has
-    no room for both the old image goes first (`save_removing_first`), its line said through `say`.
-    DeviceRefused for any other refusal of the save, RuntimeError where no socket holds the image after it."""
+    no room for both the old image goes first (`save_removing_first`), its line said through `say`. A socket that
+    may hold another image is never emptied, and the refusal names it (`_no_room`). DeviceRefused for any other
+    refusal of the save, RuntimeError where no socket holds the image after it."""
     held = _holding(client, image)
     if held is not None:
         return held, False
-    own = load(image).name
-    replaced = next((socket for socket, info in store_sockets(client)[0].items() if _named(info, own)), None)
+    own = load(image)
+    replaced, unsure = _replaced(client, own)
     client.upload_image(image)
     try:
         client.save()
     except DeviceRefused as refused:
-        if refused.code != errno.ENOSPC or replaced is None:
+        if refused.code == errno.ENOSPC and unsure and not replaced:
+            raise DeviceRefused(refused.code, _no_room(unsure, own.name)) from refused
+        if refused.code != errno.ENOSPC or len(replaced) != 1:
             raise
-        save_removing_first(client, replaced, say)
+        save_removing_first(client, replaced[0], say)
     landed = _holding(client, image)
     if landed is None:
-        raise RuntimeError(f"the store holds no {own} after its save")
+        raise RuntimeError(f"the store holds no {own.name} after its save")
 
     return landed, True
+
+
+def _replaced(client, own) -> Tuple[List[int], Dict[int, str]]:
+    """The store sockets that hold the image of its model and name the loaded image `own` replaces, then the name
+    of each that may hold it or another image of the same first `SHOWN` letters. A route that serves whole names
+    leaves none of those. Over I²C the type of an image that runs says which one it is, and nothing says it of
+    another."""
+    certain: List[int] = []
+    unsure: Dict[int, str] = {}
+    for socket, info in store_sockets(client)[0].items():
+        if info.model != MODEL_NAMES.get(own.model) or not names_personality(info.name, own.name):
+            continue
+        entry = stored(client, socket, info.name)
+        if entry.names(own.name, _type_of(own)):
+            certain.append(socket)
+        elif entry.cut and not entry.type:
+            unsure[socket] = info.name
+
+    return certain, unsure
+
+
+def _type_of(image) -> str:
+    """The type the loaded `image` names in its `IDENTITY` record, "" where it names none, as a graph image does."""
+    try:
+        return own_identity(image.trailer).compatible
+    except RecordError:
+        return ""
+
+
+def _no_room(unsure: Mapping[int, str], name: str) -> str:
+    """The refusal of a save of the image `name` where the sockets `unsure` may hold the one it replaces: each
+    socket, and the compose over the route that serves whole names, whose save empties the right one."""
+    held = " and ".join(f"{shown} in the {NxsMap.StoreSocket._NAMES[socket]} socket"
+                        for socket, shown in unsure.items())
+
+    return (f"no room: {held} may be another image of a longer name, which I²C cuts — "
+            f"nxs -t cyphal-serial -p <port> compose empties it where it is an older {name}")
 
 
 def _holding(client, image: bytes) -> Optional[int]:
@@ -198,23 +250,17 @@ def _holding(client, image: bytes) -> Optional[int]:
                  if info.crc == crc and info.model == model), None)
 
 
-def _named(info: Any, name: str) -> bool:
-    """Whether a socket's entry names `name`: the I²C store directory serves a name's first 8 bytes, and Cyphal
-    its first 16."""
-    return bool(info.name) and name.startswith(info.name) and len(info.name) >= min(len(name), 8)
-
-
-def _unfrozen(client, panel: List[Tuple[Any, Any]]) -> Optional[str]:
-    """Why the NXS Pod `client` reaches cannot be frozen into the declaration of its `panel`, the declared
-    clicks with their compiled personalities: it runs nothing, a personality the panel does not name, or a
-    revision of it that serves another parameter set. None where it can."""
-    active = client.read_personality_name()
-    if not active:
-        return "no active personality to freeze"
-    compiled = next((compiled for _spec, compiled in panel if compiled.name == active), None)
-    if compiled is None:
+def _unfrozen(client, runs: Optional[Tuple[Any, Any]]) -> Optional[str]:
+    """Why the NXS Pod `client` reaches cannot be frozen into its declaration, `runs` the declared click it runs
+    with its compiled personality: it runs nothing, a personality its panel does not name, or a revision of
+    it that serves another parameter set. None where it can."""
+    if runs is None:
+        active = whole_name(client)
+        if not active:
+            return "no active personality to freeze"
         return (f"active personality {active} is not declared for this NXS Pod — declare it in the declaration "
                 f"(or redeploy with `nxs compose`) before freezing")
+    compiled = runs[1]
     live, desired = live_values(client.read_capabilities(), compiled), declared_values(compiled)
     if set(live) == set(desired):
         return None
@@ -242,14 +288,14 @@ def _shown(personality: str, values: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _beside(transport: str, **kwargs):
+def beside_push(transport: str, **kwargs):
     """The client of one route of a pod, opened beside the resident's time push: at `BESIDE_NODE_ID` on CAN."""
     own = {"local_node_id": BESIDE_NODE_ID} if transport == "cyphal-can" else {}
 
     return transports.open_client(transport, **kwargs, **own)
 
 
-def _timed(pod: PodSpec):
+def timed(pod: PodSpec):
     """The Cyphal route `pod`'s time push runs over, its first; None for a pod with none."""
     return next((route for route in pod.links if route.transport in ("cyphal-can", "cyphal-serial")), None)
 
@@ -258,7 +304,7 @@ def time_push(pod: PodSpec) -> Tuple[Consumer, ...]:
     """The consumer row of the time push of `pod`, a declared NXS Pod no root reaches: `nxs-time-push` over
     its first Cyphal route, at the host's node-ID and the tool's CAN payload and serial baud, else over its
     first I²C route with a bus, at its address, each round under the bus's lock. None for a pod with neither."""
-    route = _timed(pod)
+    route = timed(pod)
     if route is not None:
         opened = (("--can", str(route.iface), "--mtu", str(DEFAULT_CAN_MTU)) if route.transport == "cyphal-can"
                   else ("--serial", str(route.port), "--baud", str(route.baud or DEFAULT_BAUD)))

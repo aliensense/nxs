@@ -37,6 +37,8 @@ WORDS: Mapping[str, Any] = {
 #: span's ceiling (else its floor): the lane rate runs at its ceiling unless a declaration pins it, and no
 #: embedded channel and no stated pixel clock is the floor.
 SPANS: Mapping[str, tuple[str, bool]] = {"rate": ("Mbps", True), "embedded": ("", False), "pclk": ("kHz", False)}
+#: The suffixes whose list is of sizes, `[width, height]` each, which the tables read by `size_of`.
+SIZED = ("isp_sizes",)
 #: The unit of a row that is no span, by its suffix.
 UNITS: Mapping[str, str] = {"frame_gap": "us"}
 #: The bits a size's height takes in its value, the width above them.

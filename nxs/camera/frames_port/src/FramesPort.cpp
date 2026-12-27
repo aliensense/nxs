@@ -228,6 +228,25 @@ uint32_t FramesPort::freed(const std::span<nxs_frame> out) {
     return count;
 }
 
+void FramesPort::forget_session() {
+    const std::lock_guard<std::mutex> hold(_lock);
+    for (Seat &seat: _seats) {
+        // A consumer takes no second SLOT of an entry, so a seat that holds the closed session's table starts anew.
+        if (seat.phase == Phase::ATTACHED && seat.memory == NXS_FRAMES_DEVICE && seat.sent != 0) {
+            _options.say(who(seat) + " held the closed session's buffers: its seat is closed, and its consumer "
+                         "connects again");
+            drop(seat);
+        }
+    }
+    if (_newest.slot != NONE && _slot_holders[_newest.slot] == 0) {
+        _pool.give(_newest.slot);
+    }
+    _newest = Newest{};
+    for (Ring &ring: _rings) {
+        ring = Ring{};
+    }
+}
+
 uint32_t FramesPort::window_of(const Seat &seat) {
     return seat.memory == NXS_FRAMES_DEVICE ? nxs::frames::WINDOW_DEVICE : nxs::frames::WINDOW_COPY;
 }

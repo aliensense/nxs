@@ -3,7 +3,7 @@
 # publishes mono8 and link B rgb8.
 # Install: the NXS Hub on CAM0; the monochrome IMX900 NXS Pod on link A, the colour one on link B.
 # Guide: Monochrome and colour cameras on one NXS Hub.
-nxs: "1.3"
+nxs: "1.4"
 nodes:
   host:
     type: jetson

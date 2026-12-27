@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The host page `nxs describe host` prints: its rows, and the same as a document. A node built on the host
-states its own row and document, and the page names no node."""
+states its own row and document (`nodes_of`), and the page names no node."""
 
 from __future__ import annotations
 
@@ -17,12 +17,39 @@ if TYPE_CHECKING:
     from nxs.host.package import HostPackage
 
 
+#: The nodes `nxs install` builds on the host, in the page's order (`nxs.install.programs.LEADING`).
+BUILT = ("ros2", "gstreamer")
+
+
 class Node(NamedTuple):
     """A node built on the host as the page shows it: its name, the text of its row, and its document."""
 
     name: str
     text: str
     document: Mapping[str, Any]
+
+
+def nodes_of(package: HostPackage) -> tuple[Node, ...]:
+    """Each node `nxs install` builds on the host (`BUILT`) as its package states it (`on_host`), and as not installed
+    where its package is not in the tool's environment. None on a host that names no frame library: no node is built
+    there."""
+    if package.frames() is None:
+        return ()
+
+    return tuple(node for node in map(_node, BUILT) if node is not None)
+
+
+def _node(name: str) -> Node | None:
+    """The node `name` as the object its package registers states it, a block of the kernel's or not; None where it
+    states none. A package that does not load is not installed for the host, and its row says why."""
+    from nxs import packages
+
+    entry = packages.entry(name)
+    if entry is None:
+        return Node(name, "not installed", {"installed": False})
+    held = packages.loaded(entry)
+
+    return held.on_host() if held is not None else Node(name, "its package does not load", {"installed": False})
 
 
 def rows(package: HostPackage, nodes: Sequence[Node] = (), loader: Loader | None = None) -> list[tuple[str, str]]:

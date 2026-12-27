@@ -8,15 +8,18 @@ name in front of `run` and `set`: `nxs nxs-pod-cam0-a run firmware <image>`,
 `nxs camera-cam0-a set exposure=4000us`."""
 
 import argparse
+import contextlib
 import importlib
 import importlib.util
 import os
+import signal
 import sys
+from typing import Iterator, List, Optional, TextIO
 
 from nxs._generated_constants import CyphalDefaults, NxsDevices
 
 from nxs import packages
-from nxs.finding import LockRefused
+from nxs.finding import REFUSAL_STATUS, Finding, refusal_of
 from nxs.target_cli import _node_rewrite, first_word, retired
 from nxs.route_defaults import default_can_mtu, default_local_node_id, default_transport
 
@@ -136,8 +139,8 @@ def _add_action_parsers(sub, release: str) -> None:
                                   "with none named)")
     p.add_argument('target', nargs='?', metavar='PORT[/LINK]')
 
-    p = sub.add_parser('down', help="Park a port: its viewers stopped, every head in standby, "
-                                    "the CSI output gated (every declared port's with none named)")
+    p = sub.add_parser('down', help="Park a port: every head in standby, the CSI output gated, the "
+                                    "consumers nxsd runs ended (every declared port's with none named)")
     p.add_argument('target', nargs='?', metavar='PORT')
 
     p = sub.add_parser('describe', help='What the rig, a node, a port or a type is')
@@ -206,8 +209,8 @@ def _add_compose_parser(sub) -> None:
                    help='Declaration path (default: /etc/aliensense/suite.yaml on a camera '
                         'host, else ~/.config/aliensense/suite.yaml)')
     p.add_argument('--dry-run', action='store_true',
-                   help="Print the plan, the generation and each root's graph image, and touch no file, "
-                        "bus or daemon")
+                   help="Print the plan, the generation and each root's graph image, and what a compose would "
+                        "erase or replace on an NXS Pod. It writes to no file, device or daemon")
     p.add_argument('--out', default=None, metavar='DIR',
                    help="With --dry-run, write each root's graph image as <root>.nxs, each image it names "
                         "as <name>-<crc8>.nxs and index.yaml into DIR")
@@ -228,25 +231,147 @@ def main():
     document, so a program reads the fact and the alternatives apart. A
     lock file of the state store the tool refuses to open ends the command
     in that refusal, whatever opened it. A family or node distribution the
-    command cannot import ends it in one line (`packages.unimportable`)."""
+    command cannot import ends it in one line (`packages.unimportable`). A
+    reader that closed the output ends the command quietly
+    (`_reader_closed`), and a broken pipe the output did not meet raises.
+    A person who stops it with Ctrl-C ends it quietly too, with the status a
+    shell reads for a process SIGINT ended: what the command held is let go
+    on the way out, and each part says its own line there.
+    The output is written out as the command ends, so a short command whose
+    reader closed meets that end here and not at the interpreter's last
+    flush."""
+    with _watched_outputs() as outputs:
+        refusal = None
+        try:
+            try:
+                status = _answered()
+            except SystemExit as exc:
+                refusal = exc.code if isinstance(exc.code, str) else None
+                _flush(outputs)
+                raise
+            except KeyboardInterrupt:
+                status = 128 + signal.SIGINT
+            _flush(outputs)
+            return status
+        except BrokenPipeError:
+            if not (closed := [output for output in outputs if output.reader_closed()]):
+                raise
+            return _reader_closed(closed, refusal)
+
+
+def _answered():
+    """`_main` with each refusal a command ends in turned into its line and its status."""
     from nxs import term
 
     as_json = "--json" in sys.argv[1:]
     term.json_mode(as_json)
     try:
         return _main()
-    except LockRefused as exc:
-        term.refusal(exc.fact, *exc.alternatives)
-        return 1
     except ImportError as exc:
         if not packages.name_unimportable(exc):
             raise
         return 1
+    except Exception as exc:  # noqa: BLE001 (a refusal is `refusal_of`'s, as nxsd's request boundary takes it)
+        if (refused := _refusal(exc)) is None:
+            raise
+        term.refusal(refused.fact, *refused.alternatives)
+        return REFUSAL_STATUS
     except SystemExit as exc:
         if as_json and isinstance(exc.code, str):
             term.refusal_text(exc.code)
             return 1
         raise
+
+
+def _refusal(raised: Exception) -> Optional[Finding]:
+    """The refusal a command ends in where it raises `raised`: a declaration that does not read, else what
+    `refusal_of` answers."""
+    from nxs.suite.schema_base import DeclarationError
+
+    if isinstance(raised, DeclarationError):
+        return Finding("", raised.fact, raised.alternatives)
+
+    return refusal_of(raised)
+
+
+class _Output:
+    """One of the tool's output streams while a command runs. It notes a write or a flush its pipe refused,
+    so a broken pipe is known for the output's own whatever the stream still holds: under
+    `PYTHONUNBUFFERED` a refused line stays in no buffer. Every other attribute is the stream's."""
+
+    def __init__(self, stream: TextIO):
+        self._stream = stream
+        self._refused = False
+
+    def write(self, text: str) -> int:
+        try:
+            return self._stream.write(text)
+        except BrokenPipeError:
+            self._refused = True
+            raise
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except BrokenPipeError:
+            self._refused = True
+            raise
+
+    def reader_closed(self) -> bool:
+        """Whether the stream's reader closed: its pipe refused a write, or refuses the lines the stream
+        still holds. Another pipe's break, such as a child's input, leaves both untrue."""
+        try:
+            self.flush()
+        except BrokenPipeError:
+            return True
+
+        return self._refused
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+@contextlib.contextmanager
+def _watched_outputs() -> Iterator[List[_Output]]:
+    """The tool's output streams, stdout and stderr, each an `_Output` while the command runs."""
+    real = sys.stdout, sys.stderr
+    watched = [None if stream is None else _Output(stream) for stream in real]
+    sys.stdout, sys.stderr = watched
+    try:
+        yield [output for output in watched if output is not None]
+    finally:
+        sys.stdout, sys.stderr = real
+
+
+def _flush(outputs: List[_Output]) -> None:
+    """Write out what the tool's output streams hold."""
+    for output in outputs:
+        output.flush()
+
+
+def _reader_closed(closed: List[_Output], refusal: Optional[str]) -> int:
+    """The end of a command whose reader closed the output streams `closed`,
+    as `nxs describe | head -5` or `nxs compose 2>&1 | head -1` does: the
+    lines still buffered go to the null device, so the interpreter's last
+    flush raises nothing, and the status is the one a shell reads for a
+    process SIGPIPE ended. The `refusal` a command ended in is still said
+    on stderr, where its reader is there."""
+    for output in closed:
+        _to_null(output)
+    if refusal is not None and sys.stderr is not None:
+        try:
+            print(refusal, file=sys.stderr, flush=True)
+        except BrokenPipeError:
+            _to_null(sys.stderr)
+
+    return 128 + signal.SIGPIPE
+
+
+def _to_null(stream: TextIO) -> None:
+    """Point the descriptor `stream` writes to at the null device."""
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, stream.fileno())
+    os.close(null)
 
 
 def _main():
@@ -263,6 +388,12 @@ def _main():
         # The tool asks for root per step; a whole run under sudo would put
         # the state and the config where the operator's shell never looks.
         sys.exit("nxs: do not run under sudo; it asks when it needs root")
+    from nxs import generations
+
+    if (said := generations.at_start()) is not None:
+        print(said, file=sys.stderr)
+    # The first command of the boot a compose stopped for runs the generation that waited for it.
+    generations.settle_at_start(lambda line: print(line, file=sys.stderr))
     if args.command in REPAIRS:
         return _beside(args)
 

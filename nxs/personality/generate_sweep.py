@@ -36,7 +36,7 @@ from nxs.personality import _libnxs_pod
 from nxs.personality import transports
 from nxs._generated_constants import NxsDevices, NxsMap
 from nxs.personality._libnxs_map import pod_answers
-from nxs.personality.description_pod import ADDRESS, POD_TYPE, Answer, inspect
+from nxs.personality.description_pod import ADDRESS, POD_TYPE, SERIAL, Answer, inspect
 from nxs.personality.device_errors import DeviceRefused
 from nxs.image import parse_trailer
 from nxs.laws import Found
@@ -52,6 +52,8 @@ from nxs.suite.schema import LinkSpec
 STRAP = int(NxsDevices.RBDevice.NXS)
 #: The pin of the node-ID an NXS Pod on CAN answers at.
 CAN_NODE_ID = "can_node_id"
+#: What an NXS Pod that runs no click personality runs, and the bus its node states.
+NO_CLICK = ("", "")
 #: What a sweep of one bus seeds: its nodes and its lines.
 Seeded = Tuple[List[Found], List[str]]
 
@@ -151,8 +153,9 @@ def _i2c(host: str, owner: Any, bus: str, dry_run: bool) -> Seeded:
 
 def _i2c_pod(end: str, bus: str, handle, entry: Mapping[str, Any], seen: Collection[str], dry_run: bool) -> Seeded:
     """The NXS Pod of the sweep's `entry` on the open bus `handle` of `bus`, on the host's end `end`: pinned
-    to its address where that is not the strap, in hex, with the Click it runs, else the one its trial names
-    (`_tried`). An answer `_merged` judges several NXS Pods' at once is the `scan:` line of its reason."""
+    to its address where that is not the strap, in hex, and to its serial where that is not all zeros, with
+    the Click it runs, else the one its trial names (`_tried`). A Click whose type does not read is a line and no
+    node. An answer `_merged` judges several NXS Pods' at once is the `scan:` line of its reason."""
     address = int(entry["addr"])
     label = f"i2c {bus}@{address:#04x}"
     answer = inspect(_libnxs_pod.I2cPod.on_bus(handle, address), pod_answers)
@@ -160,13 +163,15 @@ def _i2c_pod(end: str, bus: str, handle, entry: Mapping[str, Any], seen: Collect
     if why is not None:
         return [], [f"scan: {label}: {why}: several NXS Pods answer there at once"]
     name = f"nxs-pod-{os.path.basename(bus)}-{address:02x}"
-    pins = {ADDRESS: HexInt(address)} if address != STRAP else {}
-    runs = answer.personality.lower() if answer is not None else ""
-    lines: List[str] = []
-    if not runs:
-        runs, lines = _tried(_libnxs_pod.I2cPod.on_bus(handle, address), label, dry_run)
+    pins: Dict[str, Any] = {ADDRESS: HexInt(address)} if address != STRAP else {}
+    if entry["serial"].strip("0"):
+        pins[SERIAL] = entry["serial"]
+    runs, bus_stated = _ran(answer)
+    lines = [f"{label}: {answer.unread}"] if answer is not None and answer.unread else []
+    if not runs and not lines:
+        (runs, bus_stated), lines = _tried(_libnxs_pod.I2cPod.on_bus(handle, address), label, dry_run)
 
-    return [Found(name, POD_TYPE, pins, {end: (f"{name}.ser.i2c",)}), *discovery.found_click(name, runs)], lines
+    return [Found(name, POD_TYPE, pins, {end: (f"{name}.ser.i2c",)}), *discovery.found_click(name, runs, bus_stated)], lines
 
 
 def _merged(serial: str, seen: Collection[str], answer: Optional[Answer]) -> Optional[str]:
@@ -185,20 +190,20 @@ def _merged(serial: str, seen: Collection[str], answer: Optional[Answer]) -> Opt
     return f"serial {serial} is the AND of {pair[0]} and {pair[1]}" if pair is not None else None
 
 
-def _tried(client, label: str, dry_run: bool) -> Tuple[str, List[str]]:
-    """The click personality the NXS Pod `client` reaches, which runs nothing, is named by trial
-    (`trial.named`), with the trial's lines led by the pod's `label`; none where it holds a cam
+def _tried(client, label: str, dry_run: bool) -> Tuple[Tuple[str, str], List[str]]:
+    """The click personality the NXS Pod `client` reaches, which runs nothing, is named by trial with the
+    bus its node states (`trial.named`), with the trial's lines led by the pod's `label`; none where it holds a cam
     personality (`_camera_held`) or on a `dry_run`, each said in one line. The client is closed."""
     lines: List[str] = []
     try:
         held = _camera_held(client)
         if held:
-            return "", [f"{label}: holds the cam personality {held}; no click personality is tried"]
+            return NO_CLICK, [f"{label}: holds the cam personality {held}; no click personality is tried"]
         if dry_run:
-            return "", [f"{label}: runs nothing; a run tries every personality"]
+            return NO_CLICK, [f"{label}: runs nothing; a run tries every personality"]
         return trial.named(client, label, lines.append), lines
     except (OSError, DeviceRefused) as exc:
-        return "", [*lines, f"{label}: the trial failed: {exc}"]
+        return NO_CLICK, [*lines, f"{label}: the trial failed: {exc}"]
     finally:
         client.close()
 
@@ -231,16 +236,19 @@ def _can(host: str, owner: Any, iface: str) -> Seeded:
         name = f"nxs-pod-{iface}-{node_id}"
         runs = _runs(transports.open_client("cyphal-can", can_iface=iface, remote_node_id=node_id))
         found += [Found(name, POD_TYPE, {CAN_NODE_ID: node_id}, {f"{host}.{port}": (f"{name}.can",)}),
-                  *discovery.found_click(name, runs)]
+                  *discovery.found_click(name, *runs)]
     return found, []
 
 
-def _runs(client) -> str:
-    """The click personality the NXS Pod `client` reaches runs, by its name in lower case, "" for none; the
-    client is closed."""
-    answer = inspect(client, pod_answers)
+def _runs(client) -> Tuple[str, str]:
+    """The click personality the NXS Pod `client` reaches runs (`_ran`); the client is closed."""
+    return _ran(inspect(client, pod_answers))
 
-    return answer.personality.lower() if answer is not None else ""
+
+def _ran(answer: Optional[Answer]) -> Tuple[str, str]:
+    """The click personality an NXS Pod's `answer` names, in lower case, and the bus its node states;
+    `NO_CLICK` for none."""
+    return (answer.personality.lower(), answer.click_bus) if answer is not None else NO_CLICK
 
 
 def devices(serial: Collection[LinkSpec], keep: bool) -> Tuple[List[Device], List[str]]:

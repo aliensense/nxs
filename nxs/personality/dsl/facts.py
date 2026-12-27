@@ -13,12 +13,11 @@ from __future__ import annotations
 def load_facts_file(path: str) -> dict:
     """A click personality's facts file read and validated against its schema;
     a malformed file fails here, naming the file."""
-    import yaml
-
     from nxs import schemas
+    from nxs.store import load_yaml
 
     with open(path, encoding="utf-8") as fh:
-        doc = yaml.safe_load(fh) or {}
+        doc = load_yaml(fh) or {}
     problems = schemas.findings(doc, schemas.CLICK_PERSONALITY, where=path)
     # A law the schema cannot say: parameter names are the wire's indices,
     # so a duplicate would compile as one parameter while tune offered two.
@@ -95,38 +94,52 @@ def click_params(cls) -> list:
 
 
 def personality_name(cls) -> str:
-    """A click personality's name: its facts file's `meta.personality`, the
-    class name for a class with no facts file."""
-    path, _candidates = _facts_path(cls)
-    if path is None:
+    """A click personality's name: `meta.personality` of the facts file that
+    is the class's own, else the class name. A class that takes its facts
+    from a class it derives from is named by its class name, never by that
+    class's name: the firmware tags a calibration bucket by the image's
+    header name, and a client names an image in RAM by this name alone."""
+    import os
+
+    own = next((c for c in _own_candidates(cls) if os.path.exists(c)), None)
+    if own is None:
         return cls.__name__
-    return str(load_facts_file(path)["meta"]["personality"])
+    return str(load_facts_file(own)["meta"]["personality"])
 
 
 def _facts_path(cls):
     """`(path, candidates)`: the facts file of a click personality's class,
-    None when no candidate exists, and every path looked at. A class's
-    module carries `FACTS_PATH` where the package discovery loaded it from a
-    file with no facts beside it (`discovery.source.class_in`)."""
+    None when no candidate exists, and every path looked at: the class's
+    own, then those of each class it derives from."""
+    import os
+
+    candidates = [c for klass in cls.__mro__ for c in _own_candidates(klass)]
+    path = next((c for c in candidates if os.path.exists(c)), None)
+    return path, candidates
+
+
+def _own_candidates(klass) -> list:
+    """The paths where one class's own facts file may lie: beside its source,
+    then the one its module's loader handed it. A class's module carries
+    `FACTS_PATH` where the package discovery loaded it from a file with no
+    facts beside it (`discovery.source.class_in`)."""
     import os
     import sys
 
     candidates = []
-    for klass in cls.__mro__:
-        module = sys.modules.get(klass.__module__)
-        src = getattr(module, "__file__", None)
-        if not src:
-            # A class whose module is not registered (a host-local
-            # personality loaded by path) still knows its own source file.
-            try:
-                import inspect
-                src = inspect.getsourcefile(klass)
-            except (TypeError, OSError):
-                src = None
-        if src:
-            candidates.append(os.path.splitext(src)[0] + ".yaml")
-        handed = getattr(module, "FACTS_PATH", None)
-        if handed:
-            candidates.append(str(handed))
-    path = next((c for c in candidates if os.path.exists(c)), None)
-    return path, candidates
+    module = sys.modules.get(klass.__module__)
+    src = getattr(module, "__file__", None)
+    if not src:
+        # A class whose module is not registered (a host-local
+        # personality loaded by path) still knows its own source file.
+        try:
+            import inspect
+            src = inspect.getsourcefile(klass)
+        except (TypeError, OSError):
+            src = None
+    if src:
+        candidates.append(os.path.splitext(src)[0] + ".yaml")
+    handed = getattr(module, "FACTS_PATH", None)
+    if handed:
+        candidates.append(str(handed))
+    return candidates

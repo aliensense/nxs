@@ -1,6 +1,6 @@
 # NXS — Cam Personality Reference
 
-Applies to: NXS SDK 1.3.x · `nxs` camera ports · `nxs-hub.yaml` API 1 · NXS image format 1.3
+Applies to: NXS SDK 1.4.x · `nxs` camera ports · `nxs-hub.yaml` API 1 · NXS image format 1.4
 
 | Document set | |
 |---|---|
@@ -83,7 +83,7 @@ acmerig/
 
 ```yaml
 nxs_hub: acmerig
-nxs: "1.3"                    # the release this directory is built for
+nxs: "1.4"                    # the release this directory is built for
 product: Acme Hub             # the name the tool prints for the deserializers hooks_for names
 chips: [des1, ser1]           # the NXS Hub's own chip directories
 hooks_for: ["acme,des1"]      # the deserializer compatibles this NXS Hub is
@@ -123,20 +123,20 @@ The shipped NXS Hub declares these parameters:
 |---|---|---|---|
 | `sync_source` | `free`, `fsync`, `external` | `free` | Each camera at its own rate, the NXS Hub's pulse at one rate for the pair, or the pulse on its trigger pin |
 | `sync_fps` | 1 to 240 fps, served in mfps | 30 | The frame-sync generator's rate, declared under `fsync` alone |
-| `gain` | 0 to 72 dB, served in mdB | 0 | The one gain the `gain` schedule commits on every camera behind the NXS Hub, where the declaration states it |
-| `exposure` | 0 to 1000000 us | 0 | The exposure that locks every camera in free run beside a declared gain. 0 locks none |
+| `gain` | 0 to 72 dB, served in mdB | 0 | The one gain the `up` schedule commits on every camera behind the NXS Hub, where the declaration states it |
+| `exposure` | 0 to 1000000 us | 0 | The exposure that locks every camera in free run beside a declared gain. 0 locks none, so free run refuses a gain beside it |
 | `link_a_power`, `link_b_power` | `off`, `on` | `on` | The supply of the head on link A or link B |
 | `csi_lanes` | 1, 2, 4 | 4 | The lanes of `csi.csi`. Unpinned, it takes the most lanes the host connector it feeds also takes |
-| `csi_rate` | 100 to 2400 Mbps | 2400 | The lane rate of `csi.csi`. Unpinned, it takes the lower of its ceiling and the connector's. Four lanes run 2400 alone |
+| `csi_rate` | 100 to 2400 Mbps | 2400 | The lane rate of `csi.csi`. Unpinned, it takes the lower of its ceiling and the connector's, on any number of lanes |
 | `mezz_lanes` | 2, 4 | 2 | The lanes of `mezz.csi` |
 | `mezz_rate` | 100 to 2400 Mbps | 2400 | The lane rate of `mezz.csi` |
 | `mezz_streams` | `auto`, `A`, `B`, `both` | `auto` | The camera links `mezz.csi` carries. `auto` carries every camera link |
-| `mezz_copy` | `off`, `on` | `off` | `on` makes `mezz.csi` a copy of `csi.csi`'s output |
+| `mezz_copy` | `off`, `on` | `off` | `on` makes `mezz.csi` a copy of `csi.csi`'s output, at its lanes, streams and lane rate |
 | `link_a_address`, `link_b_address` | 0x44, 0x46 | 0x44, 0x46 | The address the source of link A or link B takes, which its `address` parameter takes through the connection |
 | `gmsl_a_rate`, `gmsl_b_rate` | 12 Gbps | 12 | The rate of link A or link B, which the source's `gmsl_rate` matches |
 | `csi_clock`, `mezz_clock` | `continuous` | `continuous` | The clock lane of `csi.csi` or `mezz.csi`, the facts' `outputs.<port>.clock_mode` |
 | `csi_embedded`, `mezz_embedded` | 2 | 2 | The channel the output's maps park each stream's embedded-data line on, which no stream rides |
-| `csi_pclk`, `mezz_pclk` | 12000 MHz, served in kHz | 12000 | The pixel clock the output states to the receiver it feeds, the facts' `outputs.<port>.pclk_khz` |
+| `csi_pclk`, `mezz_pclk` | 12000 MHz, served in kHz | 12000 | The output's nominal pixel clock, the facts' `outputs.<port>.pclk_khz`. A receiver times its lanes from the lane rate and reads no pixel clock |
 
 The last three rows are attributes the facts fix, each with one value. The NXS Hub's block states them beside the image's rows in its description (`with_port_rows`), since no schedule stages them.
 
@@ -149,6 +149,10 @@ A port type names its limit attributes: the lanes and the lane rate of a `csi` p
 The NXS Hub's block stages these parameters into the run parameters. `link_a_power` and `link_b_power` become `supplies`, link A in bit 0 and link B in bit 1. `csi_lanes` becomes `csi_a`, `mezz_lanes` and `mezz_copy` become `csi_b` and `copy`, and `sync_fps` becomes the generator's `fsync_period`. `csi_rate` and `mezz_rate` become `lane_rates`, each output's rate register value in a byte of it, port A's the low one. `sync_source`, `gain` and `exposure` reach the camera blocks' staging and the programs, and a declared frame sync or gain runs at the bring-up. The bring-up's first entry powers the heads `supplies` keeps on, and the recovery's dip restores the same supplies.
 
 `mezz_streams` gives `streams` the pipes of the links it names on port B, and a named link with no camera is refused. A copy carries port A's streams. So the laws refuse a `mezz_streams` beside `mezz_copy: on` that names fewer links: `port B copies port A's PHY, so it carries port A's streams (link A, B), not link B`.
+
+A copy also runs port A's lane rate, since port B's own PLL clocks it at `mezz_rate`. A copy at another rate underflows on the receiver. So `nxs compose` refuses a `mezz_copy: on` whose `mezz_rate` is not `csi_rate`, with both rates in the line: `port B copies port A's PHY, so it runs port A's 1200 Mbps a lane, not 2400`. An unpinned rate is the one the connection settles, else 2400.
+
+Port A runs its own `csi_lanes` whichever output the owner takes, and `csi_a` stages them. An NXS Module that owns the NXS Hub through `mezz.csi` therefore leaves port A at `csi_lanes`, 4 where unpinned. A copy runs port A's lanes. So `nxs compose` refuses a `mezz_copy: on` beside a `csi_lanes` other than `mezz_lanes`, with both counts in the line: `port B copies port A's PHY, so it runs port A's 4 lanes, not 2`.
 
 The carrier's port expander takes the NXS Hub image's raw writes through the NXS Hub's window. Each link's serializer is a block with its own image (§2.1.1), and the NXS Hub image writes none of its registers.
 
@@ -190,19 +194,20 @@ A link's entry writes that link's bits on the NXS Hub alone, so the other link's
 
 The deserializer's program class names its entries in `ENTRIES`. Each name, 15 characters at most, maps to the value of its `entry` parameter that selects the entry. The image of a program that offers ports carries them as its `ENTRIES` record ([Interface Description §10.1](nxs-host-interface.md)). The solver compiles a graph image only against a program that names its entries, so every schedule names entries the program runs.
 
-The port's bring-up is its owner's program `up`. The NXS Hub's block fills the port's setup, each link's join steps and the gate into it. Every other schedule the block fills is one of its programs, by the schedule's name, in the graph image's `GRAPH_PROGRAMS` record:
+The port's bring-up is its owner's program `up`. The NXS Hub's block fills the port's setup, each link's join steps, the gate, the declared frame sync and the declared gain into it. The owner's own steps after them count the frames. Every other schedule the block fills is one of its programs, by the schedule's name, in the graph image's `GRAPH_PROGRAMS` record:
 
 | Program | Runs | What it does |
 |---|---|---|
 | `reset` | on the ask, or due for the owner's port look when a link falls twice inside 60000 ms | the supplies' dip and the NXS Hub's reset, then the port's bring-up |
 | `status` | every tick | the `status` entry into the NXS Hub's slice |
-| `sync`, `free` | `sync` at the bring-up under `fsync`, else on the ask | the generator and each head's trigger conversion, or the return to free run |
-| `gain` | at the bring-up where the declaration states a gain | the gain and the exposure on each camera door |
+| `sync`, `free` | on the ask. The program `up` runs the steps of `sync` under `fsync` and `external` | the generator and each head's trigger conversion, or the return to free run |
+| `gain` | on the ask, where the declaration states a gain. The program `up` runs its steps | the gain and the exposure on each camera door |
 | `park` | at the park | the generator off, the outputs parked and each head in standby |
 | `gate-on`, `gate-off`, `timing` | on the ask | the gate of the output that feeds the owner, and each head's timing at the port's line |
 | `join` | when the link's readiness rises, once past 5000 ms, and on the ask, one link's steps at a time | a link's join into a running port |
 | `head-reset` | on the ask, one link's steps at a time | the source's `reset` of the link's head alone: its reset line pulsed, its wake waited |
 | `recover` | when the link's readiness falls, once at each fall and once more after 60000 ms down | the link's `lost` entry, one program per link, holding its link alone |
+| `relisten` | every 15000 ms while the link's readiness stays down, with no limit | the link's `listen` and its `remap`, the remap soft: the strap rate, then 12 Gbps where the link does not lock, holding its link alone |
 
 The setup starts the generator on every port. On a port with no `sync` program, the `up` program turns it off after the setup. A bring-up in free run therefore leaves `FSYNC_0` at 0x0E, as the `free` program does. A set of the sync and its way back return the NXS Hub to the registers the bring-up left.
 
@@ -251,6 +256,8 @@ cam1/
   cam1_mode_full.yaml
   blobs/               # captured programs the modes name, if any
 ```
+
+The directory and its two main files carry the name of the class in `<name>.py`, in small letters: `cam1` for `Cam1`. The name takes no underscore. The upload compares the directory's name with the class's and ignores case alone, so `my_cam` for `MyCam` is refused. The link stays down then, and `nxs describe <port>` reads `the owner's store answered my_cam with another image than build <crc>`. `nxs personality check` does not find it.
 
 `nxs` reads cam personalities in order, the most specific first. The paths in `$NXS_CAM_PERSONALITIES` come first, colon-separated, and every path must exist. Then come the personality store, `/opt/aliensense/personalities/<name>/`, each installed node package, and a source checkout's own `cam_personalities/`. The checkout's own is read only where `$NXS_CAM_PERSONALITIES` names no path. The sealed images in the store and the node packages come last, read from their trailers. A name resolves on the first path that carries it.
 
@@ -314,7 +321,7 @@ windows: {A: 0x11, B: 0x12, broadcast: 0x13}
 runtime_forbidden: [0x0FFF]   # e.g. a soft-reset register: bring-up only
 ```
 
-A deserializer with two CSI outputs declares each output as one controller's port, and each video pipe with the register block that holds its maps. An output names its block, its controller, its code in a map's destination field and its reset bit. It also names its rate register, its PLL and its controller's registers. It may state its clock lane's mode, `clock_mode`, continuous when absent, and the pixel clock it states to the receiver it feeds, `pclk_khz`. A pipe names its arm and video-lock registers and its maps' registers. The NXS Hub's hooks send each pipe's maps to an output from these facts, and its status probes read each output back:
+A deserializer with two CSI outputs declares each output as one controller's port, and each video pipe with the register block that holds its maps. An output names its block, its controller, its code in a map's destination field and its reset bit. It also names its rate register, its PLL and its controller's registers. It may state its clock lane's mode, `clock_mode`, continuous when absent, and its nominal pixel clock, `pclk_khz`, which no receiver reads. A pipe names its arm and video-lock registers and its maps' registers. The NXS Hub's hooks send each pipe's maps to an output from these facts, and its status probes read each output back:
 
 ```yaml
 outputs:                      # one controller's port each
@@ -436,7 +443,7 @@ Under frame sync the exposure is the pulse's low time plus the sensor's trigger 
 
 A personality whose run stores the offset in a `trigger_offset` run value serves it as the read-only row `trigger_offset`, id `TRIGGER_OFFSET_NS` (`0x010F`), in nanoseconds. The value holds at the mode and the line the run achieved. The row names the run value at both of its device-read bounds. A run paints the row's `MIN` and `MAX` from it, and an NXS Pod its `LIVE` too. The IMX900's offset is the mode's GMRWT wait in lines plus 1.55 µs (datasheet 20.7.3). The 1920x1080 mode of a pair at a 9804 ns line therefore reads 28 lines and 1550 ns, 276062 ns.
 
-`limits.fast_trigger` is the fast-trigger timing chart. It carries the data output delay as a fixed time, whole lines and wait registers, and the wait registers that extend the pulse's exposure. The family counts both from the pulse's end edge. The triggered viewers crop the output delay. A mode whose register list states wait registers of its own declares them as `timing.waits`, and the output delay reads them. A datasheet without the chart declares none, and the host crops nothing.
+`limits.fast_trigger` is the fast-trigger timing chart. It carries the data output delay as a fixed time, whole lines and wait registers, and the wait registers that extend the pulse's exposure. The family counts both from the pulse's end edge. The host crops nothing, so a triggered picture ends in as many lines of filler as the output delay has. A mode whose register list states wait registers of its own declares them as `timing.waits`, and the output delay reads them. A datasheet without the chart declares none.
 
 ```yaml
 program:
@@ -525,30 +532,19 @@ A table-only part runs its mode at the one rate its table sets. One camera runs 
 
 The two heads of a pair read out together. The deserializer's line memory passes each pipe's lines to the CSI output one after the other. So a pair runs the deserializer datasheet's pair line: per head its pixels at the lanes' rate over the bandwidth factor, then the minimum blanking. The pair line is never shorter than a head's own line.
 
-Under frame sync each head converts at V_TR. A synced rate is a whole rate of the range whose trigger frame ends inside the pulse period and that the lanes carry. A rate slower than V_TR's runs a longer frame, where the datasheet guarantees no imaging characteristics: the rate runs, and `nxs describe <camera node>` marks it.
+Under frame sync each head converts at V_TR. A synced rate is a whole rate of the range whose trigger frame ends inside the pulse period and that the lanes carry. A rate slower than V_TR's runs a longer frame, where the datasheet guarantees no imaging characteristics. The rate runs.
 
 `nxs up` and a `set` of `sync_source`, `sync_fps` or `fps` then check the rate on the rig. They count two seconds of frames on every camera link through the capture stack and refuse a rate a link does not deliver within 1 %. A first count within 2.5 % under the rate, or any count over it, is counted again for four seconds when every frame arrived. The second count decides.
 
-The refusal names the rate each link delivered and the highest lawful whole rate at or under the lowest: `cam0: 70 fps asked, 68.2 delivered on A, 68.4 on B`, then `- nxs cam0 set sync_source=fsync sync_fps=68`. A delivery under the lowest lawful rate names that rate and says so (`under the 2 fps floor`). `set` puts back what ran before, and `nxs describe cam0` prints the last check that passed.
+The refusal names the rate each link delivered and the highest lawful whole rate at or under the lowest: `cam0: 70 fps asked, 68.2 delivered on A, 68.4 on B`, then `- nxs cam0 set sync_source=fsync sync_fps=68`. A delivery under the lowest lawful rate names that rate and says so (`under the 2 fps floor`). `set` puts back what ran before.
 
 On a pair behind an NXS Hub, the NXS Hub's status counts the reads that find its line memory overflowed. `nxs describe` prints the count as `csi.overflow`. No cam personality or trailer record carries a proof.
 
-`nxs describe <port>/<link>` heads its table with the port's lane count and camera count, then lists every mode as its resolution and bit depth with its range. The camera node's name prints the same table. On a pair it lists the line each mode runs (`[pair line 10774 ns]`, with `, found` where the delivery check found a longer line than the datasheet's). It also lists the rate below which the frame stretches past V_TR, and the sync pairs a two-camera port runs under frame sync. Behind an NXS Pod its parameters are the map's APPLY rows that are not read-only, by name. `fps`, `gain_db` and `mode` stand for the rate, gain and mode parameters, and `sync` for the port's frame sync.
+`nxs describe <camera>` prints the camera's type, and `nxs describe <port>/<link>` prints the same. Its connectors, ports and pins come first, then the parameters `set` takes, each with what it admits, then the programs. The `mode` parameter names the modes, `parameter mode: mode7_1032x776_raw10, mode6_1920x1080_raw10, …, default mode7_1032x776_raw10 (run)`.
 
-On a host whose `<connector>_frame_gap` row bounds the rate, a range and the sync pairs start at the lowest rate the row takes whole. The line names the row, `[floor set by host.cam0_frame_gap]`, and `--json` carries it as `fps_floor_row`.
+A rate outside a mode's range is refused with the range and the law that sets it, `link B: 40 fps is outside 1920x1080 RAW10's 1.50–39.76 fps (the datasheet frame law's range with 2 cameras on 2 CSI lanes)`. On a host whose `<connector>_frame_gap` row bounds the rate, the range starts at the lowest rate the row takes whole. The refusal then names the row, `its floor set by host.cam0_frame_gap`.
 
-A mode the NXS Pod's program does not carry is marked `[no NXS Pod program]`. A mode the pair's program does not carry is marked `[runs alone on the port]` with no range or line. A mode the port's table boots no row for is marked `[no capture row]` with no range. `--json` carries them as `runs_alone` and `capture_row` beside the mode's `sensor_mode` index.
-
-```
-cam0 (2 CSI lanes, 2 cameras)
-link A  acme,cam2
-  1600x1200  RAW10  1.50–74.25 fps  [pair line 10774 ns]
-    below 74.25 fps: beyond the datasheet's guaranteed frame (8.1)
-sync pairs (fsync, one rate):
-  1600x1200 + 1600x1200  2–74 fps
-parameters: exposure fps gain gain_db mode sync
-trigger modes: fast freerun
-```
+A `set` of `mode` refuses a mode the port's table boots no row for.
 
 ### Limit sources
 
@@ -619,6 +615,8 @@ The **law family** named in `meta.chip` serves everything the host computes for 
 
 `generic` serves a table-only part from its `controls:` and `registers:`. It serves fixed-rate modes, controls written as they are and clamped to their range, and the stream start and stop from the `standby` control. `sony_imx` serves the parts whose registers follow the FRAMOS vocabulary, parameterized by the cam personality's limits, timing, and presets. A family is public code, and a sensor's numbers are data. A part whose gain law is not linear in dB declares no `gain` control, and the capture stack drives exposure alone.
 
+A table-only head with no NXS Pod declares `exposure`, `frame_length` and `gain`, since the host's camera engine opens its image by the camera map. A part with no `gain` control needs an NXS Pod.
+
 A family lives beside the cam personalities, a directory with its code and no facts file: `sony_imx/sony_imx.py`, `generic/generic.py`, `native/native.py`. The tool loads it by path, from the first root of the cam personalities' search path that carries it, a source tree's `cam_personalities/` last (§2.2). The assets carry every family into the store, and `manifest.yaml` lists each file with its CRC-32. A cam personality's node package carries the family its image binds. `nxs install <directory>` brings the family a personality names along from beside it. A family's `bind(descriptor)` returns the family bound to the facts.
 
 A family's `records()` states its own part of the trailer. That part is the id its LAWS record opens with and the payload behind it. It also names the facts key of each timing field of a MODES row and the names its control rows' registers take back. The trailer's codec runs that part as data and names no family and no register. So a family of its own is a directory beside the cam personalities, and `meta.chip` names it like a shipped one. Binding the facts refuses a family name no directory carries.
@@ -641,7 +639,7 @@ The family derives the law from the descriptor's physical limits, and the law na
 
 A native head sits alone on a connector, or on an NXS Hub's link with no NXS Pod, its `csi` joined to the link's serializer. Behind an NXS Hub the port's schedule runs the link's serializer steps as for an NXS Pod. The head's camera door answers at the link's camera alias, `0x33` on link A and `0x35` on link B. The schedule commits the head's standby, mode, rate and stream at that door, with no step for an NXS Pod. The NXS Hub's laws judge the head as any camera, and a head whose identity takes no trigger refuses frame sync. An NXS Pod that carries a native head is refused, since the NXS Pod serves its own camera door.
 
-A table-only part has no timing law, so behind an NXS Hub it runs alone, at the one rate its mode's table sets. The bring-up repairs the link as for any head, and then runs the part's start, which writes its stream gate. A part with a frame law gets its timing program there instead. `nxs describe` lists the mode with a range whose floor is its ceiling (`30–30 fps`).
+A table-only part has no timing law, so behind an NXS Hub it runs alone, at the one rate its mode's table sets. The bring-up repairs the link as for any head, and then runs the part's start, which writes its stream gate. A part with a frame law gets its timing program there instead.
 
 What the family cannot serve is refused in one line. Another rate answers `link A: <mode> runs at <N> fps only` and names `fps <N>`. A second camera on the port answers `<sensor> runs its mode at one rate and takes no frame sync, so it runs alone on the port` and names `link A alone`.
 
@@ -817,21 +815,24 @@ The NXS Hub's block publishes its `PortLaws` as its description's laws, and so d
 
 ### 5.3 The scan-time bus operations
 
-The NXS Hub's `PortProbe` is the tool's writes on the port's bus at scan time. No operation is an entry of the NXS Hub's image. Each runs at the address its caller hands it: the NXS Hub's pin, else its strap. A bus reads with `read(addr, header, length)` and writes with `write(addr, data)`, and a failed transfer raises `OSError`.
+The NXS Hub's `PortProbe` is the tool's writes on the port's bus at scan time. No operation is an entry of the NXS Hub's image. Each runs at the address its caller hands it: the NXS Hub's pin, else its strap. A bus reads with `read(addr, header, length)` and writes with `write(addr, data)`, and a failed transfer raises `OSError`. Its `device` names the device it stands for, None for a scripted bus that stands for none.
 
 | Operation | Called by | Contract |
 |---|---|---|
 | `window(bus, link, address)` | `nxs generate`, `nxs describe` and the NXS Pod alias check of `nxs compose` | a context manager that opens link `link`'s window so the parts behind it answer, and closes it at exit |
 | `isolate(bus, link, address)` | `nxs generate`, on a port with two locked links that is not up | a context manager that holds every other link off, so what answers is the link's, and restores the links at exit |
+| `listen(bus, link, address)` | `nxs generate`, on a port that is not up, before it holds the other links off to read a link the NXS Hub runs off | optional: a context manager that puts link `link` to listen at a serializer's strap defaults, as a bring-up does, and restores the link at exit. A block without it leaves the link as it runs |
+| `give_back(bus, address)` | `nxs generate`, before it reads the locks of a port that is not up and after each isolation | optional: gives back the links an isolation held off and never restored, as a killed run leaves them. It returns the links that locked before the isolation and do not lock now, each a line of the scan. The NXS Hub's probe keeps what an isolation found under the bus's `device` until those links lock again. An `OSError` it raises ends the give-back alone, and the scan reads the locks |
 | `locked(bus, address)` | `nxs generate` and `nxs describe` | each link's lock by link name, None where the part reports none |
+| `off(bus, address)` | `nxs generate`, after it reads the locks | optional: the links the NXS Hub runs off, as a bring-up of the other links leaves a link no declaration names. On a port that is not up, the scan reads each such link that does not lock with the other links held off. A block without it runs every link |
 
 ### 5.4 Frame sync and gain
 
 `nxs describe` judges a declared `gain`, the NXS Hub node's or a connector camera node's, by the laws `nxs up` holds before its first bus write. Under frame sync the gain locks a pair of one sensor kind that takes the pulse. In free run it locks the camera links with a declared `exposure`. Each head then takes it by the gain law its personality's `CAMERA_MAP` record states. A gain below the floor, past the ceiling or between two steps is refused naming the gains that fit.
 
-`nxs up` writes the gain once by the `gain` schedule of the port's graph image. Every head takes it as a GAIN commit in millidecibels: an NXS Pod's head on its camera door, a bare head on its camera block.
+`nxs up` writes the gain in the `up` schedule of the port's graph image, after the frame sync and before the frame count. Every head takes it as a GAIN commit in millidecibels: an NXS Pod's head on its camera door, a bare head on its camera block.
 
-Under frame sync the NXS Hub's generator runs one pulse per frame over the free-running port. The port's `sync` schedule then converts the synced heads. An NXS Pod's head converts by a RUN commit of the `fast` preset on the link's map, its NXS Pod running the personality's trigger entry. No window moves, so both links keep their video. A bare head converts by a commit of its trigger row on its camera block. The commit goes through the NXS Hub's broadcast window at the head's own host address.
+Under frame sync the NXS Hub's generator runs one pulse per frame over the free-running port. The port's `up` schedule then converts the synced heads, before the host counts their frames. An NXS Pod's head converts by a RUN commit of the `fast` preset on the link's map, its NXS Pod running the personality's trigger entry. No window moves, so both links keep their video. A bare head converts by a commit of its trigger row on its camera block. The commit goes through the NXS Hub's broadcast window at the head's own host address.
 
 The `free` schedule turns the generator off, and an NXS Pod's head returns by a RUN commit of the `freerun` preset. A bare head returns by its camera block's trigger row, which the same schedule commits.
 
@@ -869,7 +870,7 @@ Every link carries its `nxs_pods`: the NXS Pod connected between serializer and 
 The declaration states the same chain as nodes. A camera node's `type` is its cam personality's compatible, and its parameters pick the mode and the rate. Each NXS Pod is an NXS Pod node between its camera node and the link's serializer node, which feeds the link. The NXS Hub's `csi_lanes` pins the two lanes the host's `cam0` carries, which the solver would settle unpinned:
 
 ```yaml
-nxs: "1.3"
+nxs: "1.4"
 nodes:
   host:
     type: jetson
@@ -918,21 +919,21 @@ connections:
   camera-cam0-a.gain: [camera-cam0-b.gain_in]
 ```
 
-The executor's tick in `nxsd` copies the leader's gain into the follower's head while both links are up, once a look when the two differ. The NXS Hub's law judges whether the pair runs one gain, and `nxs generate` writes the connection for a pair it gives one gain. That value connection joins two cameras of one port, and a port takes one.
+The executor's tick in `nxsd` copies the leader's gain into the follower's head while both links are up, once a look when the two differ. The NXS Hub's law judges whether the pair runs one gain. `nxs generate` writes no such connection, so the declaration takes the line above by hand. That value connection joins two cameras of one port, and a port takes one. The copy needs a camera door on each of the two, an NXS Pod's or an NXS Camera's. With a bare head in the pair each camera runs its own exposure loop, and `nxs compose` says so.
 
 ## 7. Validation
 
 Five gates, in the order they catch:
 
 1. **Strict parsing.** `nxs-hub.yaml`, the carrier defaults and the facts files reject unknown keys and malformed values at load. The refusal names the offending file and key. A limit names its source, `datasheet` or `driver`, and a mode's `sony:` row names its section. A chart names captured wait registers only. The loader validates a table row's register and value against the profile's widths. It refuses a wider value rather than masking it on the bus.
-2. **The compiler.** `nxs personality check <dir> -o <name>.nxs` compiles the cam personality with no device and prints the budget. The budget is bytes per block, the dispatch overhead per `select()`, the trailer against its cap. The compiler refuses a host-side hook on a camera class and a program over the cap. It also refuses a `mode` value set that does not cover the offered modes in order.
+2. **The compiler.** `nxs personality check <dir> -o <name>.nxs` compiles the cam personality with no device and prints the budget. The budget is bytes per block, the dispatch overhead per `select()`, the trailer against its cap. The compiler refuses a host-side hook on a camera class and a program over the cap. It also refuses a `mode` value set that does not cover the offered modes in order. It refuses a class but a native head's that declares no `I2C_ADDRS`, naming the facts' `meta.i2c_addr`. The NXS Pod runs a head at its image's address alone.
 
    Without `-o`, `nxs personality check <dir>` compiles the image `run upload` sends and writes no file. It checks the schema, the behaviour module beside the yaml, and a table file for every offered mode. It prints `ok` only for an image under the 8192 B cap. A source `run upload` refuses, such as a module with no behaviour class, is refused with the upload's line. `nxs personality records <path>` prints the trailer records a cam personality compiles to, record by record, with the `PARAMS` rows one per line. The path is a directory, one file of a pair, a compiled `.nxs` or an installed name, and `--hex` adds each record's bytes.
 3. **Laws at compose time.** Every family law fires before the first byte goes to the bus. `nxs compose --dry-run` runs the whole solver with no hardware and prints each port's graph image.
 4. **The forbidden scan.** The solver scans every composed stream against each chip's `runtime_forbidden` set, and a hit refuses it.
 5. **Golden sequences.** An NXS Hub directory may pin byte-exact reference streams (`golden:` in `nxs-hub.yaml`) and test that the solver reproduces them. The test compares the host's serdes stream write for write. It also compares the compiled image's sensor write stream against the captured full-chain program's sensor writes. That is the regression anchor for a bring-up proven on hardware. The NXS Hub directory's own test suite runs the comparison.
 
-Then prove the personality on the bench the way any camera bring-up is proven. Run `nxs describe <port>`, then `nxs <nxs-pod> run upload <name>`, `nxs up <port>` and `nxs describe <port>`. `nxs up` counts two seconds of frames on every camera link and refuses a rate the rig does not deliver. So a mode that comes up delivers its rate on this rig, and `nxs describe <port>` reads that rate back as its verified line.
+Then prove the personality on the bench the way any camera bring-up is proven. Run `nxs describe <port>`, then `nxs <nxs-pod> run upload <name>`, `nxs up <port>` and `nxs describe <port>`. `nxs up` counts two seconds of frames on every camera link and refuses a rate the rig does not deliver. So a mode that comes up delivers its rate on this rig.
 
 Lock bits on serializer links routinely read locked while frames are not delivering. So judge streams by delivered frames over time, never by a lock register alone. A sustained run over minutes, not seconds, records the camera node's topics with `ros2 bag record`.
 

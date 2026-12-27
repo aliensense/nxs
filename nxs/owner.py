@@ -15,34 +15,42 @@ call answers how it ended."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import functools
 import re
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import threading
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from nxs import _libnxs_context as context
 from nxs import _libnxs_graph as graph
 from nxs import _libnxs_root as libroot
 from nxs import blocks, runners
 from nxs._generated_constants import NxsMap
-from nxs.image_program import load
 from nxs.records import graph as rg
 from nxs.records import programs as rp
 
 #: What a program answers where its change takes effect at the next boot (`NXS_EREBOOT`, nxs.h).
 REBOOT = 1025
+#: The entry a status pass asks the readiness of the owner's block by (`NXS_OWNER_READINESS`, nxs.h).
+READINESS_ENTRY = graph.NONE
+#: The program that answers that readiness, by its name among the block's programs: 0 where the owner serves.
+READINESS = "readiness"
 
 
 @dataclasses.dataclass(frozen=True)
 class RootStep:
     """A step a program states for an administrator: the line it says, the
-    command that takes it, without `sudo`, and the staged directory's name
-    under `<store>/staged/`, None for none."""
+    command that takes it, without `sudo`, the staged directory's name
+    under `<store>/staged/`, None for none, and the boot files it lands,
+    each by the machine's path and the sha256 of its bytes, which a done
+    step records as landed (`store.boot_file_landed`)."""
 
     line: str
     argv: Tuple[str, ...]
     staged: Optional[str] = None
+    lands: Tuple[Tuple[str, str], ...] = ()
 
 
 def _no_stage(step: RootStep) -> None:
@@ -84,14 +92,16 @@ def node_install(install: Callable[..., None]) -> int:
 class Ended:
     """How a call on a root ended: what the library returned, where the run
     ended (`nxs._libnxs_graph.GraphReport`), the root's Context as the call
-    left it, the values a set or a row read answered, and the consumers a
-    park's wait left running past their stop grace (`Holder.down`)."""
+    left it, the values a set or a row read answered, the consumers a
+    park's wait left running past their stop grace (`Holder.down`), and the
+    root steps the root's programs staged during the call."""
 
     rc: int
     report: graph.GraphReport
     record: context.ContextRecord
     values: Tuple[int, ...] = ()
     left: Tuple[str, ...] = ()
+    steps: Tuple[RootStep, ...] = ()
 
     @property
     def state(self) -> str:
@@ -112,9 +122,10 @@ def _named(held: Mapping[str, Any], name: str, fact: str) -> Any:
     return held[name]
 
 
-def _read_records(image: bytes) -> rg.GraphRecords:
-    """The records of `image`, which name its blocks, schedules, resources and program rows."""
-    return rg.read_records({int(t): bytes(p) for t, p in load(image).trailer})
+def _image_records(composed: Any) -> rg.GraphRecords:
+    """The records of the image of the root `composed`, which name its blocks, schedules, resources and program
+    rows. RecordError, naming the root, for an image a reader refuses."""
+    return rg.read_image(composed.image, composed.name)
 
 
 def _closed(root: str, member: str) -> LookupError:
@@ -137,11 +148,13 @@ class _Calls:
             return Ended(rc, report, ctx.read())
 
     def stage(self, step: RootStep) -> None:
-        # A run with no open root keeps no root step: `staged` needs the root open.
+        # A run with no open root keeps no root step: an open root's request carries them on its end.
         _no_stage(step)
 
-    def up(self) -> Ended:
+    def up(self, resources: int) -> Ended:
         o = self._owner
+        if resources:
+            raise _closed(o._composed.name, "up of named resources")
         return self._call(lambda ctx: graph.up2(o._hold, o._composed.image, o, ctx))
 
     def run(self, schedule: int, resource: Optional[int]) -> Ended:
@@ -184,9 +197,6 @@ class _Calls:
         del now_us
         raise _closed(self._owner._composed.name, "step")
 
-    def staged(self) -> Tuple[RootStep, ...]:
-        raise _closed(self._owner._composed.name, "staged")
-
     def open_root(self) -> libroot.Root:
         raise _closed(self._owner._composed.name, "open_root")
 
@@ -202,26 +212,33 @@ class _Kept:
     def __init__(self, owner: "Owner", root: libroot.Root) -> None:
         self._owner = owner
         self._root = root
-        self._staged: List[RootStep] = []
+        # The steps of the request each thread runs: a request's programs run on its caller's thread, and a due
+        # work's on the root's own, which no caller's end takes.
+        self._staged = threading.local()
 
     def stage(self, step: RootStep) -> None:
-        self._staged.append(step)
+        if (staged := getattr(self._staged, "steps", None)) is not None:
+            staged.append(step)
 
     def _request(self, asked: libroot.Asked) -> Ended:
-        """One request in its turn: the Context is the store's, where the root keeps it."""
-        self._staged = []
-        out = self._root.request(asked)
+        """One request in its turn: the Context is the store's, where the root keeps it, and its end carries the
+        root steps its programs staged on this thread."""
+        self._staged.steps = staged = []
+        try:
+            out = self._root.request(asked)
+        finally:
+            self._staged.steps = None
 
         return Ended(int(out.rc), graph._graph_report(out.report), context.read(self._owner._composed.name),
-                     tuple(int(v) for v in out.values[:out.count]))
+                     tuple(int(v) for v in out.values[:out.count]), steps=tuple(staged))
 
     def image(self, composed: Any) -> None:
         self._owner._rebind(composed)
         if (rc := self._root.image(composed.image)) != 0:
             raise OSError(-rc, f"{composed.name}: the root takes no image of {len(composed.image)} bytes")
 
-    def up(self) -> Ended:
-        return self._request(libroot.Asked(work=libroot.Work.UP))
+    def up(self, resources: int) -> Ended:
+        return self._request(libroot.Asked(work=libroot.Work.UP, resources=resources))
 
     def park(self) -> Ended:
         return self._request(libroot.Asked(work=libroot.Work.PARK))
@@ -259,11 +276,7 @@ class _Kept:
         return self._root.read()
 
     def step(self, now_us: int) -> Tuple[int, int]:
-        self._staged = []
         return self._root.step(now_us)
-
-    def staged(self) -> Tuple[RootStep, ...]:
-        return tuple(self._staged)
 
     def open_root(self) -> libroot.Root:
         return self._root
@@ -284,14 +297,18 @@ class Owner(graph.GraphEnv):
     `hold` the handle the calls take, which the owner's block gives and the
     caller keeps open, and `programs` the programs that block runs itself,
     by name: the image maps each entry of the block's steps to a program
-    row's name. `kept` answers an image by its name and CRC, `say` takes
-    each line of a run. A `transient` owner runs in a Context no store keeps.
+    row's name. The program `READINESS`, where the block names one,
+    answers a status pass's ask of the block's readiness, else the owner
+    names none. `kept` answers an image by its name and CRC, `say` takes
+    each line of a run, and `log` each line its programs say (`Run.log`).
+    A `transient` owner runs in a Context no store keeps.
     The constructor opens nothing. `open` opens the root, `close` closes it,
     and the owner is a context manager over the two."""
 
     def __init__(self, composed: Any, hold: Any, programs: Mapping[str, Program],
                  kept: Optional[Callable[[str, int], Optional[bytes]]] = None,
-                 say: Optional[Callable[[str], None]] = None, transient: bool = False) -> None:
+                 say: Optional[Callable[[str], None]] = None, transient: bool = False,
+                 log: Callable[[str], None] = print) -> None:
         super().__init__()
         self._composed = composed
         self._hold = hold
@@ -299,6 +316,7 @@ class Owner(graph.GraphEnv):
         self._kept = kept
         self._say = say
         self._transient = transient
+        self._log = log
         self._files: Mapping[Tuple[str, int], bytes] = {}
         self._raised: Optional[str] = None
         self._path: Any = _Calls(self)
@@ -337,12 +355,15 @@ class Owner(graph.GraphEnv):
 
     def owner(self, block: int, entry: int, resource: Optional[int], value: int) -> int:
         # The programs are the root's own block's, the image's first: no other block runs through its owner.
+        if entry == READINESS_ENTRY:
+            ready = self._programs.get(READINESS) if block == 0 else None
+            return -errno.ENOENT if ready is None else int(ready(Run(self._resource(resource), value)))
         name = self._entries.get(entry) if block == 0 else None
         program = self._programs.get(name) if name is not None else None
         if program is None:
             self.log(self._unrun(block, entry, name))
             return -errno.ENOTSUP
-        rc = int(program(Run(self._resource(resource), value, self._path.stage)))
+        rc = int(program(Run(self._resource(resource), value, self._path.stage, self._log)))
 
         return -REBOOT if rc == REBOOT else rc
 
@@ -365,9 +386,11 @@ class Owner(graph.GraphEnv):
         if programs is not None:
             self._programs = dict(programs)
 
-    def up(self) -> Ended:
-        """Bring the root up by the per-resource policy."""
-        return self._path.up()
+    def up(self, resources: int = 0) -> Ended:
+        """Bring the root up by the per-resource policy, or on a live root join each resource whose bit
+        `resources` sets (a bit for each resource row) that is down or parked, touching no resource that is up
+        (`NXS_ROOT_UP`). A root that is not live runs its whole bring-up. 0 for the whole bring-up."""
+        return self._path.up(resources)
 
     def park(self) -> Ended:
         """Park the open root: its PARK programs, then its park."""
@@ -435,10 +458,6 @@ class Owner(graph.GraphEnv):
         """The open root's snapshot (`nxs_root_read`)."""
         return self._path.read()
 
-    def staged(self) -> Tuple[RootStep, ...]:
-        """The root steps the programs of the open root's last call stated."""
-        return self._path.staged()
-
     def open_root(self) -> libroot.Root:
         """The root `open` opened, which a resident steps (`nxs._libnxs_resident.Resident.add`)."""
         return self._path.open_root()
@@ -461,7 +480,7 @@ class Owner(graph.GraphEnv):
     @functools.cached_property
     def _records(self) -> rg.GraphRecords:
         """The image's records, which name its blocks, schedules, resources and program rows."""
-        return _read_records(self._composed.image)
+        return _image_records(self._composed)
 
     @functools.cached_property
     def _entries(self) -> Dict[int, str]:
@@ -561,7 +580,7 @@ def worded(composed: Any, block_of: Callable[[str], Optional[Any]], say: Callabl
     where its block words nothing, its cause in the runner's words. `own`
     takes besides each line a block logs of its own in its block's words,
     which is what the run changed."""
-    records = _read_records(composed.image)
+    records = _image_records(composed)
     kept: Dict[str, str] = {}
 
     def said(line: str) -> None:
@@ -572,6 +591,16 @@ def worded(composed: Any, block_of: Callable[[str], Optional[Any]], say: Callabl
             say(line)
         if owned and own is not None:
             own(words)
+
+    return said
+
+
+def passed_over(say: Callable[[str], None]) -> Callable[[str], None]:
+    """`say` for the lines said inside a root's run: a line whose reader is gone (`ConnectionError`), as a client
+    that left or a closed output, is dropped, since it would end the run as a step that failed."""
+    def said(line: str) -> None:
+        with contextlib.suppress(ConnectionError):
+            say(line)
 
     return said
 
@@ -631,4 +660,4 @@ def _step_of(records: rg.GraphRecords, schedule: str, index: int) -> Optional[An
     return steps[index] if index < len(steps) else None
 
 
-__all__ = ["Ended", "Owner", "Program", "REBOOT", "RootStep", "Run", "SOFT", "worded"]
+__all__ = ["Ended", "Owner", "Program", "REBOOT", "RootStep", "Run", "SOFT", "passed_over", "worded"]

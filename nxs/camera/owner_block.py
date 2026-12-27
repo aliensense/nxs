@@ -21,10 +21,12 @@ declaration writes it (`fresh()`) answers the block's `fresh`."""
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from nxs import blocks
-from nxs.camera import connector
+from nxs.camera import capture_file, connector
+from nxs.camera.port import Way
 from nxs.camera.port_laws import OwnerPackage
 from nxs.compose import Plan, Program
 from nxs.description import Description
@@ -34,7 +36,7 @@ from nxs.host.connectors import DRIVERS
 from nxs.laws import Found
 from nxs.records.parameters import fixed_row
 from nxs.records.ports import Port, PortDirection, PortType
-from nxs.roots import Composed, RootView, Solved
+from nxs.roots import Composed, RootView, Solved, resources
 
 #: The owner's programs of a root's up schedule before its links come up: its files, its buses and its boot
 #: table, so the links come up on a booted port.
@@ -139,6 +141,12 @@ class OwnerBlock:
         """The package's hold of the bus of the root `composed`."""
         return self._package.hold(composed)
 
+    def claim(self, composed: Composed, resource: str) -> Optional[str]:
+        """The claim of the link whose resource `resource` the root `composed` holds, as its capture file names
+        it (`capture_file.claim`): the name a pipeline that opens the link itself takes. None for a resource no
+        capture file holds."""
+        return capture_file.claim(composed.name, composed.resources[resources(composed)[resource]])
+
     def programs(self, composed: Composed, view=None) -> Mapping[str, Program]:
         """The package's programs for the root `composed`, by program row name, a root read back from a
         generation read through the generation's `view` where one is handed."""
@@ -180,12 +188,41 @@ class OwnerBlock:
         where the boot holds the root. It opens no hold."""
         return self._package.booted(composed)
 
+    def remarks(self, composed: Composed) -> List[str]:
+        """The line of a gain connection of the root `composed` that nothing copies (`record.uncopied`): it names
+        each camera of the two that sits behind no NXS Pod. The port runs all the same, each camera on its own
+        exposure loop."""
+        from nxs.host import record
+
+        found = record.uncopied(composed)
+        if found is None:
+            return []
+        leader, follower, bare = found
+
+        return [f"{composed.name}: {follower} does not follow the gain of {leader}: {' and '.join(bare)} "
+                f"{'have' if len(bare) > 1 else 'has'} no NXS Pod, so each camera runs its own auto exposure"]
+
+    def outdated(self, composed: Composed, directory: Path) -> Optional[str]:
+        """The fact where a capture file of the root `composed` under the generation directory `directory`
+        names another frame library than the installed package lays (`OwnerFacts.frames`), as after the
+        package was installed at another path; None where each names that library, and for a root with no
+        capture file."""
+        frames = self._package.frames()
+        library = frames[0] if frames is not None else None
+        named = next((one for one in capture_file.libraries(directory, composed.name) if one != library), None)
+        if named is None:
+            return None
+
+        return (f"its capture file names the frame library {named}, and the installed {self._package.name} package "
+                f"lays {library or 'none'}")
+
     def refuse(self, composed: Composed) -> None:
         """Refuse the root `composed` where its owner's capture rows take no frame of the modes its
         stream places run (`table.refuse_capture`), in the declaration's words: the owner's
         rows of the root's connector, each composed camera link whose camera states its laws at its
         place's mode and part (`_judged`), and the table its boot table carries (`boot_table`), a
-        described place's stream first (`boot_table.refuse_described`). An owner that states none of
+        described place's stream first (`boot_table.refuse_described`), then the exposure loops the
+        links' records leave running (`_refuse_loops`). An owner that states none of
         the rows has nothing to judge, unless its package names the rows it captures by
         (`capture_rows`): that owner is refused naming each it lacks, and its lines name its node.
         `blocks.Refused` at no place. An owner that states the table formats row boots the table, and
@@ -203,7 +240,9 @@ class OwnerBlock:
             return
         try:
             boot_table.refuse_described(rows, composed)
-            tables.refuse_capture(rows, _judged(composed), lambda: boot_table.boot_table(view, composed).table)
+            judged = _judged(composed)
+            tables.refuse_capture(rows, judged, lambda: boot_table.boot_table(view, composed).table)
+            _refuse_loops(rows, composed)
         except InfeasibleConfig as exc:
             raise blocks.Refused(exc.reason, exc.alternatives) from exc
         except blocks.Refused:
@@ -241,6 +280,39 @@ def _judged(composed: Composed) -> list:
                                  f"nodes.{cameras[place.link].camera.node}.parameters.mode")
             for place in boot_table.places(composed) if place.link in cameras and place.mode
             and (stated := port.camera_laws(place.link)) is not None]
+
+
+def _refuse_loops(rows: Any, composed: Composed) -> None:
+    """Refuse the camera links behind the root `composed`'s NXS Hub where the records compose writes for
+    them leave more auto-exposure loops running than the owner's rows `rows` run at once
+    (`table.refuse_loops`): each link a declared gain does not lock or hold and no gain connection makes a
+    follower, on a port the host owns (`record.loops`). Its ways out are those of `_ways` that compose
+    (`port.composing`). A root with no NXS Hub runs one camera."""
+    from nxs.camera.port import PortView, composing
+    from nxs.host import record, table as tables
+
+    port = PortView.of(composed.view)
+    if port.nxs_hub is None or rows.exposure_loops is None:
+        return
+    placed = record.places(composed)
+    running = [placed[index].link for index in
+               record.loops(composed, {index: (place.camera, place.compatible) for index, place in placed.items()})]
+    if len(running) > rows.exposure_loops:
+        tables.refuse_loops(rows, running, composing(composed.view, _ways(port.nxs_hub.node, running[0])))
+
+
+def _ways(nxs_hub: str, first: str) -> List[Way]:
+    """The ways out of a refusal of the exposure loops on the port of the NXS Hub `nxs_hub`, each with the
+    lines it takes: its frame sync, its declared gain, alone under a frame sync and beside its exposure in
+    free run, and the first link that runs a loop, `first`, alone, in free run where the port is synced,
+    since frame sync runs a pair."""
+    from nxs.camera import laws
+
+    at = f"nodes.{nxs_hub}.parameters"
+
+    return [f"{at}.{laws.SYNC_ROW}: fsync",
+            [f"{at}.gain, which locks both cameras", f"{at}.gain and {at}.exposure, which lock both cameras"],
+            [f"link {first} alone", f"link {first} alone, with {at}.{laws.SYNC_ROW}: free"]]
 
 
 def _refuse_unstated(view: RootView, suffixes: Sequence[str]) -> None:

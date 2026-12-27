@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
+from nxs.store import load_yaml
 
 from nxs._generated_constants import NxsDriverImage, NxsMap
 from nxs.opcodes import Op
@@ -120,6 +121,19 @@ class CamPersonality(RegisterClickPersonality):
         else:
             self._refuse_native_facts()
         self._refuse_host_hooks()
+        super()._validate_class()
+
+    def _i2c_addrs_step(self) -> str:
+        """What a pod does with a camera head's address, and the declaration that gives the one its facts
+        state as `meta.i2c_addr`."""
+        facts = self._pair_facts()
+        meta = (facts.raw("meta") or {}) if facts is not None else {}
+        try:
+            stated = f"[0x{int(str(meta['i2c_addr']), 0):02X}], its facts' meta.i2c_addr"
+        except (KeyError, TypeError, ValueError):
+            stated = "[<address>], the head's 7-bit address its facts state as meta.i2c_addr"
+
+        return f"runs a camera head only at an address its image carries: declare I2C_ADDRS = {stated}"
 
     def _refuse_host_hooks(self) -> None:
         """Refuse a measure loop, a `measure()` and any attribute of the
@@ -164,7 +178,7 @@ class CamPersonality(RegisterClickPersonality):
         if yaml_path is None or not yaml_path.is_file():
             return
         try:
-            facts = yaml.safe_load(yaml_path.read_text())
+            facts = load_yaml(yaml_path.read_text())
         except (yaml.YAMLError, OSError) as exc:
             raise CompileError(f"{yaml_path}: {exc}") from None
         meta = facts.get("meta") if isinstance(facts, dict) else None
@@ -207,7 +221,7 @@ class CamPersonality(RegisterClickPersonality):
         try:
             if yaml_path.parent.name == yaml_path.stem:
                 return Facts(yaml_path.parent)
-            return Facts.from_data(yaml.safe_load(yaml_path.read_text()), yaml_path.stem)
+            return Facts.from_data(load_yaml(yaml_path.read_text()), yaml_path.stem)
         except (ContractError, yaml.YAMLError, OSError) as exc:
             raise CompileError(f"{yaml_path}: {exc}") from None
 

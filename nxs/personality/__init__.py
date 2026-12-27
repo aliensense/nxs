@@ -48,8 +48,9 @@ NODE_NAMES = {
     **dict.fromkeys(("ADDRESS", "FIRMWARE", "MODULE_PINS", "NODE_ID", "POD_COMPATIBLE", "pod_from_records",
                      "pod_product", "port_rows"), "description_pod"),
     **dict.fromkeys(("FIRMWARE_REFUSALS", "OLD_BUILD", "WRONG_DOOR", "FirmwareRefusal", "errno_name",
-                     "exc_detail", "firmware_refusal"), "device_errors"),
+                     "exc_detail", "firmware_refusal", "key_refusal"), "device_errors"),
     "firmware_store": "firmware_store",
+    "would_erase": "losses",
 }
 
 
@@ -91,6 +92,7 @@ __all__ = [
     "firmware_refusal",
     "firmware_store",
     "freeze_device",
+    "key_refusal",
     "open_device",
     "pod_from_records",
     "pod_product",
@@ -105,4 +107,5 @@ __all__ = [
     "status_device",
     "store_image",
     "time_push",
+    "would_erase",
 ]

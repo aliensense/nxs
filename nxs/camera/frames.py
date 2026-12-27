@@ -18,11 +18,11 @@ from nxs.camera import _frames_abi
 #: How long one wait for a frame lasts.
 WAIT_NS = 2_000_000_000
 #: The step a refusal beside a lone holder of the link names (`nxs::cam::say_lone_next_step`).
-LONE_NEXT_STEP = ("  - end it: the link's owner then serves every consumer "
+LONE_NEXT_STEP = ("  - end it: the link's owner, where the declaration draws one, then serves every consumer "
                   "(nxs-camera {port} {link} where nxsd is stopped)")
 #: The refusal of a link nobody serves: its frames are its owner's, and this module starts none.
-UNSERVED = ("{port}/{link}: no owner serves the link's frames: start nxsd, or run nxs-camera {port} {link} "
-            "where nxsd is stopped")
+UNSERVED = ("{port}/{link}: no owner serves the link's frames: where the declaration draws the link's camera node, "
+            "start nxsd, or run nxs-camera {port} {link} where nxsd is stopped")
 
 
 @dataclasses.dataclass(frozen=True)

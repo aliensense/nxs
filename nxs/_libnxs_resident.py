@@ -19,7 +19,7 @@ import threading
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from nxs import _libnxs_root as libroot
-from nxs.row_bounds import ARGS, TEXT, room
+from nxs.row_bounds import ARGS, GRACE_MS, OPEN_MS, TEXT, room
 
 #: Bounds of the header: roots, rows per root, followed values per root, needs and inputs per row.
 ROOTS, ROWS, FOLLOWED, NEEDS, INPUTS = 16, 8, 8, 4, 8
@@ -54,7 +54,7 @@ class Row(ctypes.Structure):
     _fields_ = [("name", _NAME), ("argv", ctypes.POINTER(ctypes.c_char_p)),
                 ("env", ctypes.POINTER(ctypes.c_char_p)), ("claim", ctypes.c_char_p), ("needs", Value * NEEDS), ("inputs", Value * INPUTS),
                 ("num_needs", _U8), ("num_inputs", _U8), ("resource", _U8), ("restarts", _U8), ("on_error", _U8),
-                ("reserved", _U8 * 3), ("open_ms", _U16), ("grace_ms", _U16), ("tail", _U8 * 60)]
+                ("starts_together", _U8), ("reserved", _U8 * 2), ("open_ms", _U16), ("grace_ms", _U16), ("tail", _U8 * 60)]
 
 
 class State(ctypes.Structure):
@@ -78,7 +78,7 @@ class _Env(ctypes.Structure):
 
 
 def _declare(lib) -> None:
-    """The eleven calls of `nxs_resident.h` declared on `lib`."""
+    """The thirteen calls of `nxs_resident.h` declared on `lib`."""
     handle, name = ctypes.c_void_p, ctypes.c_char_p
     for call, restype, args in (
             ("nxs_resident_open", handle, [ctypes.POINTER(_Env), ctypes.POINTER(ctypes.c_int)]),
@@ -87,6 +87,8 @@ def _declare(lib) -> None:
             ("nxs_resident_rows", ctypes.c_int, [handle, name, ctypes.POINTER(Row), ctypes.c_size_t]),
             ("nxs_resident_follow", ctypes.c_int, [handle, name, ctypes.POINTER(Value), ctypes.c_size_t]),
             ("nxs_resident_ended", ctypes.c_int, [handle, name, ctypes.POINTER(State), ctypes.c_size_t]),
+            ("nxs_resident_hold", ctypes.c_int, [handle, name]),
+            ("nxs_resident_release", ctypes.c_int, [handle, name]),
             ("nxs_resident_listen", ctypes.c_int, [handle, ctypes.c_int]),
             ("nxs_resident_run", ctypes.c_int, [handle]),
             ("nxs_resident_stop", ctypes.c_int, [handle, ctypes.c_int]),
@@ -111,18 +113,21 @@ def _strings(items: Sequence[str]) -> ctypes.Array:
 
 def row(name: str, argv: Sequence[str], env: Sequence[str] = (), claim: Optional[str] = None,
         needs: Sequence[Value] = (), inputs: Sequence[Value] = (), resource: int = NONE, restarts: int = 2,
-        on_error: int = NONE, open_ms: int = 8192, grace_ms: int = 8192) -> Tuple[Row, Tuple[ctypes.Array, ...]]:
-    """One row and the arrays its pointers name, which must live until `Resident.rows` returns.
+        on_error: int = NONE, open_ms: int = OPEN_MS, grace_ms: int = GRACE_MS,
+        starts_together: bool = False) -> Tuple[Row, Tuple[ctypes.Array, ...]]:
+    """One row and the arrays its pointers name, which must live until `Resident.rows` returns. `starts_together`
+    states that the root's receiver starts its resources' channels together.
     ValueError past the header's bounds (`room`)."""
     if len(needs) > NEEDS or len(inputs) > INPUTS:
         raise ValueError(f"{name}: a row holds {NEEDS} needs and {INPUTS} inputs at most")
-    if (past := room(name, argv, env)) is not None:
+    if (past := room(name, argv, env, open_ms)) is not None:
         raise ValueError(past)
     kept = (_strings(argv), _strings(env))
     out = Row(name=name.encode(), argv=ctypes.cast(kept[0], ctypes.POINTER(ctypes.c_char_p)),
               env=ctypes.cast(kept[1], ctypes.POINTER(ctypes.c_char_p)),
               claim=claim.encode() if claim is not None else None, num_needs=len(needs), num_inputs=len(inputs),
-              resource=resource, restarts=restarts, on_error=on_error, open_ms=open_ms, grace_ms=grace_ms)
+              resource=resource, restarts=restarts, on_error=on_error, starts_together=int(starts_together),
+              open_ms=open_ms, grace_ms=grace_ms)
     for i, value in enumerate(needs):
         out.needs[i] = value
     for i, value in enumerate(inputs):
@@ -186,6 +191,16 @@ class Resident:
         if n < 0:
             raise OSError(-n, os.strerror(-n), root)
         return tuple(state.name.decode(errors="replace") for state in out[:min(n, ROWS)])
+
+    def hold(self, root: str) -> int:
+        """End the root's consumers and keep them ended until `release`, as around a bring-up: 0 once each
+        exited, or a negative errno, -ENOENT for a root the resident does not step."""
+        return _lib().nxs_resident_hold(self._handle, root.encode())
+
+    def release(self, root: str) -> int:
+        """Give back one `hold` of the root, whose consumers start again once none stands: 0 or a negative
+        errno."""
+        return _lib().nxs_resident_release(self._handle, root.encode())
 
     def listen(self, fd: int) -> int:
         """Serve the listening socket `fd`: 0 or a negative errno."""

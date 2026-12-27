@@ -5,6 +5,8 @@ here for the DSL."""
 
 from __future__ import annotations
 
+from typing import Optional
+
 from nxs._generated_constants import FieldSemantics, NxsDriverImage, NxsMap
 from nxs.personality.dsl.errors import CompileError
 from nxs.image_model import (FIELD_TYPES, ParamDescriptor, PatchEntry, Show,
@@ -41,6 +43,37 @@ def infer_semantic(field_name: str) -> int:
     Matching is exact, case-insensitive, after alias folding."""
     key = field_name.lower()
     return FIELD_SEMANTICS.get(_SEMANTIC_ALIASES.get(key, key), 0)
+
+
+def whole_vectors(compiled) -> None:
+    """CompileError for the personality `compiled` with the mount rotation's row whose output fields leave an axis of
+    an acceleration, a rate or a magnetic field out: every reader turns whole vectors alone, so that one would come
+    out unturned with no word. Its author's check and install ask it. The load of a declaration does not, since at
+    rotation 0 the values are right (`turned`)."""
+    if rotation(compiled) is None:
+        return
+    buckets, slots = FieldSemantics.FIELD_SEMANTIC_BUCKET, FieldSemantics.FIELD_SEMANTIC_SLOT
+    codes = [field.get("semantic", 0) for field in compiled.output_fields]
+    for bucket in (FieldSemantics.SubjectBucket.ACCELERATION, FieldSemantics.SubjectBucket.ANGULAR_VELOCITY,
+                   FieldSemantics.SubjectBucket.MAGNETIC_FIELD):
+        axes = sorted((code for code, of in buckets.items() if of == bucket), key=lambda code: slots[code])
+        there = [SEMANTIC_NAMES[code] for code in axes if code in codes]
+        if there and len(there) < len(axes):
+            missing = " and ".join(f"no {SEMANTIC_NAMES[code]}" for code in axes if code not in codes)
+            raise CompileError(f"the orientation row turns whole vectors, and {' and '.join(there)} "
+                               f"come{'s' if len(there) == 1 else ''} with {missing}: drop the row, or declare the axis")
+
+
+def turned(compiled) -> None:
+    """`whole_vectors` of the personality `compiled` where it runs at a mount rotation other than 0."""
+    row = rotation(compiled)
+    if row is not None and row.current:
+        whole_vectors(compiled)
+
+
+def rotation(compiled) -> Optional[ParamDescriptor]:
+    """The mount rotation's row of the personality `compiled`, None where it declares none."""
+    return next((row for row in compiled.params if row.id == NxsMap.ParamId.MOUNT_ORIENTATION), None)
 
 
 # Descriptor caps shared with the firmware image parser.

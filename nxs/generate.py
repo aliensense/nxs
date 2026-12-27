@@ -15,15 +15,16 @@ writes each node of the declaration with the rows it serves after one status pas
 from __future__ import annotations
 
 import copy
+import dataclasses
 import os
 import shutil
 import tempfile
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from nxs import blocks, generate_draw, generate_ran, generate_resident, laws
 from nxs.personality import generate_sweep
 from nxs.finding import Finding, LockRefused
-from nxs.suite import generate_passes, release_key, schema, write
+from nxs.suite import generate_passes, land, release_key, schema, write
 
 #: The comment on the type line of a node a new declaration states and the scan cannot identify.
 UNVERIFIED = "unverified: the personality cannot identify its head"
@@ -41,35 +42,56 @@ def generate(config_path: str, dry_run: bool = False, beside: Optional[generate_
     for the one its output fits. Returns the report and what was written. Refused where no installed
     package claims this machine, and before any read where the host offers no connector `connector`
     (`generate_sweep.connector_named`)."""
+    return _asked(config_path, dry_run, beside, connector, False)
+
+
+def again(config_path: str, beside: Optional[generate_resident.Beside] = None) -> Dict[str, Any]:
+    """The declaration at `config_path` written again from the rig, as `generate` writes a new one. The file
+    that stands there is read no more than a missing one, and gives way to the new one where the scan
+    changes the document it starts from. `nxs generate --draw` writes a file of the form before the graph
+    so. Returns and refuses as `generate` does."""
+    return _asked(config_path, False, beside, None, True)
+
+
+def _asked(config_path: str, dry_run: bool, beside: Optional[generate_resident.Beside], connector: Optional[str],
+           anew: bool) -> Dict[str, Any]:
+    """The scan of `generate` over the block this machine is, `anew` over the file that stands there."""
     owner = blocks.claiming()
     if owner is None:
         raise blocks.Refused("no installed host package claims this machine", ["nxs install"])
     generate_sweep.connector_named(owner, connector)
 
-    return _scanned(config_path, dry_run, owner, beside or generate_resident.ALONE, connector)
+    return _scanned(config_path, dry_run, owner, beside or generate_resident.ALONE, connector, anew)
+
+
+def _stands(path: str) -> bool:
+    """Whether a declaration stands at `path`: a file that is not empty."""
+    return os.path.exists(path) and os.path.getsize(path) > 0
 
 
 def _scanned(path: str, dry_run: bool, owner, beside: generate_resident.Beside,
-             connector: Optional[str] = None) -> Dict[str, Any]:
+             connector: Optional[str] = None, anew: bool = False) -> Dict[str, Any]:
     """The declaration at `path`, else the release key and the node of `owner`, the block this machine is, laid
     over with each device that describes its outputs and that it lacks (`generate_sweep.described`), its cable
     on `connector` where the command line names one, then with what every scan law finds until a pass adds nothing
     (`generate_passes.scanned`), after nxsd's bring-ups end, each root's bus held for the scan
-    (`generate_resident`). A new declaration takes the NXS Pods on the buses no root holds besides (`_swept`)
+    (`generate_resident`), the laws told which roots run (`laws.beside`, as `beside` reads them). A new
+    declaration takes the NXS Pods on the buses no root holds besides (`_swept`)
     and what the running roots of the current generation run (`generate_ran.ran`, as `beside` reads them), and
     is written once. A kept one is never written, and a described device it lacks is said in a line. A run but
     a dry one writes what answered on the roots to hardware.yaml beside it (`_answered`), before the sweep. Each
     Cyphal device heard (`generate_sweep.devices`) is said in a line and listed, a new declaration takes it as a
     node, and a kept one that lacks it names it."""
-    kept = os.path.exists(path) and os.path.getsize(path) > 0
+    kept = not anew and _stands(path)
     fresh = getattr(owner, "fresh", lambda: laws.Found(owner.describe().name, owner.describe().type))()
     doc = schema.read_declaration(path) if kept else _new(fresh)
     start = copy.deepcopy(doc)
     settled = beside.settled()
     read = generate_sweep.described(fresh.node, owner, doc, connector, path, kept)
     generate_passes.lay(doc, read.lacked)
-    scan = _first_scan(path, doc, dry_run, (*settled, *booted(owner), *read.lines))
-    hardware = None if dry_run else _answered(path, _from_nothing(path, fresh, read.found, doc) if kept else doc)
+    with laws.beside(beside.running):
+        scan = _first_scan(path, doc, dry_run, (*settled, *booted(owner), *read.lines))
+        hardware = None if dry_run else _answered(path, _from_nothing(path, fresh, read.found, doc) if kept else doc)
     routes, held = _declared(path) if kept else ((), ())
     heard, said = generate_sweep.devices(routes, keep=not dry_run)
     scan, seeded = (scan, []) if kept else _seeded(doc, scan, fresh, owner, dry_run, heard, beside)
@@ -115,9 +137,10 @@ def _heard(scan: generate_passes.Scan, said: Sequence[str], heard: Sequence[gene
 
 def _new_written(doc, path: str, scan: generate_passes.Scan, changed: bool, dry_run: bool, kept: bool) -> None:
     """A new declaration `doc` written to `path` with its drawing, where the scan `changed` it on a run but a
-    dry one; a kept declaration is never written."""
+    dry one; a kept declaration is never written. It is laid over no file: one that stands there and is
+    written again gives way to it."""
     if changed and not (dry_run or kept):
-        _save(doc, path, dict.fromkeys(scan.unverified, UNVERIFIED))
+        save(doc, path, dict.fromkeys(scan.unverified, UNVERIFIED), anew=True)
         generate_draw.seeded(path)
 
 
@@ -197,58 +220,39 @@ def _answered(path: str, doc) -> str:
     """What answered, the nodes and the connections of `doc`, written to hardware.yaml beside the
     declaration at `path` under its header. Answers the file's path."""
     target = schema.hardware_path(path)
-    _land(target, HARDWARE_HEADER + write.render({key: doc[key] for key in ("nodes", "connections") if doc.get(key)}))
+    land(target, HARDWARE_HEADER + write.render({key: doc[key] for key in ("nodes", "connections") if doc.get(key)}))
 
     return target
 
 
-def _save(doc, path: str, notes: Optional[Mapping[str, str]] = None) -> None:
-    """`doc` saved at `path` (`write.save`) with the `notes` on its nodes' type lines, through the root
-    helper where this user may not write there: saved over a copy of the file in a directory of its
-    own, so its comments stay."""
-    try:
-        write.save(doc, path, notes)
-    except PermissionError:
-        with tempfile.TemporaryDirectory() as scratch:
-            staged = os.path.join(scratch, os.path.basename(path))
-            if os.path.exists(path):
-                shutil.copyfile(path, staged)
-            write.save(doc, staged, notes)
-            with open(staged, encoding="utf-8") as f:
-                _land(path, f.read())
-
-
-def _land(path: str, text: str) -> None:
-    """`text` at `path` whole, through the root helper where this user may not write there. The system
-    declaration's directory is first made for its group where it does not stand (`suite.declaration_directory`)."""
-    try:
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        temporary = f"{path}.tmp"
-        with open(temporary, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(temporary, path)
-    except PermissionError:
-        from nxs import suite
-        from nxs.install import privileged as root
-
-        suite.declaration_directory(path)
-        root.write_text(path, text)
+def save(doc, path: str, notes: Optional[Mapping[str, str]] = None, anew: bool = False) -> None:
+    """`doc` saved with the `notes` on its nodes' type lines (`write.save`) and landed at `path` whole, through
+    the root helper where this user may not write there (`suite.land`). The document is laid over a copy
+    of the file in a directory of its own, so its comments stay and the file itself is written once. `anew`
+    lays it over nothing: the file that stands there gives way to a new one."""
+    with tempfile.TemporaryDirectory() as scratch:
+        staged = os.path.join(scratch, os.path.basename(path))
+        if os.path.exists(path) and not anew:
+            shutil.copyfile(path, staged)
+        write.save(doc, staged, notes)
+        with open(staged, encoding="utf-8") as f:
+            land(path, f.read())
 
 
 def freeze(rig) -> List[str]:
     """Write each node of the loaded declaration `rig` with the rows it serves (`suite.write.set_rows`),
-    one status pass of each root this machine owns (`generate_passes.frozen`), and with what each node no
-    root reaches adopts (`_unreached`), once. Answers the lines: each node a root's pass changes with its
-    rows, then the file written (`_written`), then each unreached node's lines. A node that refuses the
+    one status pass of each root this machine owns (`generate_passes.frozen`), and with what each NXS Pod
+    adopts (`_adopted`), once. Answers the lines: each node a root's pass changes with its
+    rows, then the file written (`_written`), then each NXS Pod's lines. A node that refuses the
     freeze leaves the file as it is, and its lines alone are said."""
     return _freeze(rig, dry_run=False)[0]
 
 
 def _freeze(rig, dry_run: bool) -> Tuple[List[str], int]:
-    """The lines of the freeze of `rig` (`freeze`), writing nothing on a `dry_run`, and its status: 1 where a
-    node no root reaches did not freeze, else 0."""
+    """The lines of the freeze of `rig` (`freeze`), writing nothing on a `dry_run`, and its status: 1 where an
+    NXS Pod did not freeze, else 0."""
     doc, lines = _frozen(rig)
-    adopted = list(_unreached(rig, dry_run))
+    adopted = list(_adopted(rig, dry_run))
     said = [line for one in adopted for line in one.lines]
     status = 0 if all(one.ok for one in adopted) else 1
     if any(one.refuses for one in adopted):
@@ -258,7 +262,7 @@ def _freeze(rig, dry_run: bool) -> Tuple[List[str], int]:
             write.set_rows(doc, node, {**(doc["nodes"][node].get("parameters") or {}), **rows})
     if dry_run:
         return [*lines, f"dry run: would write {rig.path}", *said], status
-    _save(doc, rig.path)
+    save(doc, rig.path)
 
     return [*lines, _written(rig), *said], status
 
@@ -274,17 +278,29 @@ def _frozen(rig) -> Tuple[Any, List[str]]:
     return doc, [_rows_line(name, doc["nodes"][name].get("parameters") or {}) for name in changed]
 
 
-def _unreached(rig, dry_run: bool):
-    """What each declared node of `rig` that no root reaches adopts, where its block states `freeze`
-    (`blocks.Frozen`), in the declaration's order."""
-    from nxs import roots
+def _adopted(rig, dry_run: bool):
+    """What each declared pod node of `rig` adopts, where its block states `freeze` (`blocks.Frozen`), in the
+    declaration's order: each one no root reaches, and the Click of each one a root reaches (`_reached`). That root's
+    pass wrote the pod's own rows (`_frozen`), and a Click that does not freeze refuses none of the ports' values."""
     from nxs.personality import pods
 
-    reached = {name for root in rig.roots for name in roots.tree(rig.graph, root, roots.Composition())}
+    reached = _reached(rig)
     for node in pods.of(rig):
-        block = None if node.name in reached else blocks.find(node.module)
-        if callable(getattr(block, "freeze", None)):
+        inside = node.name in reached
+        block = blocks.find(node.module)
+        if (inside and not node.sensors) or not callable(getattr(block, "freeze", None)):
+            continue
+        if inside:
+            yield dataclasses.replace(block.freeze(dataclasses.replace(node, rows={}), dry_run), refuses=False)
+        else:
             yield block.freeze(node, dry_run)
+
+
+def _reached(rig) -> FrozenSet[str]:
+    """The nodes of `rig` a root reaches."""
+    from nxs import roots
+
+    return frozenset(name for root in rig.roots for name in roots.tree(rig.graph, root, roots.Composition()))
 
 
 def _written(rig) -> str:
@@ -309,6 +325,17 @@ def document(outcome) -> dict:
             "undeclared": outcome["undeclared"], "mismatched": outcome["mismatched"], **outcome["probe"]}
 
 
+def _draw(path: str, beside: Optional[generate_resident.Beside]) -> int:
+    """`nxs generate --draw` of the declaration at `path` (`generate_draw.draw`), a write that fails said in
+    one line: the system's, or the root helper's where sudo refuses."""
+    from nxs.install.privileged import RootRefused
+
+    try:
+        return generate_draw.draw(path, beside)
+    except (OSError, RootRefused) as exc:   # an unwritable path, a full disk, a sudo that refuses
+        raise SystemExit(f"nxs generate: {exc}")
+
+
 def cmd_generate(args, beside: Optional[generate_resident.Beside] = None) -> int:
     """`nxs generate`, its run reading what runs beside it through `beside`, the command line's; None for
     nothing (`generate`)."""
@@ -319,7 +346,7 @@ def cmd_generate(args, beside: Optional[generate_resident.Beside] = None) -> int
     if stray:
         raise SystemExit(f"nxs generate: {stray}")
     if getattr(args, "draw", False):
-        return generate_draw.draw(config_path, beside)
+        return _draw(config_path, beside)
     dry_run = bool(getattr(args, "dry_run", False))
     try:
         if getattr(args, "freeze", False):

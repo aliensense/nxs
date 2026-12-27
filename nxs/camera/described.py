@@ -21,10 +21,12 @@ from nxs import blocks
 from nxs._generated_constants import NxsMap
 from nxs.camera import settled
 from nxs.records.fields import PARTS, PIXEL_PHASES, data_type_name, mode_entry
-from nxs.records.outputs import OutputRow, decode_rows
+from nxs.records.outputs import OutputRow, decode_rows, encode_rows
 
 #: The root fact the caller hands a described device's output rows in, the hex of their bytes.
 OUTPUTS = "outputs"
+#: The field of a row each NXS Hub row of its cable's lanes and lane rate states, by the row name's last word.
+SENDS = {"lanes": "lanes", "rate": "rate_mbps"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,13 +87,38 @@ def refuse(rows: Sequence[OutputRow], cable: Cable) -> None:
 
 
 def _held(row: OutputRow, cable: Cable, where: str) -> None:
-    """Refuse a row whose lanes or lane rate are not the cable's, with the NXS Hub's row that settles them."""
+    """Refuse a row whose lanes or lane rate are not the cable's, the lanes first in the line. Its way out names
+    each of the two the row does not share with the cable (`_owned`)."""
     sends = f"{where}: {cable.device} sends {row.lanes} lanes at {row.rate_mbps} Mbps, and {cable.connector} settles"
-    nxs_hub_row = f"nodes.{cable.nxs_hub}.parameters.{cable.rows}"
-    if row.lanes != cable.lanes:
-        raise blocks.Refused(f"{sends} {cable.lanes}", [f"{nxs_hub_row}_lanes: {row.lanes}"], where=where)
-    if row.rate_mbps != cable.rate_mbps:
-        raise blocks.Refused(f"{sends} {cable.rate_mbps} Mbps", [f"{nxs_hub_row}_rate: {row.rate_mbps}"], where=where)
+    off = {word: (getattr(row, field), getattr(cable, field)) for word, field in SENDS.items()
+           if getattr(row, field) != getattr(cable, field)}
+    if off:
+        settled_at = f"{cable.lanes}" if "lanes" in off else f"{cable.rate_mbps} Mbps"
+        raise blocks.Refused(f"{sends} {settled_at}", [_owned(cable, off)], where=where)
+
+
+def _owned(cable: Cable, off: Mapping[str, Tuple[int, int]]) -> List[str]:
+    """The lines of one way out of a row the describing device sends off the cable, by each of `off` (`lanes`,
+    `rate`) at the value the row sends and the one the cable settles, in order of preference. First the NXS
+    Hub's row `<rows>_<word>` of each at the row's value, then the device's own compose with each of those rows
+    at the cable's. The host reads the rows from the device (`describing`), so the device's own declaration
+    states them."""
+    rows = {f"{cable.rows}_{word}": values for word, values in off.items()}
+
+    return [" and ".join(f"nodes.{cable.nxs_hub}.parameters.{row}: {sent}" for row, (sent, _at) in rows.items()),
+            f"compose {cable.device} from its own declaration with its NXS Hub's "
+            + " and ".join(f"{row}: {at}" for row, (_sent, at) in rows.items())]
+
+
+def sent_at(facts: Mapping[str, Any], rows: Mapping[str, int]) -> Dict[str, Any]:
+    """The root facts `facts` with each `CSI` row of the output rows they hand in sent at the values `rows`
+    names by the NXS Hub's row (`csi_lanes: 2`, `csi_rate: 2400`, `SENDS`): what the describing device hands in
+    once its own compose declares them."""
+    held = decode_rows(bytes.fromhex(str(facts[OUTPUTS])))
+    fields = {SENDS[name.rpartition("_")[2]]: value for name, value in rows.items()}
+    sent = [dataclasses.replace(row, **fields) if row.door == NxsMap.OutputDoor.CSI else row for row in held]
+
+    return {**facts, OUTPUTS: encode_rows(sent).hex()}
 
 
 def link(row: OutputRow) -> Optional[str]:
@@ -252,4 +279,4 @@ def _and(names: Collection[str]) -> str:
 
 
 __all__ = ["Cable", "Fit", "OUTPUTS", "Ways", "cable_connector", "camera_rows", "csi_rows", "form", "link", "mode_table",
-           "places", "refuse"]
+           "places", "refuse", "sent_at"]

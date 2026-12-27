@@ -135,6 +135,8 @@ CAM_VERDICT_REASON = {
          "nxs compose",                                                  # EBADF
     14:  "the personality's program faulted; the NXS Pod's log names the "
          "instruction",                                                 # EFAULT
+    13:  "the cam personality is sealed under another key than the "
+         "NXS Pod's firmware holds; the NXS Pod's log names both keys", # EACCES
     27:  "the personality's program is larger than the NXS Pod's camera "
          "runner holds",                                                # EFBIG
     71:  "the personality's program raised an error of its own; the "
@@ -391,9 +393,13 @@ FOREIGN_LAYOUT = -errno.EPROTONOSUPPORT
 #: nothing else (`I2cPod::WRONG_DOOR`): the pod door one address below takes the push, so the
 #: declaration names the wrong door.
 WRONG_DOOR = -errno.EDESTADDRREQ
-#: The firmware step's return for an NXS Pod that answers another build after the push, its
-#: bootloader's revert among them (`PodBlock::firmware`): a second push comes from a person.
+#: The host push's verdict for an NXS Pod that answers another build after the push, its bootloader's
+#: revert among them (`push_verdict`). The library's firmware step refuses the same pod
+#: (`PodBlock::read_booted`) and pushes it no more while it answers that build.
 OLD_BUILD = -errno.ENOEXEC
+#: The next step of an NXS Pod no push brings to the release: its bootloader and application written
+#: over a debug probe, which no bootloader refuses.
+REFLASH = "reflash the release's bootloader and application over a debug probe"
 
 
 @dataclass(frozen=True)
@@ -412,18 +418,25 @@ _ADDRESS_ROW = "nodes.{node}.parameters.address"
 #: as `firmware_refusal` words it for the same return, from the client's return (`CLIENT_REFUSALS`) or
 #: the push's verdict (`push_verdict`).
 FIRMWARE_REFUSALS: Mapping[int, FirmwareRefusal] = {
-    FOREIGN_LAYOUT: FirmwareRefusal("no push reaches it (its header reads as no NXS Pod this nxs updates)",
-                                    "reflash the release's bootloader and application over a debug probe"),
+    FOREIGN_LAYOUT: FirmwareRefusal("no push reaches it (its header reads as no NXS Pod this nxs updates)", REFLASH),
     # Where a declaration names the pod: node `{node}`'s row with its pod door `{door}`, since `nxs generate`
     # keeps an existing declaration. Where none does, the door's own fact (`firmware_refusal`).
     WRONG_DOOR: FirmwareRefusal("declared at the camera door of a release 1.2 NXS Pod, not at its NXS Pod door",
                                 _ADDRESS_ROW + ": {door}"),
-    # Any build other than the pushed one, `{build}`: a person's compose pushes it again.
-    OLD_BUILD: FirmwareRefusal("the push did not take: the NXS Pod answers {build}", "nxs compose"),
+    # Any build other than the pushed one, `{build}`: its bootloader boots it again over a second push.
+    OLD_BUILD: FirmwareRefusal("the push did not take: the NXS Pod answers {build}", REFLASH),
 }
 #: The refusals the library's client returns itself, before a write. A push the NXS Pod did not take
 #: is no return of the client's: its verdict tells it.
 CLIENT_REFUSALS = (FOREIGN_LAYOUT, WRONG_DOOR)
+
+
+def key_refusal(takes: str, signed: str) -> FirmwareRefusal:
+    """A push refused before a byte for its key: the NXS Pod's bootloader takes the `takes` key and the image
+    is signed with the `signed` key, each by kind, development or release. A development bootloader takes
+    the release's own over a debug probe, and a release bootloader takes the release's image."""
+    return FirmwareRefusal(f"its bootloader takes the {takes} key, and the image is signed with the {signed} key",
+                           REFLASH if takes == "development" else "nxs install")
 
 
 def pod_door(camera_door: int) -> int:

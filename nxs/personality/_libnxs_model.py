@@ -11,7 +11,6 @@ import ctypes
 import hashlib
 from typing import Optional, Tuple
 
-from nxs.personality._libnxs_device import _load
 from nxs.personality._libnxs_abi import _Model
 
 
@@ -26,7 +25,7 @@ class ModelPartition:
         the hash in hex; None when it holds none, and on a pod with no
         partition."""
         out = _Model()
-        self._check(_load().nxs_device_read_model(self._live(), ctypes.byref(out)), "model read")
+        self._check(self._lib.nxs_device_read_model(self._live(), ctypes.byref(out)), "model read")
         name, digest = out.name.decode("ascii", "replace"), bytes(out.sha256)
         return (name, digest.hex()) if name or any(digest) else None
 
@@ -38,7 +37,7 @@ class ModelPartition:
         model = _Model()
         model.name = name.encode("ascii")
         model.sha256[:] = bytes.fromhex(sha256)
-        self._check(_load().nxs_device_push_model(self._live(), ctypes.byref(model), bytes(data),
+        self._check(self._lib.nxs_device_push_model(self._live(), ctypes.byref(model), bytes(data),
                                                 len(data)), "model push")
 
     def upload_to_socket(self, socket: int, name: str, data: bytes) -> None:
@@ -51,5 +50,5 @@ class ModelPartition:
         file = _Model()
         file.name = name.encode("ascii")
         file.sha256[:] = hashlib.sha256(data).digest()
-        self._check(_load().nxs_device_upload_to_socket(self._live(), socket, ctypes.byref(file), bytes(data),
+        self._check(self._lib.nxs_device_upload_to_socket(self._live(), socket, ctypes.byref(file), bytes(data),
                                                       len(data)), f"load to socket {socket}")

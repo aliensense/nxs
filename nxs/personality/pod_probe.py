@@ -13,7 +13,7 @@ from typing import Optional
 from nxs import probe_words
 from nxs._generated_constants import NxsMap, RunnerStates
 from nxs.personality.capabilities import SupportsSocketPeek
-from nxs.personality.client import RUNNING_SOCKET, peek_socket
+from nxs.personality.client import RUNNING_SOCKET, STALE_PEEKS, DeviceRefused, peek_socket
 
 
 #: The probe verdicts of a sensor that answered its identity check (`ProbeVerdict`): a passed probe.
@@ -24,6 +24,9 @@ FAILED = (NxsMap.ProbeVerdict.SILENT, NxsMap.ProbeVerdict.MISMATCH)
 #: apart. A Click at 1 Hz sends its first sample inside it.
 SETTLE_ATTEMPTS = 12
 SETTLE_RETRY_S = 0.5
+#: How long after its boot an NXS Pod may answer before its runner's first report. The firmware powers the sensor
+#: (150 ms), reads its store and starts the runner, which reports every 100 ms from then on.
+FIRST_REPORT_S = 2.0
 
 
 def probe_verdict(t) -> Optional[int]:
@@ -48,17 +51,38 @@ def settling(runner: int, verdict: Optional[int]) -> bool:
 
 def settled_runner(t) -> tuple:
     """`(runner, verdict)`: the runner state, read again on the settle bound
-    while it has not settled (`settling`). `verdict` is the door's `PROBE`
-    where the runner reads PROBE_FAILED (`probe_verdict`), else None."""
+    while it has not settled (`settling`) or has not reported since the boot
+    (`_unreported`). `verdict` is the door's `PROBE` where the runner reads
+    PROBE_FAILED (`probe_verdict`), else None."""
     state = RunnerStates.RunnerState
     for attempt in range(SETTLE_ATTEMPTS):
         runner = t.read_runner_state()
         verdict = probe_verdict(t) if runner == state.PROBE_FAILED else None
-        if not settling(runner, verdict) or attempt + 1 == SETTLE_ATTEMPTS:
+        if not (settling(runner, verdict) or _unreported(t, runner)) or attempt + 1 == SETTLE_ATTEMPTS:
             break
         time.sleep(SETTLE_RETRY_S)
 
     return runner, verdict
+
+
+def _unreported(t, runner: int) -> bool:
+    """Whether the runner reads NO_DRIVER beside a CLICK socket that holds an image, on an NXS Pod up for less than
+    `FIRST_REPORT_S` by its own clock: the boot runs that image, and the cells read NO_DRIVER until the runner's
+    first report. Later the runner reported it, so the image does not run. An NXS Pod that serves no clock may
+    have booted a moment ago. An image the NXS Pod refuses to describe (`STALE_PEEKS`) never runs, at a boot either."""
+    if runner != RunnerStates.RunnerState.NO_DRIVER or not isinstance(t, SupportsSocketPeek):
+        return False
+    try:
+        info, held = peek_socket(t, NxsMap.StoreSocket.CLICK)
+    except DeviceRefused as refused:
+        if refused.code not in STALE_PEEKS:
+            raise
+        return False
+    if info is None and not held:
+        return False
+    up_us = t.read_device_time_us()
+
+    return up_us is None or up_us < FIRST_REPORT_S * 1e6
 
 
 def not_settled_fact(what: str) -> tuple:

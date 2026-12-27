@@ -27,9 +27,12 @@ CSI_ROWS = (bytes.fromhex("0101002b00008007380460ea000060ea0000020a6009").ljust(
 #: The QB's USB serial ports as udev names them: its text log, then its Cyphal port, and the node-ID it beats at.
 LOG_PORT, PORT = "usb-Aliensense_QB-if00", "usb-Aliensense_QB-if02"
 NODE_ID = 125
+#: The log port's rate on its pseudo-terminal, a rate of every termios table: a Mac's pseudo-terminal refuses any
+#: rate outside it (its IOSSIOSPEED answers ENOTTY), where a USB serial device takes the transport's own.
+LOG_PORT_BAUD = 115200
 GENERATION = bytes.fromhex("3fa9c2d1") + bytes(12)
 #: The bench's declaration before generate: the NXS Hub on cam0, as the scan writes it, and nothing on cam1.
-KEPT = {"nxs": "1.3", "nodes": {"host": {"type": "jetson"}, "nxs-hub-cam0": {"type": "maxim,max96792a"}},
+KEPT = {"nxs": "1.4", "nodes": {"host": {"type": "jetson"}, "nxs-hub-cam0": {"type": "maxim,max96792a"}},
         "connections": {"nxs-hub-cam0.csi": ["host.cam0"]}}
 
 
@@ -46,7 +49,7 @@ def usb_video_rows() -> bytes:
 
 def _nxs_hub_on(connector: str) -> dict:
     """A declaration of an NXS Hub alone on `connector`, whose devices answer on that connector's bus."""
-    return {"nxs": "1.3", "nodes": {"host": {"type": "jetson"}, f"nxs-hub-{connector}": {"type": "maxim,max96792a"}},
+    return {"nxs": "1.4", "nodes": {"host": {"type": "jetson"}, f"nxs-hub-{connector}": {"type": "maxim,max96792a"}},
             "connections": {f"nxs-hub-{connector}.csi": [f"host.{connector}"]}}
 
 
@@ -186,7 +189,8 @@ def bench(machine, monkeypatch, tmp_path):  # noqa: F811 (the fixture by import)
         monkeypatch.setattr(packages, "_read", lambda: (*_TREE_PACK, *tree_entries("module"), *fixture.offered()))
         packages.reset_cache()
         buses = Buses(qb_on_cam1=qb)
-        monkeypatch.setattr(_libnxs.Bus, "open", classmethod(buses.open))
+        # A function: Python 3.10 calls a bound method that is wrapped here without the class.
+        monkeypatch.setattr(_libnxs.Bus, "open", classmethod(lambda cls, path: buses.open(cls, path)))
 
         node = TestCyphalNode(NODE_ID, cyphal_node.POD_NAME, bytes(range(0x40, 0x50)))
         natural8 = lambda data: RegisterValue("natural8", tuple(data))  # noqa: E731
@@ -204,7 +208,8 @@ def bench(machine, monkeypatch, tmp_path):  # noqa: F811 (the fixture by import)
             port = os.path.basename(str(kwargs.get("port") or ""))
             if port == LOG_PORT:
                 # The pseudo-terminal by its descriptor's name, which the tests' device guard lets a test open.
-                return Recorded(real(transport, **{**kwargs, "port": f"/dev/fd/{log_tty}"}), port, calls)
+                link = real(transport, **{**kwargs, "port": f"/dev/fd/{log_tty}", "baud": LOG_PORT_BAUD})
+                return Recorded(link, port, calls)
             return Recorded(qb_bus.open(transport, **kwargs), port, calls)
 
         monkeypatch.setattr(transports, "open_cyphal", opened)

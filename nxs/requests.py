@@ -19,15 +19,16 @@ import itertools
 import json
 import os
 import socket
+import stat
 import struct
 import sys
 from pathlib import Path
 from typing import IO, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from nxs import store
+from nxs import store, term
 from nxs._generated_constants import NxsDriverImage
 from nxs.actions.session import Session
-from nxs.finding import Finding
+from nxs.finding import REFUSAL_STATUS, Finding, refusal_of
 from nxs.holder import Holder
 from nxs.install.privileged import operator
 from nxs.owner import RootStep
@@ -44,6 +45,8 @@ FRAME_MAX = 1 << 20
 FILES_MAX = 16
 #: The status of a request the resident refuses before its action runs.
 REFUSED = 2
+#: The status of a request whose connection ended before the resident's status came.
+LOST = 1
 #: A frame's length, little-endian.
 _LENGTH = struct.Struct("<I")
 
@@ -83,35 +86,86 @@ def send(action: str, args: Mapping[str, Any], files: Mapping[str, int], say: Ca
     (`out` or `err`), `ask` answers a question, `root` takes a root step and
     answers `done`, `printed` or `failed`. NoResident where no nxsd answers,
     said in one line where the socket's path is longer than an address holds.
-    A store or a socket this user may not reach is another user's: refused in
-    one line with status 2, naming that user (`_denied`)."""
+    A store this user may not write is refused with status 2, naming the way
+    into its group (`_outside`), and a socket this user may not reach naming
+    its user (`_denied`). A connection that
+    ends before the resident's status, as when nxsd stops inside the request,
+    ends in one line to `err` that names nxsd, with status 1."""
     try:
         path = socket_path()
     except PermissionError as denied:
-        return _denied(denied.filename, say)
+        return _outside(denied.filename, say)
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     with connection:
         try:
-            connection.connect(os.fspath(path))
-        except (FileNotFoundError, ConnectionRefusedError) as exc:
-            raise NoResident(f"{path}: {exc.strerror}") from None
+            _connect(connection, path, say)
         except PermissionError:
             return _denied(path.parent, say)
-        except OSError as exc:
-            # Python refuses a path past the address's length before the call, with no errno; nxsd
-            # cannot bind there either.
-            if exc.errno is not None:
-                raise
-            say(f"{path}: the path is longer than a socket address holds, so nxs runs without nxsd", "err")
-            raise NoResident(f"{path}: {exc}") from None
-        _put(connection, {"nxs": PROTOCOL, "build": git_version(), "action": action, "args": dict(args),
-                          "tty": bool(sys.stdin is not None and sys.stdin.isatty()), "files": list(files)},
-             list(files.values()))
-        while True:
+
+        return _converse(connection, action, args, files, say, ask, root)
+
+
+def _connect(connection: socket.socket, path: Path, say: Callable[[str, str], None]) -> None:
+    """`connection` connected to the resident's socket at `path`. NoResident where no nxsd answers there, said
+    in one line where the path is longer than an address holds. A PermissionError is the caller's to refuse."""
+    try:
+        connection.connect(os.fspath(path))
+    except (FileNotFoundError, ConnectionRefusedError) as exc:
+        raise NoResident(f"{path}: {exc.strerror}") from None
+    except OSError as exc:
+        # Python refuses a path past the address's length before the call, with no errno; nxsd
+        # cannot bind there either.
+        if exc.errno is not None:
+            raise
+        say(f"{path}: the path is longer than a socket address holds, so nxs runs without nxsd", "err")
+        raise NoResident(f"{path}: {exc}") from None
+
+
+def _converse(connection: socket.socket, action: str, args: Mapping[str, Any], files: Mapping[str, int],
+              say: Callable[[str, str], None], ask: Callable[[str], bool], root: Callable[[RootStep], str]) -> int:
+    """The request for `action` sent on `connection` and each frame of the resident answered, until its
+    status. A connection that ends before the status ends in one line to `err` that names nxsd, with LOST."""
+    reply: Optional[Mapping[str, Any]] = {
+        "nxs": PROTOCOL, "build": git_version(), "action": action, "args": dict(args),
+        "tty": bool(sys.stdin is not None and sys.stdin.isatty()), "files": list(files)}
+    fds = list(files.values())
+    while True:
+        # Only the socket's own reads and writes are nxsd's: a broken pipe of `say` is the tool's output.
+        try:
+            if reply is not None:
+                _put(connection, reply, fds)
             frame, _fds = _get(connection)
-            if "end" in frame:
-                return int(frame["end"])
-            _answer(connection, frame, say, ask, root)
+        except ConnectionError as lost:
+            say(f"nxsd: the connection ended before nxs {action} did ({lost.strerror or lost}): "
+                "journalctl -u nxsd", "err")
+            return LOST
+        if "end" in frame:
+            return int(frame["end"])
+        reply, fds = _answer(frame, say, ask, root), []
+
+
+def _outside(kept: Any, say: Callable[[str, str], None]) -> int:
+    """The refusal of a tool that may not write the store `kept`. The user who keeps the run directory in it, where
+    that is another one, since the directory is its maker's alone and the store's group lets nobody in. Else the
+    store's group and a new login where the group writes it (`store.group_step`), since root owns a shared store
+    and nobody runs nxs as root. Else the store's user (`_denied`). Status 2."""
+    run = os.path.join(os.fspath(kept), store.RUN_DIR)
+    if _another_persons(run):
+        return _denied(run, say)
+    step = store.group_step(kept, stat.S_IWGRP)
+    if step is None:
+        return _denied(kept, say)
+    say(Finding("", f"{kept} refuses this user", [step]), "err")
+
+    return REFUSED
+
+
+def _another_persons(path: str) -> bool:
+    """Whether a user other than this one and root owns `path`. False where it does not read."""
+    try:
+        return os.stat(path).st_uid not in (0, os.geteuid())
+    except OSError:
+        return False
 
 
 def _denied(where: Any, say: Callable[[str, str], None]) -> int:
@@ -134,9 +188,10 @@ def serve(connection: socket.socket, holder: Optional[Holder], actions: Mapping[
     MAJOR, another build and an action `actions` does not name, each with
     its lines and status 2, else run the action in a session over
     `holder` whose lines, questions and root steps are frames, and end
-    with its status. An action that raises ends as a refused one: its line
-    to `err`, then status 2 (`_acted`). OSError where the connection
-    breaks, the tool gone before the request's end."""
+    with its status. An action that raises a refusal ends as the tool's own
+    command ends, and one that raises any other exception ends as a refused
+    request: its line to `err`, then status 2 (`_acted`). OSError where the
+    connection breaks, the tool gone before the request's end."""
     first, fds = _get(connection, FILES_MAX)
     files = {name: os.fdopen(fd, "rb") for name, fd in zip(first.get("files") or (), fds)}
     for extra in fds[len(files):]:
@@ -158,9 +213,11 @@ def serve(connection: socket.socket, holder: Optional[Holder], actions: Mapping[
 def _acted(connection: socket.socket, first: Mapping[str, Any], holder: Optional[Holder],
            actions: Mapping[str, Action], files: Mapping[str, IO[bytes]]) -> int:
     """The status of the action `first` names, run in a session whose lines, questions and root steps are
-    frames on `connection`. An exception of the action is said in one line to `err`, naming its type, and the
-    request ends refused: a client sees the line and the status, never the end of the stream. A broken
-    connection leaves as the OSError it is."""
+    frames on `connection`. An exception that is a refusal (`refusal_of`) ends the request as it ends the
+    tool's own command: its text to `out`, or under `--json` the `refusal` surface, with its status. Any other
+    exception of the action is said in one line to `err`, naming its type, and the request ends refused: a
+    client sees the line and the status, never the end of the stream. A broken connection leaves as the
+    OSError it is."""
     tool = _Tool(connection, bool(first.get("tty")))
     args = dict(first.get("args") or {})
     session = Session(holder, tool.say, tool.ask, tool.root, files, bool(args.get("json")), True)
@@ -169,6 +226,9 @@ def _acted(connection: socket.socket, first: Mapping[str, Any], holder: Optional
     except _Gone:
         raise
     except Exception as raised:  # noqa: BLE001 (an action's every exception ends its request in one line)
+        if (refused := refusal_of(raised)) is not None:
+            tool.say(term.refusal_text_of(refused.fact, refused.alternatives, session.json))
+            return REFUSAL_STATUS
         _put(connection, {"line": f"nxsd: nxs {first['action']} stopped on {type(raised).__name__}: {raised}",
                           "to": "err"})
         return REFUSED
@@ -238,19 +298,21 @@ def _refusal(connection: socket.socket, first: Mapping[str, Any], actions: Mappi
     return None
 
 
-def _answer(connection: socket.socket, frame: Mapping[str, Any], say: Callable[[str, str], None],
-            ask: Callable[[str], bool], root: Callable[[RootStep], str]) -> None:
-    """The tool's part of one resident frame: a line said, a question or a root step answered. A frame of a
-    later MINOR that names none of these is ignored."""
+def _answer(frame: Mapping[str, Any], say: Callable[[str, str], None], ask: Callable[[str], bool],
+            root: Callable[[RootStep], str]) -> Optional[Dict[str, Any]]:
+    """The tool's part of one resident frame: a line said, or the answer frame to a question or a root step.
+    None for a line, and for a frame of a later MINOR that names none of these, which is ignored."""
     # A root step carries its own `line`, so it is told from a line by its `root` first.
     if "root" in frame:
         step = RootStep(str(frame.get("line") or ""), tuple(str(a) for a in frame.get("argv") or ()),
                         frame.get("staged"))
-        _put(connection, {"answer": frame["root"], "value": root(step)})
-    elif "ask" in frame:
-        _put(connection, {"answer": frame["ask"], "value": "yes" if ask(str(frame.get("text") or "")) else "no"})
-    elif "line" in frame:
+        return {"answer": frame["root"], "value": root(step)}
+    if "ask" in frame:
+        return {"answer": frame["ask"], "value": "yes" if ask(str(frame.get("text") or "")) else "no"}
+    if "line" in frame:
         say(str(frame["line"]), str(frame.get("to") or "out"))
+
+    return None
 
 
 def _put(connection: socket.socket, frame: Mapping[str, Any], fds: Optional[List[int]] = None) -> None:

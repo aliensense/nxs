@@ -33,8 +33,9 @@ COMMAND = "nxs"
 
 
 def install(found: Release, nodes: Sequence[Node], say, replacing: Collection[str] = ()) -> list[str]:
-    """Install the wheels of `nodes` from the release `found` into the tool's environment, each said in one line,
-    a node of `replacing` as one that replaced another build's package.
+    """Install the wheels of `nodes` from the release `found` into the tool's environment, their count said as
+    the installer starts and each said in one line once it ends, a node of `replacing` as one that replaced
+    another build's package.
     The wheels install whatever version sits there and resolve no dependency, since the tarball carries the
     bytes the release was built with. A file the install leaves missing is laid again (`_relay`). Each wheel's
     commands are linked beside `nxs` (`_link`). The distributions installed, by name. InstallError carries the
@@ -49,13 +50,13 @@ def install(found: Release, nodes: Sequence[Node], say, replacing: Collection[st
             path.write_bytes(tar.extractfile(node.member).read())
             paths.append(str(path))
         shared = _shared(names)
-        done = _run([*_installer(), "--no-index", "--force-reinstall", *paths, "--no-deps"])
+        argv = [*_installer(), "--no-index", "--force-reinstall", *paths, "--no-deps"]
+        say(f"installing {len(nodes)} {'wheel' if len(nodes) == 1 else 'wheels'}")
+        done = _run(argv)
         if done.returncode == 0:
             _relay(shared, dict(zip(names, paths)))
     if done.returncode != 0:
-        said = [line.strip() for line in (done.stderr or done.stdout or "").splitlines() if line.strip()]
-        raise InstallError(f"pip refused: {said[-1] if said else f'exit {done.returncode}'}",
-                           "nxs install --from <tarball> (an offline machine)")
+        raise InstallError(f"pip refused: {_last_line(done)}", "nxs install --from <tarball> (an offline machine)")
     _link(_commands(names))
     for node in nodes:
         say(f"replaced {node.slug} {node.version} (another build was installed)" if node.slug in replacing
@@ -69,10 +70,15 @@ def uninstall(names: Sequence[str]) -> None:
     commands = _commands(names)
     done = _run([*uninstaller(), *names])
     if done.returncode != 0:
-        said = [line.strip() for line in (done.stderr or done.stdout or "").splitlines() if line.strip()]
-        raise InstallError(f"pip refused the uninstall: {said[-1] if said else f'exit {done.returncode}'}",
-                           " ".join([*uninstaller(), *names]))
+        raise InstallError(f"pip refused the uninstall: {_last_line(done)}", " ".join([*uninstaller(), *names]))
     _unlink(commands)
+
+
+def _last_line(done: subprocess.CompletedProcess) -> str:
+    """The last line the installer run `done` said that is not blank, or its exit status where it said none."""
+    said = [line.strip() for line in (done.stderr or done.stdout or "").splitlines() if line.strip()]
+
+    return said[-1] if said else f"exit {done.returncode}"
 
 
 def uninstaller() -> List[str]:

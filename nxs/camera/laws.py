@@ -267,3 +267,23 @@ def chromacity(facts, declared: Optional[str] = None, served: Optional[int] = No
 SYNC_ROW = "sync_source"
 SYNC_FSYNC, SYNC_EXTERNAL = 1, 2
 SYNC_PACED = (SYNC_FSYNC, SYNC_EXTERNAL)
+#: The NXS Hub's row of the rate its frame sync pulses at, in mfps.
+SYNC_RATE_ROW = "sync_fps"
+#: The rows an NXS Hub declares the gain its cameras run at in, and the exposure that gain locks them at in
+#: free run.
+GAIN_ROW, EXPOSURE_ROW = "gain", "exposure"
+
+
+def unexposed(nxs_hub: Any) -> bool:
+    """Whether the NXS Hub `nxs_hub` (a `Peer`) declares a gain beside no exposure but 0, which free run
+    refuses (`nxs.camera.solve.gain`)."""
+    return GAIN_ROW in nxs_hub.declared and not int(nxs_hub.declared.get(EXPOSURE_ROW, 0))
+
+
+def free_way(nxs_hub: Any) -> str:
+    """The way out of a frame sync on the NXS Hub `nxs_hub` (a `Peer`), worded as it composes when declared:
+    `nodes.<nxs-hub>.parameters.sync_source: free`, with its exposure where it declares a gain and none
+    (`unexposed`)."""
+    at = f"nodes.{nxs_hub.node}.parameters"
+
+    return f"{at}.{SYNC_ROW}: free" + (f", with {at}.{EXPOSURE_ROW}" if unexposed(nxs_hub) else "")

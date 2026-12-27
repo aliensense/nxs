@@ -3,13 +3,12 @@
 
 """A root (ADR 0047): one connected port of an owner node, and the one entry that composes it.
 
-The tree of a root comes from the declared graph through the port types' `reach`. What one
-compose call states over the declaration is a `Composition`: the nodes it leaves out, a node's
-rows and type as composed, and root facts; the declared graph is never rewritten. Each block of
-the tree plans itself from what it reads of its node (`Solved`), a law reads the root as a
-`RootView`, and the root composes to a `Composed`: its image and what the image does not say. A
-node no tree can reach that an output of the tree feeds is a consumer of the root: it plans its
-consumer rows there (`root_consumers`)."""
+The tree of a root comes from the declared graph through the port types' `reach`. What one compose call states over
+the declaration is a `Composition`: the nodes it leaves out, a node's rows and type as composed, and root facts; the
+declared graph is never rewritten. Each block of the tree plans itself from what it reads of its node (`Solved`), a
+law reads the root as a `RootView`, and the root composes to a `Composed`: its image and what the image does not say.
+A node no tree can reach that an output of the tree feeds is a consumer of the root: it plans its consumer rows there
+(`root_consumers`)."""
 
 from __future__ import annotations
 
@@ -108,6 +107,11 @@ class RootView:
     tree: _Tree
     composition: Composition
 
+    @classmethod
+    def of(cls, graph: Any, root: Root, composition: Composition = Composition()) -> RootView:
+        """The view a compose of `root` in the declared `graph` at `composition` starts from (`tree`)."""
+        return cls(graph, root, tree(graph, root, composition), composition)
+
     def node(self, name: str) -> Any:
         """The node `name` as composed: its type, description, rows and pins."""
         declared = self.graph.nodes[name]
@@ -145,9 +149,8 @@ class RootView:
         return peer.description.laws
 
     def across(self) -> Tuple["RootView", ...]:
-        """This view, then one of every other root of the declaration (`roots`) at its composition, in
-        the roots' order: a root whose tree refuses is left out, and so is every other where the
-        declaration's roots refuse."""
+        """This view, then one of every other root of the declaration (`roots`) at its composition, in the roots'
+        order: a root whose tree refuses is left out, and so is every other where the declaration's roots refuse."""
         try:
             others = [r for r in roots(self.graph) if r != self.root]
         except blocks.Refused:
@@ -155,7 +158,7 @@ class RootView:
         out: List[RootView] = [self]
         for other in others:
             try:
-                out.append(RootView(self.graph, other, tree(self.graph, other, self.composition), self.composition))
+                out.append(RootView.of(self.graph, other, self.composition))
             except blocks.Refused:
                 continue
         return tuple(out)
@@ -294,16 +297,15 @@ class _Planning(Solved):
 
 @dataclasses.dataclass(frozen=True)
 class Composed:
-    """A root's graph image under the root's name, and what the image does not say, by node name:
-    every file a plan names by its name and CRC-32, each member's slice and its rows in their
-    order, the tree, each held port's resource row, each member's entry names, the plans'
-    consumer rows and needs in tree order, then the root's consumers', each variant's values by
-    its key, the value of each followed row the root's own image runs by node, what the solve settled at each member's own ports (`Solved.attributes`), the image each member's runner runs
-    by its name and CRC-32 (`Plan.image`), for each whose image the root lays in `files`, the
-    root's facts as its members read them (`Solved.facts`), the view it was composed from, which
-    a generation's files law reads the root through, and the lines its plans state, which compose
-    says (`Plan.lines`). The kernel never reads the attributes or the facts. A root read back from
-    a generation holds no view and no line, and neither takes part in equality."""
+    """A root's graph image under the root's name, and what the image does not say, by node name: every file a plan
+    names by its name and CRC-32, each member's slice and its rows in their order, the tree, each held port's resource
+    row, each member's entry names, the plans' consumer rows and needs in tree order, then the root's consumers', each
+    variant's values by its key, the value of each followed row the root's own image runs by node, what the solve
+    settled at each member's own ports (`Solved.attributes`), the image each member's runner runs by its name and
+    CRC-32 (`Plan.image`), for each whose image the root lays in `files`, the root's facts as its members read them
+    (`Solved.facts`), the view it was composed from, which a generation's files law reads the root through, and the
+    lines its plans state, which compose says (`Plan.lines`). The kernel never reads the attributes or the facts. A
+    root read back from a generation holds no view and no line, and neither takes part in equality."""
 
     name: str
     image: bytes
@@ -337,10 +339,9 @@ class Composed:
     def staged(self, node: str, entry: int) -> Tuple[int, ...]:
         """The value of each step the image's schedules take on `node`'s block at `entry`, in the
         schedules' order, none for a node the image names no block of."""
-        from nxs.image_program import load
         from nxs.records import graph as rg
 
-        records = rg.read_records({int(t): bytes(p) for t, p in load(self.image).trailer})
+        records = rg.read_image(self.image, self.name)
         index = next((block.block for block in records.blocks if block.name == node), None)
 
         return tuple(step.value for schedule in records.schedules for step in schedule.steps
@@ -361,10 +362,9 @@ class _Planned:
 
 def resources(root: Composed) -> Dict[str, End]:
     """Each resource of `root` by the name its image's resource row states, with its held port."""
-    from nxs.image_program import load
     from nxs.records import graph as rg
 
-    rows = rg.read_records({int(t): bytes(p) for t, p in load(root.image).trailer}).resources
+    rows = rg.read_image(root.image, root.name).resources
     return {rows[index].name: end for end, index in sorted(root.resources.items(), key=lambda held: held[1])}
 
 
@@ -384,10 +384,9 @@ def roots(graph: Any) -> List[Root]:
 
 
 def unconnected(graph: Any) -> List[Root]:
-    """Each port of an owner (`_owners`) that no connection names and a tree is reached through
-    (`_reached`), as a root: a connector whose members no connection names is one root under its own
-    name, in the declaration's order of the owners and each owner's description's order of its
-    ports. `nxs generate` asks it after `roots`."""
+    """Each port of an owner (`_owners`) that no connection names and a tree is reached through (`_reached`), as a
+    root: a connector whose members no connection names is one root under its own name, in the declaration's order of
+    the owners and each owner's description's order of its ports. `nxs generate` asks it after `roots`."""
     named = {(end[0], _connector(graph, end)) for edge in graph.edges for end in (edge.source, edge.target)}
     return [Root(name, port.name) for name, kept in _owners(graph) for port in kept
             if _connector(graph, (name, port.name)) == port.name and _reached(graph, (name, port.name))
@@ -420,7 +419,7 @@ def compose(graph: Any, root: Root, composition: Composition = Composition()) ->
     """`root`'s image in the declared `graph` at `composition`. `blocks.Refused` names what the tree,
     a plan, a law, a record or the owner's block, asked of the composed root (`refuse`), refuses."""
     where = f"{root.owner}.{root.port}"
-    view = RootView(graph, root, tree(graph, root, composition), composition)
+    view = RootView.of(graph, root, composition)
     name = _image_name(view, where)
     planned = _planned(view, where)
     members =[plans.Member(p.node, p.above, p.through, _required(view, node, p.plan), _law_rows(view, node, p))
@@ -432,7 +431,7 @@ def compose(graph: Any, root: Root, composition: Composition = Composition()) ->
                   for m in members}
         if (finding := unsliced(slices, rows.programs, rows.resources)) is not None:
             raise blocks.Refused(f"{where}: {finding}", where=where)
-        image = plans.write(name, _text(view, planned), rows)
+        image = plans.write(name, _text(view, planned), plans.with_csi_outputs(view, rows))
     except (RecordError, CompileError) as exc:
         raise blocks.Refused(f"{where}: {exc}", where=where) from None
     _held(graph, root, name, image)
@@ -441,9 +440,11 @@ def compose(graph: Any, root: Root, composition: Composition = Composition()) ->
     consumed = _consumed(view, where, {(node, port): offer for node, p in planned.items()
                                        for port, offer in p.plan.offers.items()}, held)
     composed = _composed(view, name, image, planned, slices, held, consumed)
-    refuse = getattr(_block(view.node(root.owner), where), "refuse", None)
-    if callable(refuse):
+    owner = _block(view.node(root.owner), where)
+    if callable(refuse := getattr(owner, "refuse", None)):
         refuse(composed)
+    if callable(remarks := getattr(owner, "remarks", None)):
+        composed = dataclasses.replace(composed, lines=(*composed.lines, *remarks(composed)))
     return composed
 
 
@@ -770,12 +771,11 @@ def _composed(view: RootView, name: str, image: bytes, planned: Mapping[str, _Pl
 
 
 def _text(view: RootView, planned: Mapping[str, _Planned]) -> str:
-    """The digest's text, one canonical JSON document: the root, each node of the tree with its type,
-    rows and pins as composed, each connection with both ends in the tree with what the typed solve
-    settled, what the settle laws settled by end, the composition's facts, and each member's entry
-    names and files by name and CRC-32. A connection with an end outside the tree is another root's,
-    and so is what settles at either of its ends, but for the root's consumers: where it has any, the
-    text holds each consumer's node and each source of it in the root."""
+    """The digest's text, one canonical JSON document: the root, each node of the tree with its type, rows and pins as
+    composed, each connection with both ends in the tree with what the typed solve settled, what the settle laws
+    settled by end, the composition's facts, and each member's entry names and files by name and CRC-32. A connection
+    with an end outside the tree is another root's, and so is what settles at either of its ends, but for the root's
+    consumers: where it has any, the text holds each consumer's node and each source of it in the root."""
     edges = [e for e in view.graph.edges if e.source[0] in view.tree and e.target[0] in view.tree]
     leaving = {tuple(end) for e in view.graph.edges if (e.source[0] in view.tree) != (e.target[0] in view.tree)
                for end in (e.source, e.target)}

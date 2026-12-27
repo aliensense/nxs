@@ -226,8 +226,9 @@ TraceFn = Callable[[Message, int], None]
 class Bus:
     """One libnxs bus handle: real (`open`) or scripted (`scripted`)."""
 
-    def __init__(self, handle: int):
+    def __init__(self, handle: int, device: Optional[str] = None):
         self._handle = handle
+        self._device = device
         self._keep: list = []
         self._failure: Optional[BaseException] = None
 
@@ -239,7 +240,7 @@ class Bus:
         handle = _load().nxs_bus_open(path.encode(), ctypes.byref(err))
         if not handle:
             raise OSError(err.value, os.strerror(err.value), path)
-        return cls(handle)
+        return cls(handle, path)
 
     @classmethod
     def scripted(cls, read: Optional[ReadFn], write: Optional[WriteFn],
@@ -250,7 +251,7 @@ class Bus:
         with EIO and is raised again when the run returns. A bus that
         stands for the device at `device` shares that device's lock
         (`nxs_bus_bind_lock`), so the tool's hold of it covers the bus."""
-        bus = cls(0)
+        bus = cls(0, device)
         read_cb = _READ_FN(bus._scripted_read(read))
         write_cb = _WRITE_FN(bus._scripted_write(write))
         bus._keep += [read_cb, write_cb]
@@ -326,6 +327,11 @@ class Bus:
         """Whether the calling thread holds this bus: through this handle, another handle of its device or of
         every bus, or a note (`note_held`)."""
         return _load().nxs_bus_held(self._live()) == 1
+
+    @property
+    def device(self) -> Optional[str]:
+        """The device this bus opened or stands for, None for a scripted bus that stands for none."""
+        return self._device
 
     def probe(self, addr: int) -> bool:
         """Whether a device acknowledges `addr`."""

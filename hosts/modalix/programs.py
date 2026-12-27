@@ -3,8 +3,9 @@
 
 """The Modalix's own programs on the root. `up` runs after the links: each stream's node, a camera door or a
 passive node, bound to its driver, then the port's media pipeline (`pipeline`), each stream's link's capture
-record at the index of its capture node, and the delivery check holds each stream's link to the rate the root
-settled for it. The pipeline writes each colour link's tuning file into the tuning directory, the package's
+record at the index of its capture node, and the delivery check holds each stream's link the bring-up reached
+to the rate the root settled for it (`roles.reached_rates`). A run of `up` for one link keeps that link as
+reached (`roles.reach`). The pipeline writes each colour link's tuning file into the tuning directory, the package's
 `frames.data`, which the frame library reads at its session's start. `recover` binds each node again. Each is
 bound to the package, the port and `say` (`roles.programs`). `report` names the port's capture numbering for
 the host block's report, and `kernel` the kernel the machine runs where the camera kernel package put its own
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict
 
 from nxs.camera import delivery
 from nxs.finding import Finding
-from nxs.host import record
+from nxs.host import record, roles
 from nxs.host.capture_node import VIDEO4LINUX
 from nxs.host.streams import Form
 
@@ -45,8 +46,11 @@ DMESG = "sudo dmesg | grep -e nxs-csi2 -e nxs-hub-route"
 
 def up(run: Run, package: HostPackage, solved: HostSolved, say) -> int:
     """Bind each stream's node of the port `solved` reads, set the port's media pipeline, lay the port's graph
-    image, write each stream's link's capture record, then hold each stream's link to its rate: 0 or a
-    refusal."""
+    image, write each stream's link's capture record, then hold each link the bring-up reached to its rate: 0
+    or a refusal. A run for one link keeps it as reached: 0."""
+    if roles.reach(run, solved):
+        return 0
+    rates = roles.reached_rates(solved)
     rc = _bind(package, solved, say)
     if rc != 0:
         return rc
@@ -64,7 +68,7 @@ def up(run: Run, package: HostPackage, solved: HostSolved, say) -> int:
             record.write(package, solved, solved.links[stream.index], ids[stream.vc],
                          pattern=solved.patterns.get(stream.index), **solved.paced.get(stream.index, {}))
 
-    return delivery.deliver(solved.port, solved.rates(), say)
+    return delivery.deliver(solved.port, rates, say)
 
 
 def kernel(package: HostPackage) -> Finding | None:

@@ -449,6 +449,8 @@ int main(int argc, char **argv) {
     g_dir = dir;
     // The link's record, its port's Context and both sockets in a store of the test's own.
     assert(setenv("XDG_STATE_HOME", (g_dir + "/state").c_str(), 1) == 0);
+    // The tool's holder makes the run directory, the operator's alone, before any claim.
+    assert(g_mkdir_with_parents((g_dir + "/state/nxs/run").c_str(), 0700) == 0);
     char store[256]{};
     assert(nxs::cam::state_store_dir(store, sizeof(store)) == 0);
     g_store = store;

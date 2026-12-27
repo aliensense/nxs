@@ -9,8 +9,11 @@ image `roots/<root>.nxs` with what its `Composed` holds beside it in `roots/<roo
 variant's image `roots/<root>/<key>.nxs`, each plan file `files/<name>-<crc8>.nxs` and each law
 file at the relative name its law gives. `blobs/<sha256>` holds each file's bytes once, linked
 into every generation that holds them, and `activations/<n>/<root>.yaml` each activation of a
-root. `current` names the generation that runs. The store names no hardware and reads no state
-file: a caller hands `stage` what it compiled."""
+root: the followed values a set chose, by node and row, until the next activation empties it, or the
+settle of the boot the generation waited for (`nxs.holder_roots.chosen_moved`). `current` names the
+generation that runs, and `waits` beside it the generation a compose that stopped for a reboot
+recorded, with that boot's id, until a later boot moves `current` to it (`settle_boot`). The store names
+no hardware and reads no state file: a caller hands `stage` what it compiled."""
 
 from __future__ import annotations
 
@@ -22,31 +25,38 @@ import fcntl
 import hashlib
 import os
 import shutil
+import stat
 import zlib
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 import yaml
 
 from nxs._generated_constants import NxsDriverImage
+from nxs.finding import Finding, LockRefused
 from nxs.laws import LawFile
 from nxs.records import context
+from nxs.records.fields import RecordError
+from nxs.records.graph import loads
 from nxs.roots import Composed
-from nxs.store import file_bytes
+from nxs import store as state_store
+from nxs.store import as_yaml, file_bytes, from_yaml, load_yaml
 from nxs.suite.write import TextDumper
 from nxs.suite.compile import Compiled
 
-#: The provisioned machine's state, where the system's store stands when it exists (the state store's
-#: `SYSTEM_STATE_DIR`: the kernel reads no group but the contract).
-_SYSTEM = "/var/lib/aliensense"
-#: A directory under the system's store: setgid, so nxsd and the operator both write it.
+#: A directory under the shared store's root: setgid, so nxsd and the operator both write it.
 _GROUP_DIR = 0o2775
 #: The release this tool records, MAJOR.MINOR.PATCH.
 _RELEASE = f"{NxsDriverImage.NXS_MAJOR}.{NxsDriverImage.NXS_MINOR}.{NxsDriverImage.NXS_PATCH}"
-#: The name that points at the generation that runs.
-_CURRENT = "current"
+#: The name that points at the generation that runs, and beside it the one that waits for the next boot
+#: with the boot it was named in (`wait`).
+_CURRENT, _WAITS = "current", "waits"
+#: The lock file a commit and a settle hold, beside the generations (`_committing`).
+_LOCK = "lock"
 #: A generation's record, beside its files.
 _RECORD = "record.yaml"
+#: The generations' directory: beside the shared store's own folder, else in the operator's own store.
+_GENERATIONS = "generations"
 #: The declaration's bytes and the report's, as the compose read them.
 _DECLARATION, _REPORT = "declaration.yaml", "hardware.yaml"
 #: Where each root's image and its read-back live, and each plan file.
@@ -58,8 +68,9 @@ _NAMING = ("id", "date")
 #: The names a law file never takes: the generation's own.
 _OWN = (_RECORD, _DECLARATION, _REPORT, _ROOTS, _FILES)
 
-#: Each root this process read back (`Generation.root`), by generation directory, root and its image's CRC-32.
-_READ: Dict[Tuple[str, str, int], Composed] = {}
+#: The last read back of each root in this process (`Generation.root`), by generation directory and root: its
+#: file's bytes and the root. A generation nothing activated leaves its directory's name to the next one.
+_READ: Dict[Tuple[str, str], Tuple[Optional[bytes], Composed]] = {}
 #: The last record this process parsed of each generation, by its directory: the file's text and its document.
 _RECORDS: Dict[str, Tuple[str, Dict[str, Any]]] = {}
 
@@ -78,9 +89,9 @@ def _plan_file(name: str, crc: int) -> str:
 
 
 def _made(path: Path) -> Path:
-    """`path` made with its parents, each under the system's store its group's to write."""
+    """`path` made with its parents, each under the shared store's root its group's to write."""
     path.mkdir(parents=True, exist_ok=True)
-    system = Path(_SYSTEM)
+    system = Path(state_store.SYSTEM_STATE_DIR)
     for made in (p for p in (path, *path.parents) if system in p.parents):
         with contextlib.suppress(OSError):
             os.chmod(made, _GROUP_DIR)
@@ -98,30 +109,10 @@ def _land(path: Path, data: bytes) -> None:
 def _load(path: Path) -> Dict[str, Any]:
     """The YAML document at `path`, {} where it does not read or holds no mapping."""
     try:
-        doc = yaml.load(path.read_text(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        doc = load_yaml(path.read_text())
     except (OSError, yaml.YAMLError):
         return {}
     return doc if isinstance(doc, dict) else {}
-
-
-def _plain(value: Any) -> Any:
-    """`value` as YAML holds it: a dataclass as the mapping of its fields, a tuple as a list."""
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
-    if isinstance(value, Mapping):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
-
-
-def _tuples(value: Any) -> Any:
-    """`value` read back from YAML: each list as a tuple, each mapping's items read back the same."""
-    if isinstance(value, dict):
-        return {key: _tuples(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return tuple(_tuples(item) for item in value)
-    return value
 
 
 def _composed_doc(composed: Composed) -> Dict[str, Any]:
@@ -129,25 +120,25 @@ def _composed_doc(composed: Composed) -> Dict[str, Any]:
     return {
         "slices": {node: {"port": b.port, "name": b.name, "index": b.index,
                           "values": [[v.name, v.width] for v in b.values]} for node, b in composed.slices.items()},
-        "rows": _plain(composed.rows), "tree": _plain(composed.tree),
+        "rows": as_yaml(composed.rows), "tree": as_yaml(composed.tree),
         "resources": [[node, port, value] for (node, port), value in composed.resources.items()],
-        "entries": _plain(composed.entries), "consumers": _plain(composed.consumers),
-        "needs": _plain(composed.needs), "variants": _plain(composed.variants),
-        "own_values": _plain(composed.own_values),
-        "attributes": _plain(composed.attributes), "files": [[name, crc] for name, crc in composed.files],
+        "entries": as_yaml(composed.entries), "consumers": as_yaml(composed.consumers),
+        "needs": as_yaml(composed.needs), "variants": as_yaml(composed.variants),
+        "own_values": as_yaml(composed.own_values),
+        "attributes": as_yaml(composed.attributes), "files": [[name, crc] for name, crc in composed.files],
         "images": {node: [name, crc] for node, (name, crc) in composed.images.items()},
-        "facts": _plain(composed.facts)}
+        "facts": as_yaml(composed.facts)}
 
 
 def _composed(name: str, image: bytes, doc: Mapping[str, Any], files: Mapping[Tuple[str, int], bytes]) -> Composed:
     """A root's `Composed` from its image, its `roots/<root>.yaml` and the plan files it names."""
     slices = {node: context.Block(b["port"], b["name"], b["index"], tuple(context.Value(*v) for v in b["values"]))
               for node, b in _held(doc, "slices", {}).items()}
-    return Composed(name=name, image=image, files=files, slices=slices, rows=_tuples(_held(doc, "rows", {})),
-                    tree=_tuples(_held(doc, "tree", {})),
+    return Composed(name=name, image=image, files=files, slices=slices, rows=from_yaml(_held(doc, "rows", {})),
+                    tree=from_yaml(_held(doc, "tree", {})),
                     resources={(node, port): value for node, port, value in _held(doc, "resources", ())},
-                    entries=_held(doc, "entries", {}), consumers=_tuples(_held(doc, "consumers", [])),
-                    needs=_tuples(_held(doc, "needs", [])), variants=_held(doc, "variants", {}),
+                    entries=_held(doc, "entries", {}), consumers=from_yaml(_held(doc, "consumers", [])),
+                    needs=from_yaml(_held(doc, "needs", [])), variants=_held(doc, "variants", {}),
                     own_values=_held(doc, "own_values", {}),
                     attributes=_held(doc, "attributes", {}),
                     images={node: (name, crc) for node, (name, crc) in _held(doc, "images", {}).items()},
@@ -207,17 +198,30 @@ class Generation:
         return tuple(self.record().get("roots") or {})
 
     def root(self, name: str) -> Composed:
-        """The root `name`: its image with `roots/<root>.yaml` read back."""
-        image = self.image(name)
-        if image is None:
-            raise KeyError(f"generation {self.id} holds no root {name}")
-        key = (str(self.path), name, _crc(image))
-        held = _READ.get(key)
-        if held is None:
-            doc = _load(self.path / _ROOTS / f"{name}.yaml")
+        """The root `name`: its image (`_whole`) with `roots/<root>.yaml` read back. RecordError, with the compose
+        that writes a whole generation, where that file does not read, since the image alone states no consumer and
+        no fact."""
+        image = self._whole(name)
+        key, path = (str(self.path), name), self.path / _ROOTS / f"{name}.yaml"
+        stands, held = file_bytes(path), _READ.get(key)
+        if held is None or (held[0], held[1].image) != (stands, image):
+            if not (doc := _load(path)):
+                fact = f"{_ROOTS}/{name}.yaml of generation {self.id} does not read"
+                raise RecordError(str(Finding(name, fact, ["nxs compose"])))
             files = {(n, c): self.find(n, c) for n, c in doc.get("files") or ()}
-            held = _READ[key] = _composed(name, image, doc, files)
-        return held
+            held = _READ[key] = (stands, _composed(name, image, doc, files))
+        return held[1]
+
+    def _whole(self, name: str) -> bytes:
+        """The image of the root `name`. KeyError for a root the generation lacks. RecordError, with the compose that
+        writes a whole generation, for one whose image file is gone, or cut or empty as a power cut leaves it."""
+        image = self.image(name)
+        if image is None and name not in self.roots():
+            raise KeyError(f"generation {self.id} holds no root {name}")
+        if image is None or (_crc(image) not in self.crcs(name) and not loads(image)):
+            held = f"generation {self.id} holds {'no' if image is None else 'a damaged'} image file of it"
+            raise RecordError(str(Finding(name, held, ["nxs compose"])))
+        return image
 
     def image(self, root: str) -> Optional[bytes]:
         """The image of `root`, None for a root it does not hold."""
@@ -305,13 +309,98 @@ class View:
 
 
 def root() -> Path:
-    """The store of this machine's generations."""
-    system = Path(_SYSTEM)
-    if system.is_dir():
-        return system / "generations"
-    # Resolved, never created: a dry run reads the generations and writes nothing.
-    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-    return Path(base) / "nxs" / "generations"
+    """The store of this machine's generations: beside the shared store's own folder where the machine has one
+    (`store.has_shared_store`), else in the operator's own."""
+    # Named, never created: a dry run reads the generations and writes nothing.
+    return _places()[0]
+
+
+def _places() -> Tuple[Path, Path]:
+    """The two places a machine's generations may lie in, the one the tool reads (`root`) first."""
+    shared, home = Path(state_store.SYSTEM_STATE_DIR) / _GENERATIONS, state_store.home_dir() / _GENERATIONS
+
+    return (shared, home) if state_store.has_shared_store() else (home, shared)
+
+
+def left_behind(where: str = "") -> Optional[Finding]:
+    """What a program that finds no generation says at `where` in place of its own line, where the store it reads
+    keeps none and the other place does (`_places`): the generation `current` names there, else the newest. A shared
+    store begins empty beside the generations at home, and the compose records one in it. One whose own folder is
+    removed leaves its generations in the root, and the line names the ways out of that (`_no_folder`), since a
+    compose would record a generation at home beside the one that ran. Nothing is moved or copied. None where the
+    store that is read keeps a generation, and where neither place does."""
+    read, other = _places()
+    stands = None if every(read) else _standing(other)
+    if stands is None:
+        return None
+    lacks, ways = ("", ["nxs compose"]) if state_store.has_shared_store() else _no_folder(other, only=True)
+
+    return Finding(where, f"no generation in {read}: {_dated(stands)} stands in {other}{lacks}", ways)
+
+
+def passed_over(where: str = "") -> Optional[Finding]:
+    """What a program says once at its start where it reads a generation at home while the shared store's root
+    keeps some: the store's own folder was removed, for its locks for example, and the generation the machine ran
+    last lies in the root. That the home keeps a generation does not make it the right store. The line names both
+    and the ways out (`_no_folder`). None where the shared store stands, and where either place keeps none
+    (`left_behind`)."""
+    read, other = _places()
+    if state_store.has_shared_store() or (stands := _standing(other)) is None or (runs := _standing(read)) is None:
+        return None
+    lacks, ways = _no_folder(other, only=False)
+
+    return Finding(where, f"{_dated(runs)} in {read} is read: {_dated(stands)} stands in {other}{lacks}", ways)
+
+
+def _standing(store: Path) -> Optional[Generation]:
+    """The generation `current` names in `store`, else the newest it keeps, None where it keeps none."""
+    kept = every(store)
+
+    return (current(store) or kept[-1]) if kept else None
+
+
+def _dated(generation: Generation) -> str:
+    """`generation` by its number and its record's date, which a person compares: each store counts its own numbers,
+    so 1 in one may be newer than 7 in the other. The tool compares none, since a machine's clock may be wrong."""
+    date = generation.record().get("date")
+
+    return f"generation {generation.id}" + (f" of {date}" if date else "")
+
+
+def _no_folder(kept: Path, only: bool) -> Tuple[str, List[str]]:
+    """What a line says of the shared store's own folder where none stands beside the generations `kept` of its root,
+    and the ways out: the folder made again (`store.shared_step`), or the generations moved aside by a person who
+    means the store at home. That one is no way out where they are the `only` ones of the machine. Another thing of
+    the folder's name, as a symlink to a disk that is not mounted, is shown in place of the first, since no folder
+    is made over it."""
+    folder = Path(state_store.SYSTEM_STATE_DIR) / state_store.SHARED_DIR
+    lacks, step = (f"{folder} is no directory", f"ls -l {folder}") if os.path.lexists(folder) else \
+        (f"there is no {folder}", state_store.shared_step())
+
+    aside = f"sudo mv {kept} {kept}.old, where you mean the store in your home"
+
+    return f", and {lacks}", [step] if only else [step, aside]
+
+
+def at_start() -> Optional[Finding]:
+    """What a command says once of the store it reads, before anything else: that the shared root does not open
+    (`closed_root`), or that a generation there is passed over (`passed_over`). Both cannot hold, since a root
+    that does not open shows no generation."""
+    return closed_root() or passed_over()
+
+
+def closed_root() -> Optional[Finding]:
+    """What a command says once where the shared store's root, `/var/lib/aliensense`, stands and does not open for
+    this user: whether a shared store stands in it does not read, so this user's programs read the one at home,
+    while root's and the group's read a shared one that stands. It names the store that is read, and the step into
+    the root's group where the group opens it (`store.group_step`). None where the root opens or none stands."""
+    shared = state_store.SYSTEM_STATE_DIR
+    if not os.path.isdir(shared) or os.access(shared, os.X_OK):
+        return None
+    step = state_store.group_step(shared, stat.S_IXGRP)
+
+    return Finding("", f"{shared} does not open for this user, so the store read is {state_store.home_dir()}",
+                   [step] if step is not None else [])
 
 
 def pointer(store: Optional[Path] = None) -> Path:
@@ -328,7 +417,7 @@ def _root_entry(name: str, compiled: Compiled, blobbed: Dict[str, bytes], plain:
     variants = {}
     for key, image in compiled.variants.items():
         blobbed[f"{_ROOTS}/{name}/{key}.nxs"] = image
-        variants[key] = {"values": _plain(composed.variants.get(key) or {}), "crc32": _crc(image),
+        variants[key] = {"values": as_yaml(composed.variants.get(key) or {}), "crc32": _crc(image),
                          "sha256": _sha256(image)}
     for (file_name, crc), data in composed.files.items():
         blobbed[_plan_file(file_name, crc)] = data
@@ -397,11 +486,12 @@ def _blob(base: Path, target: Path, data: bytes) -> None:
 
 
 def _point(base: Path, number: int) -> None:
-    """`current` names generation `number`, replaced by a rename; a `current` that names it
+    """`current` names generation `number`, replaced by a rename of a symlink staged under this process's own
+    name, so two processes that point at once each land whole; a `current` that names it
     already is left as it is, so a reader that holds it reads the same pointer."""
     if (base / _CURRENT).is_symlink() and os.readlink(base / _CURRENT) == str(number):
         return
-    staged = base / f".{_CURRENT}.tmp"
+    staged = base / f".{_CURRENT}.{os.getpid()}.tmp"
     staged.unlink(missing_ok=True)
     os.symlink(str(number), staged)
     os.replace(staged, base / _CURRENT)
@@ -409,7 +499,7 @@ def _point(base: Path, number: int) -> None:
 
 def commit(staged, current: bool = True) -> Generation:
     """`staged` as the store's next generation, the one `current` names where `current` is true. A commit
-    holds the store's directory locked from the number it reads to the generation it lands
+    holds the store's lock from the number it reads to the generation it lands
     (`_committing`), so two commits at once, as a compose from two shells, land two generations, each
     whole."""
     base = staged.store
@@ -420,8 +510,10 @@ def commit(staged, current: bool = True) -> Generation:
 
 @contextlib.contextmanager
 def _committing(base: Path):
-    """The store directory `base` locked exclusive with `flock` for one commit, the next waiting for it."""
-    fd = os.open(base, os.O_RDONLY)
+    """The store `base` locked exclusive with `flock` for one commit or settle, the next waiting for it. The lock is
+    a file's that the owner and the group alone open (`store.open_lock`): any user may open the directory, and hold
+    a lock of it for ever."""
+    fd = state_store.open_lock(base / _LOCK)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -497,26 +589,141 @@ def before(generation: Generation, store: Optional[Path] = None) -> Optional[Gen
     return earlier[-1] if earlier else None
 
 
-def activate(id: int, store: Optional[Path] = None) -> Generation:
-    """The generation `id`, which `current` then names. LookupError for one the store does not keep."""
-    base = root() if store is None else Path(store)
+def _kept(base: Path, id: int) -> Generation:
+    """The generation `id` of the store `base`. LookupError for one it does not keep."""
     kept = every(base)
     found = next((g for g in kept if g.id == int(id)), None)
     if found is None:
         raise LookupError(f"no generation {id} (kept: {', '.join(str(g.id) for g in kept) or 'none'})")
-    _point(base, found.id)
 
     return found
 
 
+def activate(id: int, store: Optional[Path] = None) -> Generation:
+    """The generation `id`, which `current` then names, and `waits` gone. A compose and a rollback stop while a
+    generation waits for the next boot (`waits_here`), so one that still waits here is of an earlier boot, whose
+    settle the store refused: where `id` is another, it goes (`_replaced`). LookupError for one the store does not
+    keep."""
+    base = root() if store is None else Path(store)
+    found = _kept(base, id)
+    before, now = waiting(base), current(base)
+    _point(base, found.id)
+    (base / _WAITS).unlink(missing_ok=True)
+    _replaced(before, found, now)
+
+    return found
+
+
+def wait(id: int, store: Optional[Path] = None) -> Generation:
+    """The generation `id`, named in `waits` with the running boot's id, as a compose that stops for a reboot names it:
+    `current` keeps naming the generation that runs until a later boot moves it (`settle_boot`). One generation waits
+    at most: the one that waited before goes (`_replaced`). The wait and the generation are on the disk when it
+    answers. LookupError for one the store does not keep."""
+    base = root() if store is None else Path(store)
+    found = _kept(base, id)
+    before, now = waiting(base), current(base)
+    state_store.write_store_file(base / _WAITS, f"{found.id} {state_store.boot_id() or ''}\n")
+    # The person who reads the reboot line may cut the power: the generation is on the disk too, not its name alone.
+    os.sync()
+    _replaced(before, found, now)
+
+    return found
+
+
+def _replaced(before: Optional[Generation], found: Generation, now: Optional[Generation]) -> None:
+    """Remove the generation `before` that waited, None for none, where `found` took its place and it is not `now`,
+    the one `current` named: nothing ran it."""
+    if before is not None and before not in (found, now):
+        discard(before)
+
+
+def waits_here(store: Optional[Path] = None) -> bool:
+    """Whether a generation waits for the next boot (`wait`), so the running one asks the reboot. One named in an
+    earlier boot does not: that reboot came, and the store refused its settle (`settle_at_start`)."""
+    base = root() if store is None else Path(store)
+
+    return waiting(base) is not None and not _waits_elsewhere(base)
+
+
+def waiting(store: Optional[Path] = None) -> Optional[Generation]:
+    """The generation that waits for the next boot (`wait`), None for none."""
+    base = root() if store is None else Path(store)
+    named = _waits(base)
+
+    return next((g for g in every(base) if g.id == named[0]), None) if named is not None else None
+
+
+def settle_boot(store: Optional[Path] = None) -> None:
+    """End the wait in a boot other than the one `waits` names: the values a set chose emptied from the record of each
+    activation of the roots of the generation that waits, as an activation ends every set, then `current` moved to it,
+    then `waits` removed. A settle cut before any of the three leaves `waits`, and the next settle ends it. One refused
+    before `current` moves leaves the generation that ran current. Nothing in the boot the wait was named in. Past that
+    check a settle holds the store's commit lock (`_committing`) and reads the wait again under it, so of two settles
+    at once the second finds none and empties no row a set recorded after the first."""
+    base = root() if store is None else Path(store)
+    if not _waits_elsewhere(base):
+        return
+    with _committing(base):
+        if not _waits_elsewhere(base):
+            return
+        if (found := waiting(base)) is not None:
+            for name in found.roots():
+                if activation(found, name):
+                    record_activation(found, name, {})
+            _point(base, found.id)
+        (base / _WAITS).unlink(missing_ok=True)
+
+
+def settle_at_start(say: Callable[[str], None], holding: bool = False) -> None:
+    """End the wait of this machine's store (`settle_boot`) as each program that reads `current` starts, before it
+    does. A store that refuses it, as one of another user, on a full or a read-only file system or one whose lock file
+    is refused, is said in one line, and the program goes on with the generation `current` names. So is a `waits` that
+    names no generation the store keeps, as one a power cut left empty, with the compose that ends it. Where another
+    process holds the roots, as nxsd does, the wait is its to end: it runs the generation `current` named at its start,
+    and a move would name another beside it. `holding` where the caller holds them itself."""
+    base = root()
+    try:
+        # Read before `waits` is looked for, since another start may settle it between the two.
+        if waiting(base) is None and (base / _WAITS).exists():
+            say(f"{base / _WAITS}: names no generation the store keeps\n  - nxs compose")
+            return
+        if _waits_elsewhere(base) and (holding or not _roots_held()):
+            settle_boot(base)
+    except (OSError, LockRefused) as refused:
+        say(f"{base}: the generation that waits is not made current: {getattr(refused, 'strerror', None) or refused}")
+
+
+def _roots_held() -> bool:
+    """Whether a process holds the roots (`store.HOLDER_LOCK`)."""
+    return state_store.holder_of(state_store.run_dir() / state_store.HOLDER_LOCK) is not None
+
+
+def _waits_elsewhere(base: Path) -> bool:
+    """Whether `waits` names a generation in a boot other than the running one, never where the kernel publishes
+    no boot's id, since `waits` then names none."""
+    named = _waits(base)
+
+    return named is not None and named[1] != (state_store.boot_id() or "")
+
+
+def _waits(base: Path) -> Optional[Tuple[int, str]]:
+    """The number of the generation `waits` names and the boot's id beside it, None where it names none."""
+    fields = (file_bytes(base / _WAITS) or b"").decode("ascii", "replace").split()
+    if not fields or not fields[0].isdigit():
+        return None
+
+    return int(fields[0]), " ".join(fields[1:])
+
+
 def collect(keep: int = 5, store: Optional[Path] = None) -> List[int]:
-    """Remove every generation but the last `keep` and the current one: the ids removed."""
+    """Remove every generation but the last `keep`, the current one and the one that waits for the next boot
+    (`waiting`): the ids removed."""
     base = root() if store is None else Path(store)
     kept = every(base)
-    now = current(base)
+    held = {g.id for g in (current(base), waiting(base)) if g is not None}
     removed = []
     for generation in kept[:max(0, len(kept) - int(keep))]:
-        if now is not None and generation.id == now.id:
+        if generation.id in held:
             continue
         _remove(base, generation)
         removed.append(generation.id)
@@ -538,11 +745,12 @@ def _remove(base: Path, generation: Generation) -> None:
 
 
 def _sweep(base: Path) -> None:
-    """Remove each blob of `base` no generation names."""
+    """Remove each blob of `base` no generation names, one another process removed meanwhile passed over."""
     blobs = base / _BLOBS
     for blob in (blobs.iterdir() if blobs.is_dir() else ()):
-        if blob.stat().st_nlink <= 1:
-            blob.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            if blob.stat().st_nlink <= 1:
+                blob.unlink()
 
 
 def differs(declaration: bytes, store: Optional[Path] = None) -> Optional[Generation]:
@@ -566,7 +774,7 @@ def activation(generation: Generation, root: str) -> Mapping[str, Any]:
 
 def record_activation(generation: Generation, root: str, entry: Mapping[str, Any]) -> None:
     """Record `entry` as an activation of `root` in `generation`."""
-    _land(_activation_path(generation, root), yaml.dump(_plain(entry), Dumper=TextDumper, sort_keys=False).encode())
+    _land(_activation_path(generation, root), yaml.dump(as_yaml(entry), Dumper=TextDumper, sort_keys=False).encode())
 
 
 def forget() -> None:
@@ -574,6 +782,7 @@ def forget() -> None:
     _READ.clear()
 
 
-__all__ = ["Generation", "View", "activate", "activation", "before", "collect", "commit", "current", "differs",
-           "discard", "earlier", "every", "forget", "pointer", "record_activation", "root", "same",
-           "stage"]
+__all__ = ["Generation", "View", "activate", "activation", "at_start", "before", "closed_root", "collect", "commit",
+           "current", "differs", "discard", "earlier", "every", "forget", "left_behind", "passed_over", "pointer",
+           "record_activation", "root", "same", "settle_at_start", "settle_boot", "stage", "wait", "waiting",
+           "waits_here"]

@@ -23,6 +23,7 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Mapping, Optional
 
+from nxs import store
 from nxs.finding import Finding
 
 from . import slots
@@ -52,6 +53,9 @@ KILL_S = 4
 SERVICE_S = 128
 #: The first L4T major that reads a built tuning; an older one needs none.
 L4T_MAJOR = 39
+#: The files NVIDIA's camera hotfix lays that the daemon's configuration mode needs. A stock image has none.
+HOTFIX = ("/usr/sbin/nvcfg2nito", "/usr/lib/aarch64-linux-gnu/nvidia/libnvm_cam_tuning_l4t_cfg2nito.so",
+          "/var/nvidia/nvcam/settings/template.nito")
 #: What the daemon prints once it wrote a mode's parameter set.
 WRITTEN = re.compile(r"written to\s+Knobset (\d+)")
 #: The last lines of a mode's daemon log a refusal carries.
@@ -165,7 +169,8 @@ def _stopped(package: HostPackage, solved: HostSolved, fetched: Mapping[str, Pat
                       for n, row in enumerate(solved.table)}
             missing = [n for n, cause in causes.items() if cause is not None]
             if missing:
-                raise Refused(Finding(solved.port, _unwritten(missing, len(solved.table), causes[missing[0]])))
+                raise Refused(_without_hotfix(package, solved)
+                              or Finding(solved.port, _unwritten(missing, len(solved.table), causes[missing[0]])))
             return (Path(home) / f"{solved.connector.boot['badge'][:BADGE_CHARS]}.nito").read_bytes()
     finally:
         package.on_machine(SETTINGS / OVERRIDE).unlink(missing_ok=True)
@@ -179,6 +184,19 @@ def _start(run) -> None:
         run.run(list(START), capture_output=True, timeout=SERVICE_S)
     except subprocess.TimeoutExpired:
         return
+
+
+def _without_hotfix(package: HostPackage, solved: HostSolved) -> Optional[Finding]:
+    """The first file of NVIDIA's camera hotfix the machine lacks, with the step that lays it; None where each
+    is there. Asked where a build left a mode unwritten, since the daemon's log names no such cause, and never
+    before a build."""
+    absent = next((file for file in HOTFIX if not package.on_machine(file).is_file()), None)
+    if absent is None:
+        return None
+
+    return Finding(solved.port, f"the capture daemon's configuration mode on L4T {package.release()} needs "
+                                f"NVIDIA's camera hotfix ({absent} is absent)",
+                   ["install NVIDIA's camera hotfix (Integration & Operation Manual, section 3.2)"])
 
 
 def _unwritten(missing: List[int], modes: int, cause: str) -> str:
@@ -255,6 +273,4 @@ def _cause(n: int, text: str, exited: bool) -> str:
 
 def _store() -> Path:
     """The operator's store of fetched overrides."""
-    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-
-    return Path(base) / "nxs" / "tuning" / "overrides"
+    return store.home_dir() / "tuning" / "overrides"

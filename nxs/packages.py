@@ -426,10 +426,24 @@ def roots() -> Tuple[Path, ...]:
 
 
 def image(name: str) -> Optional[Path]:
-    """The sealed image `<name>.nxs` an installed node package carries,
-    None where none does."""
-    return next((root / f"{name}{IMAGE_SUFFIX}" for root in roots()
-                 if (root / f"{name}{IMAGE_SUFFIX}").is_file()), None)
+    """The sealed personality `<name>.nxs` an installed node package
+    carries, None where none does. An image of another kind at a package's
+    root, a subsystem's, is passed over (`image_model.kind`); one that
+    does not load stays, for its reader to refuse."""
+    found = (root / f"{name}{IMAGE_SUFFIX}" for root in roots())
+
+    return next((path for path in found if path.is_file() and _personality(path)), None)
+
+
+def _personality(path: Path) -> bool:
+    """Whether the image at `path` is a personality, or does not load."""
+    from nxs.image_model import PERSONALITY_KINDS, kind
+    from nxs.image_program import load
+
+    try:
+        return kind(load(path.read_bytes())) in PERSONALITY_KINDS
+    except (OSError, ValueError):
+        return True
 
 
 __all__ = ["AGENT_ALTERNATIVE", "Clash", "FAMILIES", "GENERATION_SKILL", "GROUP", "IMAGE_SUFFIX", "PORT_TYPES",

@@ -4,7 +4,7 @@
 # overlay every port lays beside its own, the camera kernel package, the
 # frame library and the encoders.
 host: modalix
-nxs: "1.3"
+nxs: "1.4"
 product: SiMa
 # A machine with SiMa's palette for the Modalix installed. The palette's
 # version is SiMa's software release, which the camera kernel package is
@@ -45,17 +45,19 @@ boot:
   name: nxs-$port
   shared: {nxs-cam-buses: boot/bus.dts}
 # The camera kernel package per SiMa release, from its release page, with
-# the release's Python and ROS 2 distribution.
+# the release's Python and ROS 2 distribution, and the name of the system,
+# which an install on another release says.
 system_package:
   repository: aliensense/nxs-modalix
   file: nxs-modalix_${release}_arm64.deb
   releases:
-    "2.1.3": {python: "3.11", ros2: jazzy}
+    "2.1.3": {python: "3.11", ros2: jazzy, name: "SiMa's eLxr image 2.1.3"}
 # The operator's system files: the camera buses, the door driver's node, the
 # capture nodes, the media devices and the DMA heaps the operator's with the
 # I2C bus's drivers_probe, and the operator's shared memory kept past their
 # last login session, which the camera nodes' Fast DDS segments are (read at
-# the next boot). The camera kernel package's rules name the buses.
+# the next boot). The rules file takes the place of the camera kernel package's
+# at the same path, so it names the buses and sets the DMA guard itself.
 system:
   files:
     /etc/udev/rules.d/99-nxs-modalix.rules: system/access.rules
@@ -70,26 +72,28 @@ system:
     - [udevadm, trigger, --subsystem-match=dma_heap]
 # The Modalix frame library and the cameras' tuning files in the state
 # store's `modalix-tuning/`, which `up` writes from SiMa's installed one: a
-# consumer holds 2 of the ISP's output buffers, a link owner 4. The receiver
-# reads every lane at rest at each channel's start, so a port's links start
-# behind one closing of the NXS Hub's gate, and the lanes rest 300 ms after
-# it switches. Each link's capture record states the buffers, the tuning
+# consumer holds 2 of the ISP's output buffers. The receiver reads every
+# lane at rest at each channel's start, so a port's links start behind one
+# closing of the NXS Hub's gate, and the lanes rest 300 ms after it
+# switches. Each link's capture record states the buffers, the tuning
 # file of its capture node, which a colour session hands SiMa's 3A, and its
 # own path, which the session's camera writer reads at each step. A bare
 # head's passive node runs the camera's image in the frame library, which
 # the record names. On a port the host does not own the record says
 # passive=1: no exposure loop runs, and the frames carry exposure 0 and
 # gain 1.
-frames: {source: libnxs-modalix.so, data: $state/modalix-tuning, depth: 2, link_owner_depth: 4,
+frames: {source: libnxs-modalix.so, data: $state/modalix-tuning, depth: 2,
+         sink: "videoconvert ! autovideosink",
          starts_port_together: true, gate_settle_ms: 300, encoding: {color: [rgb8], mono: [mono8]},
          record: {frames_depth: 2, tuning_file: "video${camera_id}.yaml", record: true}, head_image: true}
 programs: [setup, boot, up, recover, view, install]
-# The encoders, one row per GStreamer element in the order compose tries
-# them: the codec, the chain after the session's device buffer, the session
-# encodings it takes there, whether it encodes in hardware and the width
-# multiple it encodes. The H.264 encoder encodes rows of whole 32-pixel
+# The hardware encoder, one row per GStreamer element in the order compose
+# tries them: the codec, the chain after the session's device buffer, the
+# session encodings it takes there, whether it encodes in hardware and the
+# width multiple it encodes. The H.264 encoder encodes rows of whole 32-pixel
 # blocks, and Baseline carries no B frame, which Foxglove's decoder refuses.
-# The host has no hardware JPEG.
+# The host has no hardware JPEG. Compose tries the software rows x264enc and
+# jpegenc after it.
 encoders:
   simaaiencoder:
     codec: h264
@@ -99,15 +103,3 @@ encoders:
     takes: [nv12]
     hardware: true
     width_multiple: 32
-  x264enc:
-    codec: h264
-    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc tune=zerolatency
-      speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={fps} ! h264parse config-interval=-1
-      ! video/x-h264,stream-format=byte-stream,alignment=au"
-    takes: [nv12, rgb8, mono8]
-    hardware: false
-  jpegenc:
-    codec: jpeg
-    chain: "videoconvert n-threads=0 ! video/x-raw,format=I420 ! jpegenc quality={jpeg_quality}"
-    takes: [nv12, rgb8, mono8]
-    hardware: false

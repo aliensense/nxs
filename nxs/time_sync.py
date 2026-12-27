@@ -1,11 +1,31 @@
 """Host-to-device clock discipline: the offset estimator and the push loop that keeps it fresh."""
 
+import math
 import threading
 import time
 from collections import deque
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from nxs._generated_constants import RunnerStates
+
+
+#: One read of a device's clock between two of the host's: the host's monotonic ns before and after it, the device's µs.
+Exchange = Tuple[int, int, int]
+
+
+def host_monotonic_ns() -> int:
+    """The host's `CLOCK_MONOTONIC`, which the library stamps with. On a Mac `time.monotonic_ns` reads another clock."""
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+def bracketed(read_us: Callable[[], Optional[int]]) -> Optional[Exchange]:
+    """The exchange a device-clock read makes, None where it answers None. All of `read_us` counts as the device's
+    time: a wait of its own inside it, for a bus another program holds, moves the offset by half of itself."""
+    t0 = host_monotonic_ns()
+    device_us = read_us()
+    t1 = host_monotonic_ns()
+
+    return None if device_us is None else (t0, t1, device_us)
 
 
 #: A realtime-skew bracket this narrow places the reading within the jitter the estimator holds.
@@ -18,49 +38,126 @@ SKEW_REFRESH_NS = 1_000_000_000
 
 class TimeSyncEstimator:
     """Device-clock to host-clock offset estimator: the RFC 5905 clock filter
-    over two-way observations (minimum-RTT exchange in a sliding window wins)."""
+    over two-way observations (minimum-RTT exchange in a sliding window wins).
+    Two exchanges in a row that agree with each other, and that no clock could
+    give after the ones before them, are a device that restarted. The filter
+    starts anew from them."""
 
     WINDOW_S = 30.0
     RATE_WINDOW_S = 120.0
     MIN_DRIFT_BASELINE_S = 5.0
     MAX_DRIFT = 500e-6  # beyond ±500 ppm it's a glitch, not oscillator drift
+    # The most one clock moves against the host's: its own drift, and an NTP slew of the host's beside it.
+    SAME_CLOCK_RATE = 2 * MAX_DRIFT
+    # The device's clock is read in whole microseconds.
+    CLOCK_STEP_NS = 1000
     # Drift refresh cadence in observation time; the two window scans cost
     # milliseconds, so never pay them per projected sample.
     DRIFT_REFRESH_NS = 250_000_000
     # Observation spacing floor, so high-rate observers do not grow the window
     # unboundedly. One inside the floor is kept only when it improves the RTT.
     MIN_OBS_SPACING_NS = 50_000_000
+    # The observations held, as the library holds them: the rate window at the spacing floor.
+    CAPACITY = 2400
 
     def __init__(self):
         self._lock = threading.Lock()
         self._drift_cache = 0.0
         self._drift_fit_ns = -10**18  # first observation always refits
-        self._obs: deque = deque()  # (host_mid_ns, offset_ns, rtt_ns)
+        self._obs: deque = deque(maxlen=self.CAPACITY)  # (host_mid_ns, offset_ns, rtt_ns)
         # Best (minimum-RTT) exchange within WINDOW_S of the newest observation,
         # maintained on observe() so a projection never rescans the deque.
         self._recent_best = None
+        # The exchange from which on one may be the best (`_is_nearer_locked`).
+        self._since_ns = -10**18
+        # The last exchange, where it fits no clock that was kept.
+        self._doubted = None
         # Host CLOCK_REALTIME less CLOCK_MONOTONIC, and the monotonic time it was read at.
         self._skew_ns: Optional[int] = None
         self._skew_at_ns = 0
 
-    def observe(self, t0_ns: int, t1_ns: int, device_us: int):
+    def exchange(self, make: Callable[[], Optional[Exchange]]) -> bool:
+        """Observe one two-way exchange as `make` makes it. A doubted one is made
+        once more at once, which tells a device that restarted from a value read
+        wrong. False where `make` answers None."""
+        for _ in range(2):
+            made = make()
+            if made is None:
+                return False
+            if self.observe(*made):
+                break
+
+        return True
+
+    def observe(self, t0_ns: int, t1_ns: int, device_us: int) -> bool:
         """Record one two-way exchange: request sent at `t0_ns`, device clock
         read `device_us`, reply landed at `t1_ns`. Exchanges inside
-        MIN_OBS_SPACING_NS are dropped unless they improve the round trip."""
+        MIN_OBS_SPACING_NS are dropped unless they improve the round trip.
+        False for one that comes from another clock: a value read wrong looks
+        the same, so nothing moves until the next exchange agrees with it."""
         mid = (t0_ns + t1_ns) // 2
         entry = (mid, mid - device_us * 1000, t1_ns - t0_ns)
         horizon = mid - int(self.RATE_WINDOW_S * 1e9)
         with self._lock:
+            if not self._settle_locked(entry):
+                return False
             if (self._obs
                     and mid - self._obs[-1][0] < self.MIN_OBS_SPACING_NS
                     and entry[2] >= self._obs[-1][2]):
-                return
+                return True
             self._obs.append(entry)
             while self._obs and self._obs[0][0] < horizon:
                 self._obs.popleft()
-            cut = mid - int(self.WINDOW_S * 1e9)
+            # The rate that is asked here is fitted with `entry` in it: the one before may agree with it by chance.
+            if self._recent_best is not None and self._is_nearer_locked(entry):
+                self._since_ns = mid
+            cut = max(self._since_ns, mid - int(self.WINDOW_S * 1e9))
             self._recent_best = min(
                 (o for o in self._obs if o[0] >= cut), key=lambda o: o[2])
+
+        return True
+
+    def _is_nearer_locked(self, entry: Tuple[int, int, int]) -> bool:
+        """Whether `entry` lies nearer to the truth than the projection for
+        certain: they differ by more than its round trip, and it can be wrong by
+        half of that. The fitted rate is behind there, as while NTP slews the
+        host's clock, and the best exchange is carried on by that rate. One that
+        differs by less proves nothing of the kind, since a delay on one side
+        puts it off by nearly half its round trip."""
+        return abs(self._offset_locked(entry[0]) - entry[1]) > entry[2] + self.CLOCK_STEP_NS
+
+    def _offset_locked(self, at_ns: int) -> float:
+        """The offset the projection takes at `at_ns`."""
+        best = self._recent_best
+        return best[1] + self._drift_locked() * (at_ns - best[0])
+
+    def _settle_locked(self, entry: Tuple[int, int, int]) -> bool:
+        """Whether `entry` belongs to the clock that is kept. The second in a row
+        of one other clock makes that clock the kept one, and so does any once
+        no exchange was kept for `WINDOW_S`."""
+        # The best exchange tells: a slow one agrees with nearly any clock.
+        if not self._obs or not self._is_another_clock(entry, self._recent_best):
+            self._doubted = None
+            return True
+        doubted, self._doubted = self._doubted, entry
+        if doubted is None or self._is_another_clock(entry, doubted):
+            if entry[0] - self._obs[-1][0] <= self.WINDOW_S * 1e9:
+                return False
+            doubted = entry
+        self._obs.clear()
+        self._obs.append(doubted)
+        self._recent_best = doubted
+        self._doubted = None
+
+        return True
+
+    @classmethod
+    def _is_another_clock(cls, entry: Tuple[int, int, int], kept: Tuple[int, int, int]) -> bool:
+        """Whether no one clock gives both exchanges. The device reads its clock
+        between the request and the reply, so each exchange holds the offset
+        within half its round trip."""
+        reach = (entry[2] + kept[2]) / 2 + cls.SAME_CLOCK_RATE * (entry[0] - kept[0]) + cls.CLOCK_STEP_NS
+        return abs(entry[1] - kept[1]) > reach
 
     def project_mono_ns(self, device_us: int) -> Optional[int]:
         """Host CLOCK_MONOTONIC nanoseconds for a device timestamp, or
@@ -87,13 +184,13 @@ class TimeSyncEstimator:
         read between two monotonic reads, so a preemption between them widens
         the bracket instead of moving the skew; the narrowest of a few tries
         stands, and a reading is kept for `SKEW_REFRESH_NS`."""
-        if self._skew_ns is not None and time.monotonic_ns() - self._skew_at_ns < SKEW_REFRESH_NS:
+        if self._skew_ns is not None and host_monotonic_ns() - self._skew_at_ns < SKEW_REFRESH_NS:
             return self._skew_ns
         width = None
         for _ in range(SKEW_TRIES):
-            m0 = time.monotonic_ns()
+            m0 = host_monotonic_ns()
             realtime = time.time_ns()
-            m1 = time.monotonic_ns()
+            m1 = host_monotonic_ns()
             if width is None or m1 - m0 < width:
                 width = m1 - m0
                 self._skew_ns = realtime - (m0 + m1) // 2
@@ -107,12 +204,28 @@ class TimeSyncEstimator:
             return bool(self._obs)
 
     def bound_us(self) -> Optional[float]:
-        """Half the best recent observation's round trip, the offset error bound
-        in µs; None before the first observation."""
+        """The most the projection can be wrong by at the newest observation, in
+        µs. Each observation holds the offset within half its round trip, and no
+        two clocks part faster than SAME_CLOCK_RATE, whatever their rates did
+        before. So the projection's distance from one observation, half of its
+        round trip and what the clocks may have parted since bound the error.
+        The tightest stands, unless the newest observation refutes it: that one
+        needs no rate, and the clocks parted faster there. None before the first
+        observation."""
         with self._lock:
             if not self._obs:
                 return None
-            return self._recent_best[2] / 2000.0
+            newest = self._obs[-1][0]
+            offset = self._offset_locked(newest)
+            bound = float("inf")
+            for mid, seen, rtt in reversed(self._obs):
+                parted = self.SAME_CLOCK_RATE * (newest - mid) + self.CLOCK_STEP_NS
+                if parted >= bound:
+                    break
+                bound = min(bound, abs(offset - seen) + rtt / 2 + parted)
+            _, seen, rtt = self._obs[-1]
+            apart, half = abs(offset - seen), rtt / 2 + self.CLOCK_STEP_NS
+            return (apart + half if apart - half > bound else bound) / 1000
 
     def rate_ppb(self) -> int:
         """The fitted device clock rate error in parts per billion; 0 until the
@@ -201,9 +314,8 @@ def activate_driver(client, socket: int) -> int:
     client.activate(socket)
     return await_driver_up(client)
 
-#: Budget for the time-sync mirror to catch up with a push, sized for a seed
-#: issued straight after a panel deploy.
-PUSH_ECHO_TIMEOUT_S = 2.0
+#: How long a push waits for the time-sync mirror to catch up with it. The samples of a stream wait behind it.
+PUSH_ECHO_TIMEOUT_S = 0.1
 
 PUSH_ECHO_POLL_S = 0.01
 
@@ -223,7 +335,7 @@ def estimate_and_push(client, pings: int = 8,
         return None
     estimator, device_us, (sec, nanosec) = burst
     offset_us = sec * 1_000_000 + nanosec // 1000 - device_us
-    bound_us = int(estimator.bound_us())
+    bound_us = math.ceil(estimator.bound_us())
     rate_ppb = estimator.rate_ppb()
     valid_for_us = int(SYNC_LOST_PUSHES * interval_s * 1_000_000)
     client.push_time_sync(offset_us, bound_us, rate_ppb, valid_for_us)
@@ -261,5 +373,5 @@ def _await_echo(client, bound_us: int, rate_ppb: int, valid_for_us: int) -> int:
                 and echoed_rate == rate_ppb and echoed_window == valid_for_us):
             return bound_us
         if time.monotonic() >= deadline:
-            raise RuntimeError("push not applied (mirror mismatch)")
+            raise TimeoutError("push not applied (mirror mismatch)")
         time.sleep(PUSH_ECHO_POLL_S)

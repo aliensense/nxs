@@ -32,10 +32,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from nxs._generated_constants import NxsMap, Personality, VmStates
-from nxs.camera import OwnerBlock, OwnerPackage, cable_connector, converge_held
+from nxs.camera import OwnerBlock, OwnerPackage, cable_connector
 from nxs.camera.described import Ways
 from nxs.description import Description, ModuleKind
-from nxs.personality import MODULE_PINS, NODE_ID, POD_COMPATIBLE, errno_name, exc_detail, pod_product, port_rows
+from nxs.personality import (MODULE_PINS, NODE_ID, POD_COMPATIBLE, converge_device, errno_name, exc_detail, pod_product,
+                             port_rows)
 from nxs.generations import View
 from nxs.laws import Found
 import nxs.personality.family as personality_family
@@ -122,10 +123,6 @@ class ModuleFacts:
 
     def gate_settle_ms(self) -> Optional[int]:
         """None, as on every owner that starts no port together."""
-        return None
-
-    def link_owner_depth(self) -> Optional[int]:
-        """None: no link owner on a host opens a session of the module's."""
         return None
 
     def needs_stand_in(self) -> bool:
@@ -239,8 +236,8 @@ class ModuleBlock(OwnerBlock):
     #: The NXS Module `node`, the declaration's node that no root reaches, brought to the
     #: generation its view shows of it: its node-ID, its model, its personality and its rows over
     #: the route the declaration names, its firmware left as it runs.
-    #: The family's one binding does it (`nxs.camera.converge_held`). 0, or a negative errno.
-    converge = staticmethod(converge_held)
+    #: The personality family's program does it (`nxs.personality.converge_device`). 0, or a negative errno.
+    converge = staticmethod(converge_device)
     #: The module and its NXS Hub a new declaration states of a module on the host's USB that serves the
     #: rows of its outputs, with the cable to the connector they fit (`seeded`).
     described = staticmethod(seeded)

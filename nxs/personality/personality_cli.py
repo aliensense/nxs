@@ -74,13 +74,20 @@ def config_keys(cls, compiled) -> set:
 
 def _compile(source: Source, config: Dict[str, Any]):
     """`compile_source` under the flags' configuration, a key the
-    personality does not take refused by name."""
+    personality does not take refused by name, and a mount rotation its
+    vectors do not take (`turned`)."""
+    from nxs.personality.dsl.fields import CompileError, turned
+
     compiled, img = compile_source(source, config)
     allowed = config_keys(source.driver_cls, compiled)
     unknown = set(config) - allowed
     if unknown:
         raise CompileFailed(f"Unknown config keys: {', '.join(sorted(unknown))}\n"
                             f"Valid: {', '.join(sorted(allowed))}", stderr=False)
+    try:
+        turned(compiled)
+    except CompileError as refused:
+        raise CompileFailed(str(refused)) from None
     return compiled, img
 
 

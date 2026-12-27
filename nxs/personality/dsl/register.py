@@ -7,7 +7,7 @@ import inspect
 import os
 import struct
 import sys
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from nxs._generated_constants import NxsDriverImage
 from nxs.opcodes import Op
@@ -515,73 +515,12 @@ def load_table(path: str, relative_to: Optional[str] = None) -> List[Tuple[int, 
     `relative_to`. A YAML `{sleep_ms: N}` row is a settle between writes
     and loads as `(SLEEP_ROW, N)`. Every row is validated with the file
     and row named."""
-    if not os.path.isabs(path):
-        if relative_to is None:
-            raise CompileError(
-                f"load_table({path!r}): the personality has no source file to "
-                f"resolve a relative path against; pass an absolute path")
-        path = os.path.join(relative_to, path)
-    if not os.path.exists(path):
-        raise CompileError(f"load_table: {path} does not exist")
+    path = _table_path(path, relative_to)
     ext = os.path.splitext(path)[1].lower()
-    rows: List[Tuple[int, int]] = []
     if ext in (".yaml", ".yml"):
-        import yaml
-        try:
-            with open(path, encoding="utf-8") as fh:
-                doc = yaml.safe_load(fh)
-        except yaml.YAMLError as e:
-            raise CompileError(f"load_table: {path}: not valid YAML: {e}") from None
-        if doc is None:
-            doc = []                    # an empty file: no rows
-        if isinstance(doc, dict):
-            entries = list(doc.items())
-        elif isinstance(doc, list):
-            entries = []
-            for i, row in enumerate(doc):
-                where = f"{path} row {i + 1}"
-                if isinstance(row, dict) and set(row) == {SLEEP_ROW}:
-                    ms = _table_int(row[SLEEP_ROW], where)
-                    if ms == 0:
-                        raise CompileError(f"{where}: a sleep_ms row sleeps 0 ms")
-                    entries.append((SLEEP_ROW, ms))
-                elif isinstance(row, dict) and {"reg", "value"} <= set(row):
-                    entries.append((row["reg"], row["value"]))
-                elif isinstance(row, (list, tuple)) and len(row) == 2:
-                    entries.append((row[0], row[1]))
-                else:
-                    raise CompileError(
-                        f"{where}: expected [reg, value], {{reg, value}} or "
-                        f"{{sleep_ms: N}}, got {row!r}")
-        else:
-            raise CompileError(
-                f"load_table: {path}: expected a list of [reg, value] rows or "
-                f"a reg: value mapping")
-        for i, (reg, val) in enumerate(entries):
-            where = f"{path} row {i + 1}"
-            if reg == SLEEP_ROW:
-                rows.append((SLEEP_ROW, val))
-                continue
-            rows.append((_table_int(reg, where), _table_int(val, where)))
+        rows = _yaml_rows(path)
     elif ext == ".csv":
-        with open(path, encoding="utf-8", newline="") as fh:
-            for i, fields in enumerate(csv.reader(fh)):
-                where = f"{path} line {i + 1}"
-                fields = [f.strip() for f in fields]
-                if not fields or not fields[0] or fields[0].startswith("#"):
-                    continue
-                if len(fields) != 2:
-                    raise CompileError(
-                        f"{where}: expected reg,value; got {len(fields)} fields")
-                try:
-                    row = (_table_int(fields[0], where), _table_int(fields[1], where))
-                except CompileError:
-                    # The one non-numeric row allowed is a header before
-                    # any data row.
-                    if rows:
-                        raise
-                    continue
-                rows.append(row)
+        rows = _csv_rows(path)
     else:
         raise CompileError(
             f"load_table: {path}: a register table is a .yaml, .yml or .csv file")
@@ -590,3 +529,92 @@ def load_table(path: str, relative_to: Optional[str] = None) -> List[Tuple[int, 
     return rows
 
 
+def _table_path(path: str, relative_to: Optional[str]) -> str:
+    """The table file `path` names, a relative one under `relative_to`;
+    refused where it resolves against nothing or names no file."""
+    if not os.path.isabs(path):
+        if relative_to is None:
+            raise CompileError(
+                f"load_table({path!r}): the personality has no source file to "
+                f"resolve a relative path against; pass an absolute path")
+        path = os.path.join(relative_to, path)
+    if not os.path.exists(path):
+        raise CompileError(f"load_table: {path} does not exist")
+    return path
+
+
+def _yaml_rows(path: str) -> List[Tuple[Any, int]]:
+    """The rows of a YAML table: a list of rows or a `reg: value` mapping."""
+    import yaml
+    from nxs.store import load_yaml
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = load_yaml(fh)
+    except yaml.YAMLError as e:
+        raise CompileError(f"load_table: {path}: not valid YAML: {e}") from None
+    if doc is None:
+        doc = []                    # an empty file: no rows
+    if isinstance(doc, dict):
+        entries = list(doc.items())
+    elif isinstance(doc, list):
+        entries = [_yaml_entry(row, f"{path} row {i + 1}") for i, row in enumerate(doc)]
+    else:
+        raise CompileError(
+            f"load_table: {path}: expected a list of [reg, value] rows or "
+            f"a reg: value mapping")
+    return [_table_row(reg, val, f"{path} row {i + 1}") for i, (reg, val) in enumerate(entries)]
+
+
+def _yaml_entry(row: Any, where: str) -> Tuple[Any, Any]:
+    """One row of a YAML list: `[reg, value]`, `{reg, value}`, or a
+    `{sleep_ms: N}` settle of a nonzero N."""
+    if isinstance(row, dict) and set(row) == {SLEEP_ROW}:
+        ms = _table_int(row[SLEEP_ROW], where)
+        if ms == 0:
+            raise CompileError(f"{where}: a sleep_ms row sleeps 0 ms")
+        return SLEEP_ROW, ms
+    if isinstance(row, dict) and {"reg", "value"} <= set(row):
+        return row["reg"], row["value"]
+    if isinstance(row, (list, tuple)) and len(row) == 2:
+        return row[0], row[1]
+    raise CompileError(
+        f"{where}: expected [reg, value], {{reg, value}} or "
+        f"{{sleep_ms: N}}, got {row!r}")
+
+
+def _table_row(reg: Any, val: Any, where: str) -> Tuple[Any, int]:
+    """A table row with its register and value read as ints; a settle
+    keeps its marker."""
+    if reg == SLEEP_ROW:
+        return SLEEP_ROW, val
+    return _table_int(reg, where), _table_int(val, where)
+
+
+def _csv_rows(path: str) -> List[Tuple[int, int]]:
+    """The rows of a CSV table: `reg,value` lines, blank and `#` lines
+    skipped, one header line allowed before the first row."""
+    rows: List[Tuple[int, int]] = []
+    with open(path, encoding="utf-8", newline="") as fh:
+        for i, fields in enumerate(csv.reader(fh)):
+            where = f"{path} line {i + 1}"
+            fields = [f.strip() for f in fields]
+            if _csv_skipped(fields):
+                continue
+            if len(fields) != 2:
+                raise CompileError(
+                    f"{where}: expected reg,value; got {len(fields)} fields")
+            try:
+                row = (_table_int(fields[0], where), _table_int(fields[1], where))
+            except CompileError:
+                # The one non-numeric row allowed is a header before
+                # any data row.
+                if rows:
+                    raise
+                continue
+            rows.append(row)
+    return rows
+
+
+def _csv_skipped(fields: List[str]) -> bool:
+    """Whether a CSV line holds no row: blank, or a `#` comment."""
+    return not fields or not fields[0] or fields[0].startswith("#")

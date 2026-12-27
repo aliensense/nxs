@@ -110,6 +110,7 @@ def cache(node: CyphalNode) -> Path:
     record = {"name": node.name, "unique_id": node.serial, "software": list(node.software),
               "transport": node.transport,
               "registers": [_register_record(name, register) for name, register in node.registers]}
+    store.state_dir()  # Made with the rights of a store.
     store.ensure_dir(_cache_dir())
     path = cache_path(node.serial)
     tmp = path.with_name(path.name + ".tmp")
@@ -132,7 +133,7 @@ def _kept(path: Path) -> Optional[CyphalNode]:
     from nxs import store
 
     try:
-        return _from_record(store.load_store_yaml(path.read_text(encoding="utf-8")))
+        return _from_record(store.load_yaml(path.read_text(encoding="utf-8")))
     except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError):
         return None
 
@@ -182,7 +183,7 @@ def _cache_dir() -> Path:
     """Where the readings live; reading it makes no directory."""
     from nxs import store
 
-    return store.state_dir() / CACHE_DIR
+    return store.place() / CACHE_DIR
 
 
 def _plain_serial(serial: str) -> str:

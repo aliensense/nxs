@@ -17,7 +17,7 @@ import struct
 from typing import List, Optional, Sequence, Tuple
 
 from nxs._generated_constants import NxsDriverImage, NxsMap
-from nxs.records.fields import RecordError, _row_name, _u
+from nxs.records.fields import RecordError, _field_name, _row_name, _u
 
 GRAPH_SCHEDULES = NxsDriverImage.TrailerRecord.GRAPH_SCHEDULES
 NONE = NxsMap.GRAPH_NONE
@@ -101,22 +101,29 @@ def decode_step(raw: bytes, pos: int = 0) -> Step:
 def encode_schedules(schedules: Sequence[Schedule], what: str = "graph") -> bytes:
     """The GRAPH_SCHEDULES payload, `GRAPH_SCHEDULES_MAX` schedules at most,
     each name once and `GRAPH_STEPS_MAX` steps at most."""
-    if len(schedules) > NxsMap.GRAPH_SCHEDULES_MAX:
-        raise RecordError(f"{what}: {len(schedules)} schedules, a graph carries "
-                          f"{NxsMap.GRAPH_SCHEDULES_MAX} at most")
+    _check_fit(schedules, what)
     names = [str(s.name) for s in schedules]
     if len(set(names)) != len(names):
         raise RecordError(f"{what}: a schedule is named once")
     out = bytearray(_HEAD.pack(len(schedules)))
     for s in schedules:
         where = f"{what} schedule {s.name}"
-        if len(s.steps) > NxsMap.GRAPH_STEPS_MAX:
-            raise RecordError(f"{where}: {len(s.steps)} steps, a schedule holds "
-                              f"{NxsMap.GRAPH_STEPS_MAX} at most")
         out += _SCHEDULE.pack(_row_name(s.name, _NAME_LEN, where), len(s.steps))
         for i, step in enumerate(s.steps):
             out += encode_step(step, f"{where} step {i}")
     return bytes(out)
+
+
+def _check_fit(schedules: Sequence[Schedule], what: str) -> None:
+    """Refuse more schedules than a graph carries and more steps than a schedule holds, on write and in the
+    graph records' reader (`nxs.records.graph`), as the kernel's parse does."""
+    if len(schedules) > NxsMap.GRAPH_SCHEDULES_MAX:
+        raise RecordError(f"{what}: {len(schedules)} schedules, a graph carries "
+                          f"{NxsMap.GRAPH_SCHEDULES_MAX} at most")
+    for s in schedules:
+        if len(s.steps) > NxsMap.GRAPH_STEPS_MAX:
+            raise RecordError(f"{what} schedule {s.name}: {len(s.steps)} steps, a schedule holds "
+                              f"{NxsMap.GRAPH_STEPS_MAX} at most")
 
 
 def decode_schedules(payload: bytes) -> List[Schedule]:
@@ -133,10 +140,7 @@ def decode_schedules(payload: bytes) -> List[Schedule]:
         pos += _SCHEDULE.size
         if pos + steps * _STEP.size > len(payload):
             raise RecordError(f"GRAPH_SCHEDULES record truncated inside schedule {i}")
-        try:
-            name = raw.rstrip(b"\0").decode("ascii")
-        except UnicodeDecodeError:
-            raise RecordError("GRAPH_SCHEDULES name carries a byte past ASCII") from None
+        name = _field_name(raw, "GRAPH_SCHEDULES name")
         out.append(Schedule(name, tuple(decode_step(payload, pos + k * _STEP.size)
                                         for k in range(steps))))
         pos += steps * _STEP.size

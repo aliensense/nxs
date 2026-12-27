@@ -13,9 +13,6 @@ constexpr const char *NODE_USAGE =
     "usage: camera_node <port> <link> --frames LIBRARY [--frames-data DIR] [--resource N] "
     "[--topic-base nxs] [--camera-info URL] [--encoding rgb8|mono8|bayer_rggb8|bayer_rggb16] "
     "[--frames-fd N] [--depth N] [--set-command NXS]";
-constexpr const char *OWNER_USAGE =
-    "usage: nxs-camera-owner <port> <link> --frames LIBRARY [--frames-data DIR] [--resource N] "
-    "[--format rgb8|mono8|nv12|bayer_rggb8|bayer_rggb16] --frames-fd N [--depth N]";
 
 /// A whole number of `value`'s whole text, at most `most`.
 bool whole(const std::string &value, const unsigned long long most, unsigned long long &out) {
@@ -31,32 +28,6 @@ bool whole(const std::string &value, const unsigned long long most, unsigned lon
     out = number;
 
     return true;
-}
-
-/**
- * @brief   Take an option both mains read the same way: the frame library,
- *          its data, the resource row and the port's two.
- * @return  1 for such an option whose value reads, 0 for another option,
- *          -1 with `error` set for a value that does not read.
- */
-int take_shared_arg(const std::string &option, const std::string &value, std::string &frames,
-                    std::string &frames_data, int &resource, PortArgs &served, std::string &error) {
-    if (option == "--frames") {
-        frames = value;
-    } else if (option == "--frames-data") {
-        frames_data = value;
-    } else if (option == "--resource") {
-        unsigned long long row = 0;
-        if (!whole(value, NXS_GRAPH_RESOURCES - 1, row)) {
-            error = "--resource is a resource row below " + std::to_string(NXS_GRAPH_RESOURCES) + ", not " + value;
-            return -1;
-        }
-        resource = static_cast<int>(row);
-    } else {
-        return take_port_arg(option, value, served, error);
-    }
-
-    return 1;
 }
 
 } // namespace
@@ -82,51 +53,6 @@ int take_port_arg(const std::string &option, const std::string &value, PortArgs 
     return 1;
 }
 
-bool parse_owner_args(const int argc, const char *const *const argv, OwnerArgs &out, std::string &error) {
-    OwnerArgs args{.port = "", .link = "", .frames = "", .frames_data = "", .format = "rgb8",
-                   .resource = nxs::cam::NO_RESOURCE, .served = {}};
-    const auto refuse = [&error](const std::string &why) {
-        error = std::string(OWNER_USAGE) + "\nnxs-camera-owner: " + why;
-        return false;
-    };
-    std::vector<std::string> positional;
-    for (int i = 1; i < argc; i++) {
-        const std::string arg = argv[i];
-        if (arg.rfind("--", 0) != 0) {
-            positional.push_back(arg);
-            continue;
-        }
-        if (i + 1 >= argc) {
-            return refuse(arg + " takes a value");
-        }
-        const std::string value = argv[++i];
-        std::string why;
-        if (const int taken = take_shared_arg(arg, value, args.frames, args.frames_data, args.resource, args.served,
-                                              why);
-            taken < 0) {
-            return refuse(why);
-        } else if (taken > 0) {
-            continue;
-        }
-        if (arg != "--format") {
-            return refuse("unknown option " + arg);
-        }
-        // An RGBA8 buffer is only ever a shared device buffer's: no session opens in it.
-        if (uint32_t format = 0; !nxs::cam::format_of(value.c_str(), format) || format == NXS_FRAME_RGBA8) {
-            return refuse("--format is rgb8, mono8, nv12, bayer_rggb8 or bayer_rggb16, not " + value);
-        }
-        args.format = value;
-    }
-    if (positional.size() != 2 || args.frames.empty() || args.served.frames_fd < 0) {
-        return refuse("the port, the link, --frames and --frames-fd are required");
-    }
-    args.port = positional[0];
-    args.link = positional[1];
-    out = std::move(args);
-
-    return true;
-}
-
 bool parse_node_args(const int argc, const char *const *const argv, NodeArgs &out, std::string &error) {
     NodeArgs args{.port = "", .link = "", .topic_base = "nxs", .camera_info = "", .encoding = "rgb8", .frames = "",
                   .frames_data = "", .resource = nxs::cam::NO_RESOURCE, .served = {}, .set_command = "nxs"};
@@ -146,14 +72,23 @@ bool parse_node_args(const int argc, const char *const *const argv, NodeArgs &ou
         }
         const std::string value = argv[++i];
         std::string why;
-        if (const int taken = take_shared_arg(arg, value, args.frames, args.frames_data, args.resource, args.served,
-                                              why);
-            taken < 0) {
+        if (const int taken = take_port_arg(arg, value, args.served, why); taken < 0) {
             return refuse(why);
         } else if (taken > 0) {
             continue;
         }
-        if (arg == "--topic-base") {
+        if (arg == "--frames") {
+            args.frames = value;
+        } else if (arg == "--frames-data") {
+            args.frames_data = value;
+        } else if (arg == "--resource") {
+            unsigned long long row = 0;
+            if (!whole(value, NXS_GRAPH_RESOURCES - 1, row)) {
+                return refuse("--resource is a resource row below " + std::to_string(NXS_GRAPH_RESOURCES) + ", not "
+                              + value);
+            }
+            args.resource = static_cast<int>(row);
+        } else if (arg == "--topic-base") {
             args.topic_base = value;
         } else if (arg == "--camera-info") {
             args.camera_info = value;

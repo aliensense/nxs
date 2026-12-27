@@ -10,33 +10,15 @@
 namespace nxs_ros2 {
 
 /**
- * @brief   The frames port's arguments, which both owner mains take from
- *          their starter.
+ * @brief   The frames port's arguments, which the camera node takes from
+ *          its starter.
  * @details `frames_fd` is the listener a starter handed down
- *          (`--frames-fd N`), -1 for an owner that serves no port. `depth`
+ *          (`--frames-fd N`), -1 for a node that serves no port. `depth`
  *          is the session's depth (`--depth N`), 0 for the record's own.
  */
 struct PortArgs {
     int frames_fd{-1};
     uint32_t depth{0};
-};
-
-/**
- * @brief   What a starter runs `nxs-camera-owner` with.
- * @details `frames` and `frames_data` are the frame library the host
- *          package names and the directory of its data files. `format` is
- *          the session's encoding name, `rgb8` where none is given.
- *          `resource` is the link's resource row in the port's graph image,
- *          `nxs::cam::NO_RESOURCE` where the image names none.
- */
-struct OwnerArgs {
-    std::string port;
-    std::string link;
-    std::string frames;
-    std::string frames_data;
-    std::string format;
-    int resource;
-    PortArgs served;
 };
 
 /**
@@ -75,16 +57,6 @@ struct NodeArgs {
  *          option, -1 for a value that does not read.
  */
 int take_port_arg(const std::string &option, const std::string &value, PortArgs &out, std::string &error);
-
-/**
- * @brief   The plain main's command line, as a starter writes it.
- * @param   argc   The arguments' count.
- * @param   argv   The arguments.
- * @param   out    Receives them.
- * @param   error  Receives the refusal, the usage line among it.
- * @return  true where the command line reads.
- */
-bool parse_owner_args(int argc, const char *const *argv, OwnerArgs &out, std::string &error);
 
 /**
  * @brief   The camera node's command line, as a starter writes it.

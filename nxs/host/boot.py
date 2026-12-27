@@ -5,9 +5,11 @@
 against the running boot.
 
 `took` answers False where the installed bytes differ from the wanted ones. Where they are equal and the
-tool recorded the write, it answers whether another boot made it. Where another hand wrote the file, it
-answers by the file's time against the boot's start. It answers None where no file stands or the boot's
-start is unknown.
+tool's record names the running boot, it answers False: that boot staged or landed them. A record of another
+boot that saw the bytes land answers True. Any other file, one another hand wrote or one a step staged in
+another boot landed, is judged by its time against the boot's start. It answers None where no file stands,
+where the boot's start is unknown, or where the file is dated after the present. A clock that lost its time in
+a power cut and started behind the file dates it so.
 
 The port's boot file is its overlay, rendered from the package's `port` template. Every other template is a
 child joined into the hole of its name: `mode` once per row of the port's capture table, `channel` once per
@@ -43,6 +45,8 @@ PORT = "port"
 SLOTS = "slots"
 #: Where a port's overlay source lies among its boot files, by the overlay's name.
 OVERLAY = "overlay/{name}.dts"
+#: The suffix of an overlay source among a port's boot files, and of the overlay a loader installs.
+SOURCE_SUFFIX, DTBO_SUFFIX = ".dts", ".dtbo"
 #: The tools that check a boot file, and the package that brings them.
 TOOLS = ("dtc", "fdtoverlay")
 TOOLS_PACKAGE = "device-tree-compiler"
@@ -50,19 +54,23 @@ TOOLS_PACKAGE = "device-tree-compiler"
 
 @dataclasses.dataclass(frozen=True)
 class Written:
-    """The tool's record of a boot file it wrote: the boot it wrote it in, and the file's sha256."""
+    """The tool's record of a boot file: the boot it wrote the record in, the file's sha256, and whether that
+    boot saw the bytes land, else only staged them."""
 
     boot_id: str
     sha256: str
+    landed: bool
 
 
 @dataclasses.dataclass(frozen=True)
 class Boot:
-    """The running boot: its id, its start, and the boot file's modification time, each None where unknown."""
+    """The running boot: its id, its start, the boot file's modification time and the present on the same
+    clock, each None where unknown."""
 
     id: str | None
     started: float | None
     modified: float | None
+    now: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -138,18 +146,40 @@ def compiled(name: str, source: bytes) -> bytes:
         return Path(_compiled(dtc, name, source, Path(scratch) / "overlay.dtbo")).read_bytes()
 
 
+def compiled_overlays(files: Mapping[str, bytes], directory: str = "") -> dict[str, bytes]:
+    """Each overlay source of `files` compiled (`compiled`), by the overlay's file name, under `directory`
+    where one is given: the overlays a loader installs."""
+    prefix = f"{directory}/" if directory else ""
+
+    return {f"{prefix}{Path(name).stem}{DTBO_SUFFIX}": compiled(name, source)
+            for name, source in files.items() if name.endswith(SOURCE_SUFFIX)}
+
+
 def took(installed: bytes | None, wanted: bytes, written: Written | None, boot: Boot) -> bool | None:
     """Whether the running boot took the wanted file, as the module's text says."""
     if installed is None:
         return None
     if installed != wanted:
         return False
-    if written is not None and written.sha256 == hashlib.sha256(installed).hexdigest():
-        return written.boot_id != (boot.id or "")
+    if (recorded := _recorded(installed, written, boot)) is not None:
+        return recorded
     if boot.started is None or boot.modified is None:
+        return None
+    if boot.now is not None and boot.modified > boot.now:
         return None
 
     return boot.modified < boot.started
+
+
+def _recorded(installed: bytes, written: Written | None, boot: Boot) -> bool | None:
+    """What the tool's record `written` of `installed` answers: False where it names the running boot, True where
+    another boot saw the bytes land, None where it says neither or names other bytes."""
+    if written is None or written.sha256 != hashlib.sha256(installed).hexdigest():
+        return None
+    if written.boot_id == (boot.id or ""):
+        return False
+
+    return True if written.landed else None
 
 
 def shared(package: HostPackage) -> dict[str, bytes]:

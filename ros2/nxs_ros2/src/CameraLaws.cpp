@@ -291,6 +291,15 @@ void HealthMeter::frame(const bool up) {
     _held = !up;
 }
 
+void HealthMeter::numbered(const uint64_t number) {
+    // A session that takes its frames whatever the node does replaces those the node did not take, and the capture
+    // numbers frames it never hands out: both are a gap in the numbers.
+    if (_number && number > *_number + 1) {
+        _lost += number - *_number - 1;
+    }
+    _number = number;
+}
+
 void HealthMeter::delivered(const int64_t stamp_ns) {
     // A stamp that does not advance opens a new chain, as a start and a recovery do.
     if (_last && stamp_ns > *_last) {
@@ -320,9 +329,10 @@ std::optional<Health> HealthMeter::due(const int64_t now_ns) {
 
 Health HealthMeter::taken(const int64_t now_ns) {
     const double fps = _intervals == 0 ? 0.0 : static_cast<double>(_intervals) * NS_PER_S / static_cast<double>(_span);
-    const Health health{.delivered_fps = fps, .frames = _frames, .recoveries = _recoveries, .held = _held,
-                        .repeating = false, .controls = ""};
+    const Health health{.delivered_fps = fps, .frames = _frames, .recoveries = _recoveries, .lost = _lost,
+                        .held = _held, .repeating = false, .controls = ""};
     _since = now_ns;
+    _lost = 0;
     _intervals = 0;
     _span = 0;
     _frames = 0;
@@ -394,6 +404,7 @@ int run_frames(FrameSourceI &source, const StampLaw &law, CameraSinkI &sink, con
         }
         const bool live = sink.up();
         state.meter.frame(live);
+        state.meter.numbered(frame.index);
         const ClockOffset now = clock_offset(clock);
         if (!live) {
             report_health(state.meter, sink, now.monotonic_ns);

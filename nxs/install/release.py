@@ -16,7 +16,7 @@ import re
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from nxs.discovery import ASSET_NAME, other_build, release_tag
 from nxs.install import downloads
@@ -56,9 +56,7 @@ class Release:
         with tarfile.open(path) as tar:
             members = _members(tar, Path(path))
             manifest = _manifest(tar, members)
-            version = manifest.get("release") or manifest.get("version")
-            return cls(Path(path), str(version).lstrip("v") if version else None,
-                       str(manifest["build"]) if manifest.get("build") else None,
+            return cls(Path(path), _stated(manifest), str(manifest["build"]) if manifest.get("build") else None,
                        _text(tar, members, _LICENSE_MEMBER), tarball_nodes(tar, members))
 
     def __init__(self, path: Path, version: Optional[str], build: Optional[str], terms: Optional[str],
@@ -148,6 +146,17 @@ def find(source: str | None, fetch: bool) -> Release:
     return Release.read(kept if kept is not None else _fetched(name))
 
 
+def states(source: str, version: str) -> bool:
+    """Whether the bundle `source` names states the release `version` verbatim, candidate number and all: the
+    manifest of the tarball it names, or of `version`'s tarball in the directory it names."""
+    path = Path(source)
+    try:
+        with tarfile.open(path / _asset(version) if path.is_dir() else path) as tar:
+            return _stated(_manifest(tar, tar)) == version
+    except (OSError, tarfile.TarError):
+        return False
+
+
 def tarball_nodes(tar: tarfile.TarFile, members) -> Dict[str, Node]:
     """The node of each wheel among `members` of the release's tarball `tar`, by slug. Where a slug has several
     builds, the node is the build of this machine's platform tag, else the pure one, whatever the members'
@@ -213,19 +222,26 @@ def _members(tar: tarfile.TarFile, path: Path) -> List[tarfile.TarInfo]:
     return members
 
 
-def _manifest(tar: tarfile.TarFile, members: Sequence[tarfile.TarInfo]) -> dict:
+def _manifest(tar: tarfile.TarFile, members: Iterable[tarfile.TarInfo]) -> dict:
     """The release's manifest as a mapping; empty where the tarball carries none or it does not read as one."""
     import yaml
+    from nxs.store import load_yaml
 
     text = _text(tar, members, _MANIFEST_MEMBER)
     try:
-        doc = yaml.safe_load(text) if text is not None else None
+        doc = load_yaml(text) if text is not None else None
     except yaml.YAMLError:
         return {}
     return doc if isinstance(doc, dict) else {}
 
 
-def _text(tar: tarfile.TarFile, members: Sequence[tarfile.TarInfo], name: str) -> Optional[str]:
+def _stated(manifest: dict) -> Optional[str]:
+    """The release the manifest `manifest` states, without a leading `v`; None where it states none."""
+    version = manifest.get("release") or manifest.get("version")
+    return str(version).lstrip("v") if version else None
+
+
+def _text(tar: tarfile.TarFile, members: Iterable[tarfile.TarInfo], name: str) -> Optional[str]:
     """The text of the file `name` among the `members` of `tar`; None where the tarball carries no such file."""
     member = next((m for m in members if m.name == name and m.isfile()), None)
     return None if member is None else tar.extractfile(member).read().decode("utf-8", "replace")
@@ -277,4 +293,4 @@ def _required_slugs(dist) -> Tuple[str, ...]:
     return tuple(name[len(packages.PREFIX):] for name in found if name.startswith(packages.PREFIX))
 
 
-__all__ = ["Node", "Release", "WHEELS_MEMBER", "find", "kept_nodes", "tarball_nodes"]
+__all__ = ["Node", "Release", "WHEELS_MEMBER", "find", "kept_nodes", "states", "tarball_nodes"]

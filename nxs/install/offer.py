@@ -68,10 +68,11 @@ def _yes(names: List[str], assume_yes: bool, dry_run: bool) -> bool:
 def _declaration(config_path: str):
     """The declaration at `config_path` as YAML reads it; None where it does not read."""
     import yaml
+    from nxs.store import load_yaml
 
     try:
         with open(config_path, encoding="utf-8") as fh:
-            return yaml.safe_load(fh)
+            return load_yaml(fh)
     except (OSError, yaml.YAMLError, UnicodeDecodeError):
         return None
 

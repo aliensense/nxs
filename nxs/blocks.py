@@ -15,9 +15,11 @@ at one of its ports as a `Peer`, its options hook and its compose hook alike."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import itertools
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, ContextManager, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from nxs import packages
 from nxs.packages import Clash
@@ -41,6 +43,11 @@ _PINS: Dict[str, Tuple[str, PinReader]] = {}
 
 class Deferred(Exception):
     """A resolver's "I cannot tell": its refusal stands unless another resolver claims the type."""
+
+
+class Busy(Exception):
+    """The hold of a root that did not come within its wait, by the system's word for it. A block's `converge` lets it
+    through to the caller whose hold it is."""
 
 
 class Refused(ValueError):
@@ -68,6 +75,44 @@ class Undecided(Refused):
     """A refusal where nothing decides the place a seeded node takes: every place holds what the declaration
     names, or no free place takes what the node states. A new declaration ends on it, and a run on a kept
     declaration says it in a line and goes on."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Asked:
+    """A set a dry compose or a refusal judges: its node, the values it asks of the node's rows, the values of
+    the root as the port runs it, which the set lays them over, and the set's whole judgement on a declaration's
+    graph, as its own path takes it with no live value, which raises `Refused` where that path refuses the set
+    (None for a set of no value)."""
+
+    node: str
+    values: Mapping[str, int]
+    running: Mapping[str, Mapping[str, int]]
+    judge: Optional[Callable[[Any], None]] = None
+
+
+#: The set whose dry compose or refusal runs, None outside one (`asking`).
+_ASKED: contextvars.ContextVar = contextvars.ContextVar("asked", default=None)
+
+
+@contextlib.contextmanager
+def within(variable: contextvars.ContextVar, value: Any) -> Iterator[None]:
+    """Within it the context variable `variable` reads `value`, and after it what it read before."""
+    token = variable.set(value)
+    try:
+        yield
+    finally:
+        variable.reset(token)
+
+
+def asking(asked: Asked) -> ContextManager[None]:
+    """Within it the composes and the refusals run judge the set `asked`, which a refusal's ways out read
+    (`set_asked`). It ends with the set's own judgement, so no composed root carries it."""
+    return within(_ASKED, asked)
+
+
+def set_asked() -> Optional[Asked]:
+    """The set the composes and the refusals run judge (`asking`), None outside one."""
+    return _ASKED.get()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,7 +149,17 @@ class Seen:
     None), whether a resident holds the root, what the root's compose settled at the node's own ports,
     by port (`Composed.attributes`), the name of the root the node was read in, and the reader of the
     bytes its block's runner keeps in the block's record this boot for the block's image
-    (`store.block_record`), which answers None for none; None where the root reads no record."""
+    (`store.block_record`), which answers None for none; None where the root reads no record.
+
+    The node a command names alone (`nxs describe <node>`) is read further, each member None for every
+    other node: `cells(rows, array)` reads one cell array (0 LIVE, 1 MIN, 2 MAX, 3 STEP) of the rows
+    `rows`, the node's rows in their order from the first it names, as raw words by row name, None where
+    the root does not answer it; `refusal` answers the line a set of a row prints now whatever its value,
+    None where no such line stands; `loop` is the line of the process that holds the claim of the
+    consumer row that serves the node's resource, None where no process holds one or where the node's block
+    judges that no loop runs on that resource (`loops`); and `followed` names
+    the values each row of the node the root follows takes in the generation's images, the ones a set
+    takes, by row, empty where the root follows none of its rows."""
 
     node: str
     declared: Mapping[str, Any]
@@ -120,6 +175,10 @@ class Seen:
     settled: Mapping[str, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
     root: str = ""
     record: Optional[Callable[[], Optional[bytes]]] = None
+    cells: Optional[Callable[[Sequence[str], int], Optional[Mapping[str, int]]]] = None
+    refusal: Optional[Callable[[str], Optional[str]]] = None
+    loop: Optional[str] = None
+    followed: Mapping[str, Tuple[int, ...]] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,7 +196,7 @@ class Report:
 
 @dataclasses.dataclass(frozen=True)
 class Frozen:
-    """A block's freeze of a node no root reaches (its optional member `freeze`): the lines it prints,
+    """A block's freeze of a node (its optional member `freeze`): the lines it prints,
     whether the node froze, whether it refuses the whole freeze, which then writes nothing, and the rows
     it adopts into the declaration, by node and row name, each as the declaration writes it."""
 
@@ -177,6 +236,26 @@ class Said:
     image: Optional[str]
     root: str = ""
     before: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Beside:
+    """A set of a word a node's block takes beside its rows (`beside`), as its `set_beside` reads it: the node,
+    the word and the value as typed, the root as the port runs it, the holder's live image else the
+    declaration's (`roots.Composed`), the holder's live image alone, None where the port runs its
+    generation's (`Holder.live`), the resource the node stands behind as a line names it
+    (`<root>/<member>`), the line of the process that holds the claim of the consumer row serving that resource
+    (None where none does), and the reader of one cell array of the node's rows by name, which answers None
+    where the root does not answer."""
+
+    node: str
+    word: str
+    value: str
+    composed: Any
+    live: Any
+    where: str
+    loop: Optional[str]
+    cells: Callable[[Sequence[str], int], Optional[Mapping[str, int]]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -342,6 +421,14 @@ def find(node_type: str, declared: Optional[Mapping[str, Any]] = None) -> Option
     return claimed[0] if claimed is not None and _is_block(claimed[0]) else None
 
 
+def unanswered(node_type: str) -> Optional[Tuple[str, str]]:
+    """What the block of `node_type` says where it does not answer (its optional member `silent`): the fact and the
+    one step that finds the cause. None for a block that states neither, whose silence keeps the kernel's words."""
+    said = getattr(find(node_type), "silent", None)
+
+    return said() if callable(said) else None
+
+
 def claiming() -> Optional[Any]:
     """The installed block that owns a root (`roots.OWNS`) and claims this
     machine: the first, in the entry points' order, whose `here` holds for a
@@ -450,4 +537,4 @@ _PINS[REQUIRED] = (__name__, _true_or_false)
 __all__ = ["Clash", "Deferred", "Frozen", "OWN", "Peer", "PinReader", "REQUIRED", "Refused", "Report", "Resolver",
            "ResourceSeen", "SECTIONS", "STEP", "Said", "Seen", "StepEnded", "Undecided", "claiming", "find",
            "first_fact", "forget", "member", "pin", "pin_reader", "reported", "resolve", "resolver", "section",
-           "served"]
+           "served", "unanswered"]

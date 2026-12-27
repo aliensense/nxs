@@ -296,11 +296,13 @@ class _Call:
     """One call's C side of an env: the callbacks and the buffers the run
     reads, kept alive for the call, and the first exception a callback
     raised, which the call raises again once the run returns. Each
-    exception a callback raises is handed to the env (`GraphEnv.raised`)."""
+    exception a callback raises is handed to the env (`GraphEnv.raised`).
+    An open root holds one for its life and asks for its devices' images
+    at each look, so each image has one buffer, however often it is asked."""
 
     def __init__(self, env: Optional[GraphEnv]):
         self._failure: Optional[BaseException] = None
-        self._keep: list = []
+        self._images: Dict[bytes, ctypes.Array] = {}
         self._c_env = _Env()
         if env is None:
             return
@@ -320,10 +322,11 @@ class _Call:
             image = env.find_image(name.decode(), int(crc))
             if not image:
                 return -errno.ENOENT
-            holder = ctypes.create_string_buffer(bytes(image), len(image))
-            self._keep.append(holder)
-            out.contents.data = ctypes.cast(holder, ctypes.POINTER(ctypes.c_uint8))
-            out.contents.len = len(image)
+            data = bytes(image)
+            if data not in self._images:
+                self._images[data] = ctypes.create_string_buffer(data, len(data))
+            out.contents.data = ctypes.cast(self._images[data], ctypes.POINTER(ctypes.c_uint8))
+            out.contents.len = len(data)
             return 0
 
         def owner(_ctx, block, entry, resource, value):
@@ -334,11 +337,10 @@ class _Call:
             env.log(line.decode(errors="replace"))
             after_step(env)
 
-        callbacks = (_FIND_FN(guard(find, -errno.EIO)), _OWNER_FN(guard(owner, -errno.EIO)),
-                     _LOG_FN(guard(log, None)))
-        self._keep += list(callbacks)
+        self._callbacks = (_FIND_FN(guard(find, -errno.EIO)), _OWNER_FN(guard(owner, -errno.EIO)),
+                           _LOG_FN(guard(log, None)))
         c_env = self._c_env
-        c_env.find_image, c_env.owner, c_env.log = callbacks
+        c_env.find_image, c_env.owner, c_env.log = self._callbacks
         c_env.abort = ctypes.pointer(env._abort)
 
     @property

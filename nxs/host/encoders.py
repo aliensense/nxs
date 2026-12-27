@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A host's encoder rows, the key `encoders` of `host.yaml`: one row per GStreamer element by its name, in
-the order the host states them. A row states its codec, its element chain as a template, the session
-encodings it takes from a device buffer, whether it encodes in hardware and the width multiple it encodes.
-Both readers of `host.yaml` read the key here (`nxs.host.packages`,
-`nxs.host.schema`)."""
+the order the host states them, then each software row (`SOFTWARE`) whose element the host states no row of.
+A row states its codec, its element chain as a template, the session encodings it takes from a device buffer,
+whether it encodes in hardware and the width multiple it encodes. Both readers of `host.yaml` read the key
+here (`nxs.host.packages`, `nxs.host.schema`)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,18 @@ HOLES = ("width", "height", "fps", "bitrate_kbps", "bitrate_bps", "jpeg_quality"
 #: The keys of a row, and the ones it must name.
 KEYS = ("codec", "chain", "takes", "hardware", "width_multiple")
 REQUIRED = ("codec", "chain", "takes", "hardware")
+#: The CPU row of each codec, which every host takes after its own rows, so each codec composes on each host
+#: whose GStreamer holds the element. A host's own row of the same element stands in its place.
+SOFTWARE: Mapping[str, Mapping[str, Any]] = {
+    "x264enc": {"codec": "h264",
+                "chain": "videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc tune=zerolatency "
+                         "speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={fps} ! h264parse "
+                         "config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au",
+                "takes": ["nv12", "rgb8", "mono8"], "hardware": False},
+    "jpegenc": {"codec": "jpeg",
+                "chain": "videoconvert n-threads=0 ! video/x-raw,format=I420 ! jpegenc quality={jpeg_quality}",
+                "takes": ["nv12", "rgb8", "mono8"], "hardware": False},
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -38,13 +50,15 @@ class EncoderRow:
 
 
 def rows(raw: Any) -> Tuple[EncoderRow, ...]:
-    """The rows of the key `encoders` as read, in their order; none for no key. ValueError naming the key a
-    row refuses, from `encoders`."""
-    if raw is None:
-        return ()
+    """The rows of the key `encoders` as read, in their order, then each software row whose element they do
+    not name (`SOFTWARE`); the software rows alone for no key. ValueError naming the key a row refuses, from
+    `encoders`."""
+    raw = {} if raw is None else raw
     if not isinstance(raw, Mapping) or not all(isinstance(name, str) and name for name in raw):
         raise ValueError(f"encoders {raw!r} is no mapping of encoder elements to their rows")
-    return tuple(_row(str(element), row) for element, row in raw.items())
+    stated = {**raw, **{element: row for element, row in SOFTWARE.items() if element not in raw}}
+
+    return tuple(_row(str(element), row) for element, row in stated.items())
 
 
 def holes(chain: str) -> FrozenSet[str]:
@@ -101,4 +115,4 @@ _VALUES = {
     "width_multiple": (_positive, "width multiple (a positive number)"),
 }
 
-__all__ = ["CODECS", "EncoderRow", "HOLES", "KEYS", "REQUIRED", "holes", "rows"]
+__all__ = ["CODECS", "EncoderRow", "HOLES", "KEYS", "REQUIRED", "SOFTWARE", "holes", "rows"]

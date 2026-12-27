@@ -6,21 +6,26 @@ program of a device that serves the NXS Device Interface, an NXS Pod's and
 an NXS Module's alike. Compiles the panel, opens the management link,
 verifies identity and every other link, then DFU, commission, the model
 partition, deploy, and the device's own rows, skipping what already
-matches. The cam personalities this host holds are its caller's to hand in
-(`cameras`), since the camera family is no import of a device's programs."""
-import hashlib
-import json
-from dataclasses import dataclass, field
+matches."""
+import contextlib
+import errno
+import functools
+import os
+import time
+import zlib
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Callable, ContextManager, List, Mapping, Optional, Tuple
 
 from nxs._generated_constants import CyphalDefaults, NxsMap, RunnerStates
+from nxs.blocks import Busy
 from nxs.personality.client import SupportsTimeSync, estimate_and_push, exc_detail, running_socket, store_sockets
-from nxs.personality.drift import (CLICK_SOCKET, HEAD_SOCKET, PodDrift, click_sockets, detect_pod_drift,
-                                   firmware_drift, held_sockets, socket_names)
+from nxs.personality.drift import (HEAD_SOCKET, PodDrift, click_sockets, detect_pod_drift, firmware_drift,
+                                   held_sockets, panel_hash)
 from nxs.personality.models import converge_model
-from nxs.suite.schema import PodSpec
-from nxs.suite.views import declared_rows, pod_door, rows_drift
+from nxs.personality.pod_report import Moved, PodReport, Writer
+from nxs.personality.pod_rows import converge_rows
+from nxs.personality.served_name import cuts_names, names_personality
+from nxs.suite.schema import PodSpec, SensorSpec
 from nxs.personality.state import SuiteState
 from nxs.personality.status import close_client, firmware_target
 from nxs.image_program import dump
@@ -28,91 +33,84 @@ from nxs.personality.firmware import Mismatch, Skew, contract_verdict, kept_firm
 from nxs.time_sync import await_driver_up, park
 from nxs import discovery
 
-#: The cam personalities this host holds, by name, as the caller hands them in.
-Cameras = Callable[[], Iterable[str]]
-
-#: The next steps for a pod whose socket holds an image this host's store
-#: does not hold: `compose` keeps it, so neither its refusal nor `describe`
-#: names `nxs compose`.
-KEPT_IMAGE_ALTERNATIVES = ("nxs install <directory>", "nxs generate")
-
-
-@dataclass
-class PodReport:
-    """One pod's converge result: `actions` done to the device, `notes`
-    observations independent of drift. `converged` derives from `actions` alone."""
-    name: str
-    link: str
-    ok: bool = True
-    actions: List[str] = field(default_factory=list)
-    notes: List[str] = field(default_factory=list)
-    error: str = ""
-
-    def lines(self) -> List[str]:
-        """The pods step's lines of the report: the device and its route, then each action, each note and
-        the error of a device that failed."""
-        out = [f"{'✓' if self.ok else '✗'} {self.name} ({self.link})"]
-        out += [f"    {line}" for line in (*self.actions, *self.notes)]
-
-        return out + ([f"    {self.error}"] if not self.ok else [])
-
-
-def panel_hash(panel: list) -> str:
-    """Digest of the panel as deployed: each sensor's personality, its config
-    and the image this tool compiled for it. A tool that compiles the same
-    intent into another image redeploys it."""
-    payload = [{"personality": spec.personality, "config": spec.config,
-                "image": hashlib.sha256(compiled.bytecode).hexdigest()}
-               for spec, compiled in panel]
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True).encode()).hexdigest()
-
-
 def converge_pod(pod: PodSpec, state: SuiteState, *, dry_run: bool,
                  opener, firmware_dir: str,
-                 personalities_dir: Optional[str], cameras: Cameras,
+                 personalities_dir: Optional[str],
                  seen_serials: Optional[dict] = None, ran: bool = False,
-                 models=(), builds: Optional[Mapping[str, str]] = None) -> PodReport:
+                 models=(), builds: Optional[Mapping[str, str]] = None,
+                 within: Callable[[], ContextManager[None]] = contextlib.nullcontext) -> PodReport:
     """The device `pod` brought to its declaration entry over the route `opener` opens first, its
     report answered: its identity, its firmware from `firmware_dir` (a generation's `builds` by pod
     where given), then its node-ID, the model `models` names, its panel, its head and its rows.
-    `cameras` answers the cam personalities this host holds, which a head's images are judged by.
     `seen_serials` holds the silicon each earlier pod of the run reported, and `ran` says the pod's
-    firmware is its port's schedule's."""
+    firmware is its port's schedule's. Only what a step writes runs inside `within()`, the hold of a
+    port's bus (`pod_report.Writer`). A pod that another program changed meanwhile is converged
+    once more from its first read. Busy where the hold does not come."""
     report = PodReport(name=pod.name, link=pod.links[0].describe())
-    would = "would " if dry_run else ""
     staged = _staged_pod(pod, personalities_dir, firmware_dir, builds, report)
     if staged is None:
         return report
     panel, target = staged
 
+    for again in (True, False):
+        try:
+            _brought(pod, state, report, panel, target, opener, seen_serials, ran, models, dry_run, within)
+            return report
+        except Busy as busy:
+            if within is not contextlib.nullcontext:
+                raise
+            report.ok = False
+            report.error = f"another program holds its bus ({busy}) — nxs compose"
+            return report
+        except Moved:
+            report.notes.clear()
+            if not again:
+                report.ok = False
+                report.error = "the NXS Pod changed while compose read it — nxs compose"
+
+    return report
+
+
+def _brought(pod: PodSpec, state: SuiteState, report, panel, target, opener, seen_serials, ran: bool, models,
+             dry_run: bool, within) -> None:
+    """One convergence of the staged `pod` from its first read, into `report`. Moved where the pod changed between a
+    step's reading and its hold: what stands in the report then was done, and the step wrote nothing."""
+    would = "would " if dry_run else ""
     transport = mgmt_link = None
     try:
         transport, mgmt_link, notes, error = _open_pod(pod, opener)
         if transport is None:
             report.ok = False
             report.error = error
-            return report
+            return
         report.link = mgmt_link.describe()
         report.notes.extend(notes)
         if (_identified(pod, state, transport, mgmt_link, report, opener, seen_serials, dry_run)
                 and _firmware_converged(pod, state, transport, report, target, would, dry_run, ran)):
-            _converge_pod(pod, state, transport, mgmt_link, report, panel, target,
-                          models, would, dry_run, opener, personalities_dir, cameras)
+            _converge_pod(pod, state, transport, mgmt_link, report, panel, target, models, opener,
+                          Writer(transport, within, dry_run), dry_run)
+    except (Busy, Moved):
+        raise
     except Exception as e:
-        _failed_on(report, e, mgmt_link)
+        # A transfer takes the bus's lock for itself, and its refusal says nothing of the pod.
+        if isinstance(e, OSError) and e.errno == errno.EBUSY:
+            raise Busy(os.strerror(errno.EBUSY)) from None
+        report.fail(e, mgmt_link)
     finally:
         close_client(transport)
-    return report
 
 
 def _staged_pod(pod: PodSpec, personalities_dir: Optional[str], firmware_dir: str,
                 builds: Optional[Mapping[str, str]], report: PodReport) -> Optional[Tuple[list, tuple]]:
     """The pod's panel compiled and its firmware target, staged before any hardware is touched: a malformed
-    personality file fails this pod's report, never the whole run. None once the report names the failure."""
+    personality file, a second Click or a rotation its Click does not turn by fails this pod's report, never the
+    whole run. None once the report names the failure."""
     try:
-        panel = [(spec, discovery.load_click_personality(spec.personality, personalities_dir)().compile(spec.config))
+        _one_click(pod)
+        panel = [(spec, discovery.compiled_click(spec.personality, spec.config, personalities_dir))
                  for spec in pod.sensors]
+        for spec, compiled in panel:
+            _turns(spec, compiled)
         target = firmware_target(pod, firmware_dir, builds)
     except Exception as e:
         report.ok = False
@@ -122,15 +120,23 @@ def _staged_pod(pod: PodSpec, personalities_dir: Optional[str], firmware_dir: st
     return panel, target
 
 
-def _failed_on(report: PodReport, e: Exception, mgmt_link) -> None:
-    """The pod's report failed by `e`, raised over `mgmt_link` (None before a link answered): the client's
-    return tells a layout no push reaches and the wrong door, as `nxs up` words them."""
-    from nxs.camera.pod_source import client_refusal
+def _one_click(pod: PodSpec) -> None:
+    """ValueError for a second Click on the pod's socket, since its store holds one Click personality."""
+    if len(pod.sensors) > 1:
+        first, second = (spec.node or spec.personality for spec in pod.sensors[:2])
+        raise ValueError(f"nodes.{second}: the socket of {pod.name} takes one Click, and {first} is on it — drop "
+                         f"{second}")
 
-    report.ok = False
-    code = -e.errno if isinstance(e, OSError) and e.errno else None
-    refused = client_refusal(code, mgmt_link.bus, mgmt_link.address) if mgmt_link else None
-    report.error = f"{refused.fact} — {refused.step}" if refused else f"{type(e).__name__}: {e}"
+
+def _turns(spec: SensorSpec, compiled) -> None:
+    """ValueError for a Click declared at a mount rotation that its vectors do not take (`turned`)."""
+    from nxs.personality.dsl.fields import CompileError, rotation, turned
+
+    try:
+        turned(compiled)
+    except CompileError as refused:
+        raise ValueError(f"nodes.{spec.node or spec.personality}.parameters.{rotation(compiled).name}: "
+                         f"{refused}") from None
 
 
 def _identified(pod: PodSpec, state: SuiteState, transport, mgmt_link, report, opener,
@@ -234,50 +240,71 @@ def _contract_after_flash(transport, report) -> bool:
 
 
 def _converge_pod(pod: PodSpec, state: SuiteState, transport, mgmt_link, report, panel,
-                  target, models, would: str, dry_run: bool, opener,
-                  personalities_dir: Optional[str], cameras: Cameras) -> None:
+                  target, models, opener, writer: Writer, dry_run: bool) -> None:
     """Converge an identified pod on its firmware: its node-ID, its model,
-    each socket to what its node declares, then its own rows, and the time
-    discipline's seed."""
+    each socket to what its node declares, then its own rows, each written
+    in a hold of `writer`, and the time discipline's seed."""
     pin, _image_path, image = target
-    _commission(pod, mgmt_link, transport, report, would, opener)
+    writer.run(report, lambda told, would, dry: _commission(pod, mgmt_link, transport, told, would, opener))
     # The model before the panel: a personality whose model is absent does not run.
-    if not converge_model(transport, report, models, would, dry_run):
+    if not writer.run(report, lambda told, would, dry: converge_model(transport, told, models, would, dry)):
         return
     if panel:
-        digest = panel_hash(panel)
-        drift = detect_pod_drift(pod, panel, transport, state, digest, pin, image)
-        _converge_panel(pod, state, transport, report, panel, digest,
-                        drift, would, dry_run)
+        _converge_declared(pod, state, transport, report, panel, (pin, image), writer, dry_run)
     else:
         # A socket no click feeds is empty: a running personality or a
         # populated store is drift to repair.
-        _converge_empty_panel(pod, state, transport, report, would,
-                              dry_run, cameras, personalities_dir)
+        writer.run(report, functools.partial(_converge_empty_panel, pod, state, transport))
     if pod.carries_head and pod.head is None:
         # A head no camera joins is empty by the same law: its cam
         # personalities are cleared. A declared head is the port's
         # schedule's to upload.
-        _converge_empty_head(transport, report, would, dry_run, cameras)
-    converge_rows(pod, transport, report, would, dry_run)
+        writer.run(report, functools.partial(_converge_empty_head, transport))
+    writer.run(report, functools.partial(converge_rows, pod, transport))
     _seed_time_sync(transport, report, dry_run)
     if not report.actions:
         report.actions.append("converged")
 
 
+def _converge_declared(pod: PodSpec, state: SuiteState, transport, report, panel, firmware: Tuple[str, Optional[str]],
+                       writer: Writer, dry_run: bool) -> None:
+    """The declared `panel` of `pod` compared with what it runs, and written in one hold of `writer` where it drifts
+    (`_converge_panel`). The comparison is the longest read of a convergence, so no hold spans it."""
+    digest = panel_hash(panel)
+    writer.look()
+    drift = detect_pod_drift(pod, panel, transport, state, digest, *firmware)
+    writes = not dry_run and (drift.personality or drift.shape or drift.params)
+    with writer.hold() if writes else contextlib.nullcontext():
+        _converge_panel(pod, state, transport, report, panel, digest, drift, "would " if dry_run else "", dry_run)
+
+
+#: How long a seed asks again. Straight after a panel deploy the pod has its store writes and the probe ahead of it.
+_SEED_PATIENCE_S = 2.0
+
+
 def _seed_time_sync(transport, report, dry_run: bool) -> None:
     """Seed the time discipline on the first converge. A failed seed is a
-    note, not a pod failure: nxsd's pusher seeds it again. It is no action,
+    note, not a pod failure: the next compose seeds it again, and so does the
+    pusher or the bridge of an NXS Pod that has one. It is no action,
     since the time sync runs on every compose and would leave `converged`
     unreachable."""
     if dry_run or not isinstance(transport, SupportsTimeSync):
         return
     try:
-        if (bound := estimate_and_push(transport)) is not None:
+        if (bound := _pushed_bound(transport, time.monotonic() + _SEED_PATIENCE_S)) is not None:
             report.notes.append(f"time sync seeded (±{bound} µs)")
     except Exception as e:
-        report.notes.append(f"time sync not seeded ({exc_detail(e)}) "
-                            f"— nxsd's pusher retries it")
+        report.notes.append(f"time sync not seeded ({exc_detail(e)}): the next nxs compose tries again")
+
+
+def _pushed_bound(transport, deadline: float) -> Optional[int]:
+    """The bound of the first round the pod takes; the TimeoutError of the last one once `deadline` has passed."""
+    while True:
+        try:
+            return estimate_and_push(transport)
+        except TimeoutError:
+            if time.monotonic() >= deadline:
+                raise
 
 
 def _open_pod(pod: PodSpec, opener):
@@ -373,16 +400,22 @@ def _verify_edges(pod: PodSpec, mgmt_link, reference, report,
 
 def _probe_or_close(transport) -> bool:
     """Probe the transport, closing it on a negative answer *or* a raised
-    probe (a serial link can throw) so a dead pod never leaks a handle."""
+    probe (a serial link can throw) so a dead pod never leaks a handle. Busy
+    where another program held the bus past the probe's wait: the pod was
+    not asked."""
+    held = False
     try:
         if transport.probe():
             return True
+        held = transport.probe_failure_detail() == os.strerror(errno.EBUSY)
     except Exception:
         pass
     try:
         transport.close()
     except Exception:
         pass
+    if held:
+        raise Busy(os.strerror(errno.EBUSY))
     return False
 
 
@@ -496,51 +529,52 @@ def _converge_panel(pod: PodSpec, state: SuiteState, transport, report,
     """Repair proportionately: a wrong or missing personality or a changed panel
     shape redeploys the store; any other panel is converged in place
     (`_converge_in_place`)."""
-    if not (drift.personality or drift.shape):
+    if not drift.deploys():
         _converge_in_place(transport, report, panel, drift, would, dry_run)
         return
 
+    from nxs.personality.losses import replaced
+
     names = [compiled.name for _, compiled in panel]
+    report.actions += [would + line for line in replaced(pod, panel, transport, state)]
     report.actions.append(f"{would}deploy panel: {', '.join(names)}")
     if dry_run:
         return
 
-    # Read before anything stops: the CLICK socket holds one personality,
-    # so a panel of more refuses the deploy with the pod as it runs, and so
-    # does a store a session holds.
-    if len(panel) > PANEL_ROOM:
-        report.ok = False
-        report.error = (f"the store has room for {PANEL_ROOM} of the panel's "
-                        f"{len(panel)} personalities")
-        return
+    # Built before the store changes: an image the socket cannot take is
+    # refused with the CLICK socket as it holds its personality.
+    image = dump(panel[0][1])
+    # Read before anything stops: a store a session holds refuses the deploy with the pod as it runs.
     held = click_sockets(transport)
     # Parked before the store changes: the runner's verdict must not outlive
     # the personality it judged.
     park(transport)
     for socket in held:
         transport.delete(socket)
-    transport.upload_image(dump(panel[0][1]))
+    transport.upload_image(image)
     transport.save()
+    # From here the socket holds this host's image, whether or not it starts.
+    state.record(pod.name, click_crc=zlib.crc32(image))
     # The personality runs from its store socket, as it does at boot: the
     # socket names it to every process, where an image run from RAM is
     # known to its uploader alone.
-    transport.activate(_landed(transport, panel[0][1].name))
+    transport.activate(_landed(transport, image))
     _panel_verdict(transport, report, names, await_driver_up(transport), panel[0][0].node)
     state.record(pod.name, panel_hash=digest)
 
 
 def _converge_in_place(transport, report, panel, drift: PodDrift, would: str, dry_run: bool) -> None:
     """Converge a panel the store holds as declared: param-only drift is
-    retuned in place, and the declared panel over a Click nothing answers
-    stays stored, under the Click's note (`_panel_verdict`), its params
-    retuned as well."""
+    retuned in place, each at the index the reading found it at, and the
+    declared panel over a Click nothing answers stays stored, under the
+    Click's note (`_panel_verdict`), its params retuned as well."""
     if drift.click_absent:
         _panel_verdict(transport, report, [compiled.name for _, compiled in panel],
                        RunnerStates.RunnerState.PROBE_FAILED, panel[0][0].node)
     for name, (desired, live) in sorted(drift.params.items()):
         report.actions.append(f"{would}retune {name} {live}→{desired}")
         if not dry_run:
-            transport.set_param(name, desired)
+            transport.write_param(drift.indices[name], desired)
 
 
 def _panel_verdict(transport, report, names: List[str], runner: int, node: str = "") -> None:
@@ -561,12 +595,7 @@ def _panel_verdict(transport, report, names: List[str], runner: int, node: str =
     socket = running_socket(transport)
     running = transport.read_socket(socket) if socket is not None else None
     if runner == RunnerStates.RunnerState.MEASURING:
-        if running is not None and running.name in names:
-            report.actions.append(f"active: {running.name}")
-        else:
-            report.ok = False
-            report.error = (f"the NXS Pod runs {running.name if running is not None else 'no stored image'} "
-                            f"from its store, none of the panel's {', '.join(names)}")
+        _named_verdict(report, names, running, cuts_names(transport))
     elif runner == RunnerStates.RunnerState.PROBE_FAILED:
         # A failed probe after the deploy's own run is a verdict: the deploy
         # did not realize the declaration.
@@ -583,16 +612,27 @@ def _panel_verdict(transport, report, names: List[str], runner: int, node: str =
                         f"{RunnerStates.RunnerState._NAMES.get(runner, runner)}")
 
 
-#: The click personalities a pod's store holds: its CLICK socket's one.
-PANEL_ROOM = 1
+def _named_verdict(report, names: List[str], running, cut: bool) -> None:
+    """The verdict on a runner that measures, into `report`: the one of the panel's `names` the store's entry
+    `running` names, by its first letters where the route `cut` it, or the fact that it names none of them, None
+    for a runner on no stored image."""
+    served = running.name if running is not None else ""
+    active = next((name for name in names if served == name or (cut and names_personality(served, name))), None)
+    if active is not None:
+        report.actions.append(f"active: {active}")
+        return
+    report.ok = False
+    report.error = (f"the NXS Pod runs {served if running is not None else 'no stored image'} from its store, "
+                    f"none of the panel's {', '.join(names)}")
 
 
-def _landed(transport, name: str) -> int:
-    """The store socket a saved sampling image of `name` landed in: an NXS
-    Pod's CLICK socket, an NXS Module's IMAGE socket of its name."""
+def _landed(transport, image: bytes) -> int:
+    """The store socket the saved sampling `image` landed in, by its CRC-32: an
+    NXS Module's IMAGE socket, else an NXS Pod's CLICK socket, which a pod
+    that serves no CRC-32 names too."""
     infos, _stale = store_sockets(transport)
-    return next((socket for socket, info in infos.items()
-                 if info.model == "loop" and name.startswith(info.name)), NxsMap.StoreSocket.CLICK)
+    crc = zlib.crc32(image)
+    return next((socket for socket, info in infos.items() if info.crc == crc), NxsMap.StoreSocket.CLICK)
 
 
 def _clear_click(transport) -> None:
@@ -603,26 +643,25 @@ def _clear_click(transport) -> None:
 
 
 def _converge_empty_panel(pod: PodSpec, state: SuiteState, transport,
-                          report, would: str, dry_run: bool, cameras: Cameras,
-                          personalities_dir: Optional[str] = None):
+                          report, would: str, dry_run: bool):
     """Converge a declared-empty panel: stop the personality and clear the
     CLICK socket when either is present; record the empty panel hash. A
     name the pod reports beside an empty CLICK socket is its camera's, unless it
     runs a sampling image, one `upload` program's load into RAM. The runner
     judges the panel beside the socket: a runner that holds an image no
     socket holds and no host named (`RAM_IMAGE`), running or parked in
-    PROBE_FAILED, is drift as well. A socket that holds a personality this
-    host's store lacks refuses the pod (`_kept_images`)."""
+    PROBE_FAILED, is drift as well. The socket's image is erased whether or
+    not this host's store holds it, and its line names it (`_erased`)."""
     from nxs.personality.status import RAM_IMAGE, running_personality
 
     running = running_personality(transport)
     sockets = click_sockets(transport)
     if not sockets and not (running == RAM_IMAGE or (running and _runs_sampling(transport))):
         return
-    if _kept_images(transport, sockets, CLICK_SOCKET, report, cameras, personalities_dir):
-        return
     ran = f", the NXS Pod runs {running}" if running else ""
-    report.actions.append(f"{would}clear panel (declared empty{ran})")
+    erased = _erased(transport, sockets, pod.name)
+    report.actions.append(f"{would}erase {erased} (declared empty{ran})" if erased
+                          else f"{would}clear panel (declared empty{ran})")
     if dry_run:
         return
     park(transport)
@@ -631,72 +670,37 @@ def _converge_empty_panel(pod: PodSpec, state: SuiteState, transport,
     state.record(pod.name, panel_hash=panel_hash([]))
 
 
-def _converge_empty_head(transport, report, would: str, dry_run: bool, cameras: Cameras) -> None:
-    """Converge a head no camera joins: empty the CAMERA socket, naming the
-    cam personality it holds. A cam personality this host's store lacks
-    refuses the pod (`_kept_images`). The head streams on until the port's
-    next bring-up."""
+def _converge_empty_head(transport, report, would: str, dry_run: bool) -> None:
+    """Converge a head no camera joins: empty the CAMERA socket, whether or
+    not this host's store holds its cam personality, and name what it erases
+    (`_erased`). The head streams on until the port's next bring-up."""
     sockets = held_sockets(transport, HEAD_SOCKET)
-    if not sockets or _kept_images(transport, sockets, HEAD_SOCKET, report, cameras):
+    if not sockets:
         return
-    held = ", ".join(name for name in socket_names(transport, sockets) if name) or "a cam personality"
-    report.actions.append(f"{would}clear head (declared empty, the NXS Pod holds {held})")
+    erased = _erased(transport, sockets, report.name)
+    report.actions.append(f"{would}erase {erased} (declared empty)" if erased
+                          else f"{would}clear head (declared empty, the NXS Pod holds a cam personality)")
     if dry_run:
         return
     for socket in sockets:
         transport.delete(socket)
 
 
-def _kept_images(transport, sockets: List[int], connector: str, report, cameras: Cameras,
-                 personalities_dir: Optional[str] = None) -> bool:
-    """Whether a connector's sockets hold an image this host's store does not
-    hold, which `compose` cannot put back and so does not erase: the pod's
-    report then refuses with the fact and its alternatives. A socket that
-    names no image is cleared as before."""
-    lost = lost_images(socket_names(transport, sockets), connector, cameras, personalities_dir)
-    if not lost:
-        return False
-    kind = "cam" if connector == HEAD_SOCKET else "click"
-    install, generate = KEPT_IMAGE_ALTERNATIVES
-    refusal = (f"its {connector} socket holds {', '.join(lost)}, which this host's store does not hold, "
-               f"and compose erases no image it cannot put back (declare the part with its {kind} "
-               f"personality installed, {install}, or {generate})")
-    report.ok = False
-    report.error = f"{report.error}\n    {refusal}" if report.error else refusal
-    return True
+def _erased(transport, sockets: List[int], node: str) -> str:
+    """What erasing `sockets` of the NXS Pod `node` erases, as its line names
+    it: the image's name and the CRC-32 its socket serves, then the node and
+    the socket. "" where the NXS Pod describes no image there."""
+    from nxs.personality.client import DeviceRefused
 
-
-def lost_images(names, socket: str, cameras: Cameras, personalities_dir: Optional[str] = None) -> List[str]:
-    """The names among `names`, a socket's images, that this host's store
-    does not hold: images `compose` cannot put back, so it does not erase
-    them and refuses on the pod (`_kept_images`). A head's names are judged
-    by the cam personalities `cameras` answers."""
-    return [name for name in names if name and not _store_holds(name, socket, cameras, personalities_dir)]
-
-
-def _store_holds(name: str, socket: str, cameras: Cameras, personalities_dir: Optional[str] = None) -> bool:
-    """Whether this host's store holds the personality a pod's store
-    directory names by its first 8 bytes: a cam personality by its name or
-    its compatible among `cameras`, a click personality by its key or its
-    class name."""
-    known = list(cameras()) if socket == HEAD_SOCKET else _click_names(personalities_dir)
-    wanted = name.lower()
-    return any(key.lower() == wanted or (len(name) == 8 and key.lower().startswith(wanted))
-               for key in known)
-
-
-def _click_names(personalities_dir: Optional[str]) -> List[str]:
-    """Every click personality this host can compile, by its key and by the
-    class name its image carries."""
-    names = []
-    for key in discovery.known_click_personalities(personalities_dir):
-        names.append(key)
+    for socket in sockets:
         try:
-            names.append(discovery.load_click_personality(key, personalities_dir).__name__)
-        except Exception:
-            # A personality that does not load is known by its key alone.
-            pass
-    return names
+            info = transport.read_socket(socket)
+        except DeviceRefused:
+            continue
+        if getattr(info, "name", ""):
+            checksum = f" 0x{info.crc:08x}" if getattr(info, "crc", None) else ""
+            return f"{info.name}{checksum} from {node}'s {NxsMap.StoreSocket._NAMES[socket]} socket"
+    return ""
 
 
 def _runs_sampling(transport) -> bool:
@@ -713,88 +717,3 @@ def _runs_sampling(transport) -> bool:
             raise
         return False
     return info is not None and info.model == MODEL_NAMES[ExecutionModel.LOOP]
-
-
-def converge_rows(pod: PodSpec, transport, report, would: str, dry_run: bool):
-    """Commit the rows the pod node declares where the pod serves another
-    value, through its pod door, then persist them (`STORE_PERSIST`), so
-    they hold across a power cycle. The drifting rows of one owner and one
-    kind are one commit: the pod judges a commit whole, the CAN rates as
-    the pair it leaves in effect. A row the pod serves none of fails the
-    pod, naming the rows it serves; a commit the pod does not apply fails
-    it, naming the rows and the pod's reason; a route that reaches no pod
-    door leaves the rows with a note."""
-    drift = rows_drift(pod, transport)
-    if drift is None:
-        names = ", ".join(sorted(declared_rows(pod)))
-        report.notes.append(f"rows {names}: an NXS Pod's parameters commit through its NXS Pod door, and "
-                            f"{report.link} reaches none")
-        return
-    if _unserved(drift, report) or not drift:
-        return
-    if dry_run:
-        for name, (want, live) in sorted(drift.items()):
-            report.actions.append(f"{would}set {name} {live}→{want}")
-        return
-    if _rows_committed(transport, report, drift):
-        transport.commission()
-
-
-def _unserved(drift: Mapping[str, Tuple[int, Optional[int]]], report) -> bool:
-    """Whether a row of `drift` is one the pod serves none of: the pod's report failed, naming them."""
-    unknown = sorted(name for name, (_want, live) in drift.items() if live is None)
-    if unknown:
-        report.ok = False
-        report.error = (f"{', '.join(unknown)}: the NXS Pod serves no such row "
-                        f"(nxs describe nxs-pod on the NXS Pod names the rows it serves)")
-        return True
-
-    return False
-
-
-def _rows_committed(transport, report, drift: Mapping[str, Tuple[int, Optional[int]]]) -> bool:
-    """Whether the pod applied each commit of the rows of `drift` through its pod door, one per owner and
-    kind; the report fails at the first row the door serves none of, or commit it does not apply."""
-    from nxs.personality._libnxs_map import find_row
-
-    with pod_door(transport) as door:
-        rows, owners = door.rows(), door.owners()
-        commits: Dict[Tuple[int, int], Dict[int, int]] = {}
-        for name, (want, _live) in sorted(drift.items()):
-            index = find_row(rows, name)
-            if index is None:
-                report.ok = False
-                report.error = f"{name} {want}: the NXS Pod door serves no row {name}"
-                return False
-            commits.setdefault((owners[index], int(rows[index].kind)), {})[index] = int(want)
-        for (_owner, kind), staged in commits.items():
-            if not _committed(door, rows, kind, staged, drift, report):
-                return False
-
-    return True
-
-
-def _committed(door, rows, kind: int, staged: Mapping[int, int], drift: Mapping[str, Tuple[int, Optional[int]]],
-               report) -> bool:
-    """Whether the pod applied the commit of the rows `staged` of one kind, each set said; the report fails,
-    naming the rows and the pod's reason, where it did not."""
-    from nxs.personality._libnxs_map import MapRefused, MapState
-    from nxs.camera.pod_source import door_text
-
-    named = ", ".join(f"{rows[index].name} {value}" for index, value in staged.items())
-    try:
-        state, error = door.commit(staged, kind)
-    except MapRefused as exc:
-        report.ok = False
-        report.error = f"{named}: {exc}"
-        return False
-    if state != MapState.READY:
-        report.ok = False
-        report.error = f"{named}: the NXS Pod did not apply the commit ({door_text(state, error)})"
-        return False
-    # A row reads as set once the pod applied its commit, never before.
-    for index, value in staged.items():
-        name = rows[index].name
-        report.actions.append(f"set {name} {drift[name][1]}→{value}")
-
-    return True

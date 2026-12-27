@@ -108,8 +108,6 @@ def dtbos_with(booted: Sequence[str], name: str) -> Tuple[List[str], List[str]]:
 #: The machine's path the loader keys U-Boot's `dtbos` by, and the partition's top.
 DTBOS_KEY = "/" + UBOOT_ENV[0]
 TOP = "/boot"
-#: The suffix of an overlay source among a port's boot files, and of the overlay the loader installs.
-SOURCE_SUFFIX, DTBO_SUFFIX = ".dts", ".dtbo"
 #: Why the bus overlay takes a carrier's own camera overlay's place.
 STANDS_IN = "it connects the camera mux and power-down lines, and declares no camera"
 
@@ -133,9 +131,9 @@ class UBoot:
         the declared ports `declared` (None for every port `dtbos` names)."""
         own = self._overlay(port)
         # The port's own overlay last, as `dtbos` names it.
-        compiled = dict(sorted(_compiled(files).items(), key=lambda item: item[0] == own))
+        compiled = dict(sorted(host_boot.compiled_overlays(files).items(), key=lambda item: item[0] == own))
         booted = self._dtbos()
-        dtbos, carriers = self._named(booted, compiled, port)
+        dtbos, carriers = self._named(booted, compiled)
         dtbos, stray = self._declared(dtbos, port, declared)
 
         return self._made(f"{self._package.name}-boot-{port}", compiled, booted, dtbos, carriers, stray)
@@ -150,9 +148,9 @@ class UBoot:
         if not self._package.boots_no_camera_bus():
             return host_boot.Change(act=Act(name=name, files={}, modes={}, commands=()), wanted={}, installed={},
                                     lines=())
-        compiled = _compiled(host_boot.shared(self._package))
+        compiled = host_boot.compiled_overlays(host_boot.shared(self._package))
         booted = self._dtbos()
-        dtbos, carriers = self._named(booted, compiled, None)
+        dtbos, carriers = self._named(booted, compiled)
 
         return self._made(name, compiled, booted, dtbos, carriers, [])
 
@@ -173,6 +171,11 @@ class UBoot:
         return host_boot.Change(act=act, wanted=wanted, installed=installed,
                                 lines=lines if changed or setenv else (), dropped=tuple(stray) if setenv else ())
 
+    def stamps(self, path: str) -> Tuple[str, ...]:
+        """The files whose times date a write of `path`, by the machine's path: both copies of U-Boot's
+        environment for `dtbos`, since `fw_setenv` writes one of them, else `path`."""
+        return tuple(f"/{copy}" for copy in UBOOT_ENV) if path == DTBOS_KEY else (path,)
+
     def state(self) -> Mapping[str, Any]:
         """`dtbos` and the overlays it names, as the host page prints them; none where it names none."""
         overlays = self._dtbos()
@@ -188,16 +191,14 @@ class UBoot:
         wanted = {f"{place}/{name}": data for place in places for name, data in compiled.items()}
         return wanted, {path: self._read(path) for path in wanted}
 
-    def _named(self, booted: List[str], compiled: Mapping[str, bytes],
-               port: Optional[str]) -> Tuple[List[str], List[str]]:
+    def _named(self, booted: List[str], compiled: Mapping[str, bytes]) -> Tuple[List[str], List[str]]:
         """`dtbos` once it names the bus overlay, where it names none yet, then each port's overlay `compiled`
-        holds in the connectors' order, `port`'s among them, after it, none for the host's own change (`port`
-        None): the list, and the carrier overlays it dropped. Every port's change of one generation names them
-        in one order."""
+        holds or `booted` names, in the connectors' order after it: the list, and the carrier overlays it
+        dropped. Every port's change of one generation names them in one order, and an overlay that stays keeps
+        its place when its port's camera goes."""
         dtbos, carriers = list(booted), []
-        owns = [own for own in (self._overlay(c.name) for c in self._package.connectors()) if own in compiled]
-        if port is not None and self._overlay(port) not in owns:
-            owns = [*owns, self._overlay(port)]
+        owns = [own for own in (self._overlay(c.name) for c in self._package.connectors())
+                if own in compiled or own in booted]
         for name in [name for name in compiled if name not in owns and name not in booted] + owns:
             dtbos, dropped = dtbos_with(dtbos, name)
             carriers += [(name, carrier) for carrier in dropped]
@@ -216,7 +217,7 @@ class UBoot:
 
     def _overlay(self, port: str) -> str:
         """The overlay the package names for the port `port`."""
-        return template.render(self._package.spec.boot["name"], {"port": port}) + DTBO_SUFFIX
+        return template.render(self._package.spec.boot["name"], {"port": port}) + host_boot.DTBO_SUFFIX
 
     def _dtbos(self) -> List[str]:
         """The overlays `dtbos` names, as U-Boot takes the environment; [] where it does not read."""
@@ -246,12 +247,6 @@ def _setenv(dtbos: List[str]) -> Tuple[Tuple[str, ...], ...]:
     return (("fw_setenv", "dtbos", " ".join(dtbos)),)
 
 
-def _compiled(files: Mapping[str, bytes]) -> Dict[str, bytes]:
-    """Each overlay source of `files` compiled, by the overlay's file name."""
-    return {f"{Path(name).stem}{DTBO_SUFFIX}": host_boot.compiled(name, source)
-            for name, source in files.items() if name.endswith(SOURCE_SUFFIX)}
-
-
 def _value(dtbos: Sequence[str]) -> Optional[bytes]:
     """`dtbos` as the loader keys it: the names, then a newline; None where it names none."""
     return (" ".join(dtbos) + "\n").encode() if dtbos else None
@@ -266,11 +261,12 @@ def _copied(changed: Mapping[str, bytes], places: Sequence[str]) -> List[str]:
 
 def _named_lines(dtbos: List[str], carriers, slots, setenv: bool) -> List[str]:
     """What the loader says of `dtbos`: its new list with the overlay that stands in for a carrier's own, or,
-    on an image without the slots, the line for U-Boot's prompt."""
+    on an image without the slots, the line for U-Boot's prompt, none where `dtbos` names nothing."""
     note = "".join(f" ({name} stands in for {carrier}: {STANDS_IN})" for name, carrier in carriers)
     if not slots:
-        own = dtbos[-1]
-        return [f"this image saves no U-Boot environment, so its boot script has to name {own}",
+        if not dtbos:
+            return []
+        return [f"this image saves no U-Boot environment, so its boot script has to name {dtbos[-1]}",
                 f'  - at U-Boot\'s prompt: env set dtbos "{" ".join(dtbos)}"; boot{note}']
 
     return [f"U-Boot's dtbos: {' '.join(dtbos)}{note}"] if setenv else []

@@ -3,20 +3,40 @@
 
 """The program section of an NXS personality image: `dump` writes a CompiledDriver's header,
 name, bytecode, probe block, parameters, output fields and bus configs, then its descriptor
-trailer, and `load` reads them back. The image's header layout, its trailer and its format
-checks are `nxs.image`'s."""
+trailer and a body image's pad and body, and `load` reads them back. What an image is, its kind, is
+`nxs.image_model`'s. The image's header layout, its trailer, its body rule and its format checks are
+`nxs.image`'s."""
 
 import struct
 from typing import List
 
 from nxs._generated_constants import NxsDriverImage
-from nxs.image import (FIELD_TYPE_NAMES, _HEADER, HEADER_SIZE, IMAGE_FLAG_SEALED, MAX_BUS_PROFILES, MAX_OUTPUTS,
-                       MAX_PARAMS, MAX_PARAM_VALUES, MAX_PATCH_SITES, MODEL_NAMES, NAME_CHARS_MAX, NXS_MAGIC, NXS_MAJOR,
-                       NXS_MINOR, NXS_MINOR_FIRST, PARAM_UNIT_CHARS_MAX, REBUILD_HINT, SEAL_NONCE_SIZE, UNIT_CHARS_MAX,
-                       VM_HOST_PROGRAM_SIZE, VM_MAX_PROGRAM_SIZE, ExecutionModel, ProbeStrength, admit,
-                       format_refusal, parse_trailer, trailer_bytes, trailer_size)
+from nxs.image import (BODY_CAPS, FIELD_TYPE_NAMES, _HEADER, HEADER_SIZE, IMAGE_FLAG_KEY_CHECK, IMAGE_FLAG_SEALED,
+                       MAX_BUS_PROFILES, MAX_OUTPUTS, MAX_PARAMS, MAX_PARAM_VALUES, MAX_PATCH_SITES, MAX_TRAILER_SIZE,
+                       MODEL_NAMES, NAME_CHARS_MAX, NXS_MAGIC, NXS_MAJOR, NXS_MINOR, NXS_MINOR_FIRST,
+                       PARAM_UNIT_CHARS_MAX, REBUILD_HINT, SEAL_CHECK_SIZE, SEAL_NONCE_SIZE, UNIT_CHARS_MAX,
+                       VM_HOST_PROGRAM_SIZE, VM_MAX_PROGRAM_SIZE, ExecutionModel, ProbeStrength, TrailerRecord, admit,
+                       body_offset, body_record, check_body, format_refusal, parse_trailer, read_body, trailer_bytes,
+                       trailer_size)
 from nxs.image_model import (FIELD_TYPES, CompileError, CompiledDriver, ParamDescriptor, PatchEntry,
                              field_width, resolve_field_offsets)
+
+#: The records a schedule image alone carries, each a subsystem's drawing or a device's built-in block.
+_SCHEDULE_RECORDS = (TrailerRecord.DRAWING, TrailerRecord.BUILT_IN)
+
+
+def _record_refusal(model: int, trailer) -> str:
+    """Why an image of `model` cannot carry the records `trailer`: a DRAWING or a BUILT_IN record on any
+    image but a schedule; empty where it can."""
+    held = {int(t) for t, _payload in trailer}
+    for record in _SCHEDULE_RECORDS:
+        if model != ExecutionModel.SCHEDULE and record in held:
+            name = TrailerRecord._NAMES[record]
+            return (f"a {MODEL_NAMES.get(model, model)} image carries a {name} record, and a {name} record "
+                    f"rides a schedule image alone")
+
+    return ""
+
 
 _ParamKind = NxsDriverImage.ParamKind
 #: A parameter's kind by the name the DSL gives it: `ParamKind` in lower case.
@@ -81,11 +101,15 @@ def dump(compiled: CompiledDriver) -> bytes:
     """Serialize a CompiledDriver into the NXS binary format. Raises CompileError
     when a descriptor cap (`MAX_PARAMS`, `MAX_PARAM_VALUES`, `MAX_PATCH_SITES`,
     `MAX_TRAILER_SIZE`) or the program / image size limit is exceeded. A sealed
-    section passes through as it was read: this tool never encrypts."""
+    section passes through as it was read: this tool never encrypts. A function,
+    a neural or a calibration image carries `compiled.body` after its trailer,
+    and dump alone writes its `BODY` record, where the trailer holds one, else
+    last, and the zero pad before the body."""
     # A schedule runs on the host executor and takes its program budget; a
     # pod's slot holds the rest.
     schedule = compiled.model == ExecutionModel.SCHEDULE
     _check_program(compiled, schedule)
+    trailer = _with_body_record(compiled)
 
     buf = bytearray(_header(compiled))
     buf += _bytecode_section(compiled)
@@ -106,15 +130,43 @@ def dump(compiled: CompiledDriver) -> bytes:
     _write_bus_config(buf, getattr(compiled, 'bus_config', None) or [])
 
     # Descriptor trailer: host-owned records the firmware stores opaquely.
-    buf += trailer_bytes(compiled.trailer, compiled.name)
+    buf += trailer_bytes(trailer, compiled.name)
+    if compiled.model in BODY_CAPS:
+        buf += bytes(body_offset(len(buf)) - len(buf)) + compiled.body
 
     code = len(compiled.bytecode)
-    return admit(bytes(buf), compiled.name, schedule, f" ({code} B bytecode + {len(buf) - code} B header/metadata)")
+    return admit(bytes(buf), compiled.name, compiled.model,
+                 f" ({code} B bytecode + {len(buf) - code} B header/metadata)")
+
+
+def _with_body_record(compiled: CompiledDriver):
+    """The trailer `dump` writes: a body image's with its `BODY` record computed from its body, in the
+    place a record read back holds, else last. CompileError for a body `nxs.image.check_body` refuses,
+    two `BODY` records and a body image's trailer past `MAX_TRAILER_SIZE`."""
+    trailer = list(compiled.trailer)
+    check_body(compiled)
+    if compiled.model not in BODY_CAPS:
+        return trailer
+    name = MODEL_NAMES[compiled.model]
+    record = (TrailerRecord.BODY, body_record(compiled.body))
+    held = [i for i, (rec_type, _payload) in enumerate(trailer) if int(rec_type) == TrailerRecord.BODY]
+    if len(held) > 1:
+        raise CompileError(f"{compiled.name}: a {name} image carries {len(held)} BODY records, and it carries one")
+    if held:
+        trailer[held[0]] = record
+    else:
+        trailer.append(record)
+    size = len(trailer_bytes(trailer, compiled.name))
+    if size > MAX_TRAILER_SIZE:
+        raise CompileError(f"{compiled.name}: a {size} B descriptor trailer, past the {MAX_TRAILER_SIZE} B a {name} "
+                           f"image's trailer takes")
+    return trailer
 
 
 def _check_program(compiled: CompiledDriver, schedule: bool) -> None:
     """Refuse a parameter count past `MAX_PARAMS`, a program past the budget of
-    its model and a model this tool does not know."""
+    its model, a model this tool does not know, and a DRAWING or a BUILT_IN
+    record off a schedule."""
     if len(compiled.params) > MAX_PARAMS:
         raise CompileError(
             f"{compiled.name}: {len(compiled.params)} parameters exceeds the "
@@ -126,6 +178,9 @@ def _check_program(compiled: CompiledDriver, schedule: bool) -> None:
             f"exceeds the {program_cap} B VM program limit")
     if compiled.model not in MODEL_NAMES:
         raise ValueError(f"{compiled.name}: unknown execution model {compiled.model!r}")
+    refusal = _record_refusal(compiled.model, compiled.trailer or ())
+    if refusal:
+        raise CompileError(f"{compiled.name}: {refusal}")
 
 
 def _header(compiled: CompiledDriver) -> bytes:
@@ -141,6 +196,9 @@ def _header(compiled: CompiledDriver) -> bytes:
         raise ValueError(
             f"{compiled.name}: a sealed image carries a "
             f"{SEAL_NONCE_SIZE}-byte nonce, got {len(compiled.seal_nonce)}")
+    if compiled.sealed and compiled.flags & IMAGE_FLAG_KEY_CHECK and len(compiled.seal_check) != SEAL_CHECK_SIZE:
+        raise ValueError(f"{compiled.name}: a sealed image that carries its key's check value carries "
+                         f"{SEAL_CHECK_SIZE} bytes of it, got {len(compiled.seal_check)}")
 
     probe_len = int(compiled.probe_len)
     if not 0 <= probe_len <= len(compiled.bytecode):
@@ -159,10 +217,12 @@ def _header(compiled: CompiledDriver) -> bytes:
 
 
 def _bytecode_section(compiled: CompiledDriver) -> bytes:
-    """The bytecode with its length before it: the nonce precedes the length only when sealed."""
+    """The bytecode with its length before it: the nonce, then the key's check value where the flags carry
+    it, precede the length only when sealed."""
     nonce = compiled.seal_nonce if compiled.sealed else b""
+    check = compiled.seal_check if compiled.sealed and compiled.flags & IMAGE_FLAG_KEY_CHECK else b""
 
-    return nonce + struct.pack("<H", len(compiled.bytecode)) + compiled.bytecode
+    return nonce + check + struct.pack("<H", len(compiled.bytecode)) + compiled.bytecode
 
 
 def _probe_block(compiled: CompiledDriver) -> bytes:
@@ -184,16 +244,24 @@ def model_refusal(model: int) -> str:
 
 
 def load(data: bytes) -> CompiledDriver:
-    """Deserialize an NXS binary image into a CompiledDriver. A sealed
-    bytecode section stays opaque: `bytecode` holds the ciphertext and
-    `sealed` is True. An image cut short anywhere is a ValueError."""
+    """Deserialize an NXS binary image into a CompiledDriver. A sealed bytecode section stays
+    opaque: `bytecode` holds the ciphertext and `sealed` is True. A function, a neural or a calibration
+    image's body is `body`. An image cut short anywhere, a body that breaks a rule of
+    `nxs.image.read_body`, and a DRAWING or a BUILT_IN record off a schedule, is a ValueError."""
     try:
-        return _deserialize(data)
+        compiled, start, end = _deserialize(data)
     except (struct.error, IndexError) as exc:
         raise ValueError(f"image truncated ({exc})") from None
+    refusal = _record_refusal(compiled.model, compiled.trailer)
+    if refusal:
+        raise ValueError(f"image: {refusal}")
+    compiled.body = read_body(data, start, end, compiled.trailer)
+
+    return compiled
 
 
-def _deserialize(data: bytes) -> CompiledDriver:
+def _deserialize(data: bytes):
+    """`(compiled, start, end)`: the image's fields and where its trailer starts and ends."""
     (minor, model, flags, name_len, num_params, num_outputs, probe_len,
      probe_strength) = _read_header(data)
     pos = HEADER_SIZE
@@ -202,7 +270,7 @@ def _deserialize(data: bytes) -> CompiledDriver:
     name = data[pos:pos + name_len].decode('ascii')
     pos += name_len
 
-    seal_nonce, bytecode, pos = _read_bytecode(data, pos, flags, probe_len)
+    seal_nonce, seal_check, bytecode, pos = _read_bytecode(data, pos, flags, probe_len)
 
     # Probe block
     wai_reg = data[pos]; pos += 1
@@ -228,7 +296,8 @@ def _deserialize(data: bytes) -> CompiledDriver:
     # bus_config trailer (count byte always present), then the descriptor
     # trailer.
     bus_config, pos = _read_bus_config(data, pos)
-    trailer, pos = _read_trailer(data, pos)
+    start = pos
+    trailer, end = _read_trailer(data, pos)
 
     cd = CompiledDriver(
         bytecode=bytecode,
@@ -246,6 +315,7 @@ def _deserialize(data: bytes) -> CompiledDriver:
         model=model,
         flags=flags,
         seal_nonce=seal_nonce,
+        seal_check=seal_check,
         required_minor=minor,
         trailer=trailer,
         probe_len=probe_len,
@@ -256,7 +326,7 @@ def _deserialize(data: bytes) -> CompiledDriver:
     cd.who_am_i_values = who_am_i_values
     cd.i2c_addrs = i2c_addrs
     cd.bus_config = bus_config
-    return cd
+    return cd, start, end
 
 
 def _refuse_layout(data: bytes) -> None:
@@ -296,14 +366,19 @@ def _read_header(data: bytes):
 
 
 def _read_bytecode(data: bytes, pos: int, flags: int, probe_len: int):
-    """The bytecode section at `pos`: plain, or the CTR nonce then the
-    ciphertext when sealed. Returns `(seal_nonce, bytecode, new_pos)`."""
-    seal_nonce = b""
+    """The bytecode section at `pos`: plain, or the CTR nonce, the key's check value where the flags carry it,
+    then the ciphertext when sealed. Returns `(seal_nonce, seal_check, bytecode, new_pos)`."""
+    seal_nonce = seal_check = b""
     if flags & IMAGE_FLAG_SEALED:
         seal_nonce = bytes(data[pos:pos + SEAL_NONCE_SIZE])
         pos += SEAL_NONCE_SIZE
         if len(seal_nonce) != SEAL_NONCE_SIZE:
             raise ValueError("sealed image truncated inside its nonce")
+        if flags & IMAGE_FLAG_KEY_CHECK:
+            seal_check = bytes(data[pos:pos + SEAL_CHECK_SIZE])
+            pos += SEAL_CHECK_SIZE
+            if len(seal_check) != SEAL_CHECK_SIZE:
+                raise ValueError("sealed image truncated inside its key's check value")
     bytecode_len = struct.unpack_from("<H", data, pos)[0]
     pos += 2
     bytecode = data[pos:pos + bytecode_len]
@@ -311,7 +386,7 @@ def _read_bytecode(data: bytes, pos: int, flags: int, probe_len: int):
     if probe_len > bytecode_len:
         raise ValueError(
             f"image declares a {probe_len} B probe in a {bytecode_len} B program")
-    return seal_nonce, bytecode, pos
+    return seal_nonce, seal_check, bytecode, pos
 
 
 def _read_trailer(data: bytes, pos: int):

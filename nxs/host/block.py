@@ -60,6 +60,11 @@ HOST_FILES = "host"
 ENCODING = "encoding"
 #: The camera links a connector's stream places carry, by place: an NXS Hub's link names.
 LINKS = "ABCDEFGH"
+#: The member of a package's programs that says its locked capture session holds the record's values
+#: (`HostBlock.holds_record`).
+LOCK_HOLDS_RECORD = "LOCK_HOLDS_RECORD"
+#: The member of a package's programs that says its frame library runs no exposure loop (`HostBlock.runs_loop`).
+NO_EXPOSURE_LOOP = "NO_EXPOSURE_LOOP"
 
 
 class HostBlock(OwnerBlock):
@@ -114,11 +119,13 @@ class HostBlock(OwnerBlock):
 
     def compose(self, solved) -> Plan | None:
         """The connector's plan for the root `solved` reads, its entries the package's programs on the root
-        in the package's order: `setup` before the links, `up` after them. It offers each frames output of the
-        root's connector to its consumers from the package's facts (`frames_offer.offers`)."""
+        in the package's order: `setup` before the links, `up` after them, once for each camera link behind an
+        NXS Hub and then for the port (`roles.up`). It offers each frames output of the root's connector to its
+        consumers from the package's facts (`frames_offer.offers`)."""
         names = dict(enumerate(name for name in self._package.program_names() if name in roles.ON_ROOT))
         entry = {name: (index,) for index, name in names.items()}
-        plan = connector.plan(solved, entry.get("setup", ()), entry.get("up", ()), names)
+        up = entry.get("up", ())
+        plan = connector.plan(solved, entry.get("setup", ()), up, names, per_link=up)
 
         return dataclasses.replace(plan, offers=frames_offer.offers(solved, self._package))
 
@@ -137,7 +144,7 @@ class HostBlock(OwnerBlock):
         """The host's programs for the root `composed`, by program row name, its port read through the
         generation's `view` where the root holds none."""
         solved = HostSolved.of(composed, composed.name, self._package, view)
-        return roles.programs(self._package, solved, self._module, print)
+        return roles.programs(self._package, solved, self._module)
 
     def files(self, view, composed: Composed) -> Laid:
         """What the host lays of the root `composed` read through its `view`: the port's entry, and where the
@@ -159,13 +166,15 @@ class HostBlock(OwnerBlock):
 
     @property
     def install(self) -> Optional[Program]:
-        """The host's `install` program (`roles.install`) where its package lists the role and claims this
-        machine, None where not: its lines go to the run's `log`, its system package from the run's option
-        `source`. A host package of another machine, installed beside this one's, lays nothing here."""
+        """The host's `install` program where its package lists the role and claims this machine, None where
+        not: `roles.install_program`, which `nxs host run install` runs too. Its lines go to the run's `log`,
+        its system package from the run's option `source`. A host package of another machine, installed beside
+        this one's, lays nothing here."""
         if roles.INSTALL not in self._package.program_names() or not self._package.claims():
             return None
+        body = roles.install_program(self._package)
 
-        return lambda run: roles.install(run, self._package, run.log, run.options.get(owner.SOURCE))
+        return lambda run: body(run, self._package, run.log, run.options.get(owner.SOURCE))
 
     def loads_generation(self) -> bool:
         """A host loads each root's images, its variants among them, from the generation."""
@@ -185,6 +194,28 @@ class HostBlock(OwnerBlock):
 
         return super().hold(composed)
 
+    def holds_record(self) -> bool:
+        """Whether the host's capture session, its loop locked, holds the exposure window and the gain its link's
+        capture record states, 0 dB where it states none: the package's programs state `LOCK_HOLDS_RECORD`. A
+        hold of the loop then writes the values in effect into the record."""
+        return bool(getattr(self._module, LOCK_HOLDS_RECORD, False))
+
+    def runs_loop(self) -> bool:
+        """Whether the host's frame library runs an image processor's exposure loop on the links its records
+        leave free: True unless the package's programs state `NO_EXPOSURE_LOOP`."""
+        return not getattr(self._module, NO_EXPOSURE_LOOP, False)
+
+    def write_again(self, composed: Composed, link: str, live: Optional[Composed] = None) -> Optional[Path]:
+        """The capture record of the link `link` of the root `composed`'s port written again with what a set
+        holds now (`record.again`), from the image the port runs: `live`, the root of the image a set brought
+        the port up on (`Holder.live`), else the root as the current generation holds it. Its path, None where
+        no record stands."""
+        from nxs.host import record
+
+        solved = HostSolved.of(live, live.name, self._package) if live is not None else self._now(composed)
+
+        return record.again(self._package, solved, link)
+
     def fresh(self) -> Found:
         """The host as a first declaration writes it: the node `host` of the host's type."""
         return Found(HOST_NODE, self._package.name)
@@ -194,7 +225,7 @@ class HostBlock(OwnerBlock):
         for each file the loader wants that the running boot did not take (`boot.took`), one the installed
         file differs from naming the command that installs it (`_installs`). The files wanted are those of
         the root as the current generation holds it (`_generation`), so the check reads what compose wrote and
-        no device. None with no loader."""
+        no device. None with no loader, and for a port that boots no file (`roles.boot_change`)."""
         from nxs.finding import Finding
 
         if self._package.loader() is None:
@@ -202,6 +233,8 @@ class HostBlock(OwnerBlock):
         composed, view = self._generation(composed, view)
         solved = HostSolved.of(composed, composed.name, self._package, view)
         change = roles.boot_change(self._package, solved)
+        if change is None:
+            return ()
         where = f"nodes.{_owner(composed)}.parameters.{solved.port}{settled.LANES_ROW}"
 
         return tuple(Finding(where, _lacked(path, change), _installs(path, change)) for path in change.wanted
@@ -233,9 +266,9 @@ class HostBlock(OwnerBlock):
     def page(self) -> tuple[list[tuple[str, str]], dict]:
         """The host page `nxs describe host` prints of this machine, its rows and its document
         (`nxs.host.page`), the boot entry as the package's loader reads it."""
-        loader = self._package.loader()
+        loader, nodes = self._package.loader(), host_page.nodes_of(self._package)
 
-        return host_page.rows(self._package, (), loader), host_page.document(self._package, (), loader)
+        return host_page.rows(self._package, nodes, loader), host_page.document(self._package, nodes, loader)
 
     def _output_rows(self, described: Description, output: str, encodings: Sequence[str]) -> tuple[Parameter, ...]:
         """The rows of the frames output `output`: its encodings, then its capture node where the package's
@@ -245,6 +278,12 @@ class HostBlock(OwnerBlock):
 
         return (named_row(f"{prefix}{ENCODING}", encodings), *node)
 
+
+    def _now(self, composed) -> HostSolved:
+        """The port of the root `composed` as the current generation holds it (`_generation`)."""
+        current, view = self._generation(composed, None)
+
+        return HostSolved.of(current, current.name, self._package, view)
 
     def _generation(self, composed, view) -> tuple:
         """The root `composed` as the current generation holds it, with that generation's view of the host, where

@@ -30,16 +30,20 @@ Stage = Tuple[int, int]
 def encode_stages(staging: Sequence[Stage], params_max: int, what: str = "block") -> bytes:
     """The staging rows of one block, in order, each parameter below
     `params_max`, the entries of the block's parameter list."""
+    _check_staging(staging, params_max, what)
+    return b"".join(_STAGE.pack(int(index), _u(value, 32, f"{what} staged value")) for index, value in staging)
+
+
+def _check_staging(staging: Sequence[Stage], params_max: int, what: str) -> None:
+    """Refuse more staged parameters than the block's list holds, or one past it, on write and in the graph
+    records' reader (`nxs.records.graph`), as the kernel's parse does."""
     if len(staging) > params_max:
         raise RecordError(f"{what}: {len(staging)} staged parameters, its list holds "
                           f"{params_max} at most")
-    out = bytearray()
-    for index, value in staging:
+    for index, _value in staging:
         if not 0 <= int(index) < params_max:
             raise RecordError(f"{what}: staged parameter {index} past the {params_max} its list "
                               f"holds")
-        out += _STAGE.pack(int(index), _u(value, 32, f"{what} staged value"))
-    return bytes(out)
 
 
 def decode_stages(payload: bytes, pos: int, count: int) -> Tuple[Stage, ...]:

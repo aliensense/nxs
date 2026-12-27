@@ -13,7 +13,7 @@ log = logging.getLogger("nxs.suite")
 
 
 class SuiteState:
-    """The state file: `{pods: {name: {serial, fw_version, build, panel_hash, applied_at}}}`,
+    """The state file: `{pods: {name: {serial, fw_version, build, panel_hash, click_crc, applied_at}}}`,
     `build` the build identity the pods step last proved the pod runs."""
 
     def __init__(self, path: str, pods: dict = None):
@@ -27,7 +27,7 @@ class SuiteState:
 
         try:
             with open(path, encoding="utf-8") as f:
-                raw = store.load_store_yaml(f) or {}
+                raw = store.load_yaml(f) or {}
         except FileNotFoundError:
             raw = {}  # normal first run
         except (OSError, yaml.YAMLError, UnicodeDecodeError) as e:

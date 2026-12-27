@@ -4,6 +4,7 @@ commands."""
 import os
 import re
 import sys
+from typing import Sequence
 
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
@@ -66,13 +67,21 @@ def refusal(fact: str, *alternatives: str) -> None:
     alternative (a runnable command or a lawful value). Under `--json` it
     is the `refusal` surface."""
     if _json:
+        print(refusal_text_of(fact, alternatives, True))
+        return
+    err(refusal_text_of(fact, alternatives, False))
+
+
+def refusal_text_of(fact: str, alternatives: Sequence[str], as_json: bool) -> str:
+    """The text of a refusal: the fact, then one `  - ` line per alternative, or where `as_json` the
+    `refusal` surface. nxsd says it to its client as `refusal` prints it in the tool."""
+    if as_json:
         import json
         from nxs.version import RELEASE
 
-        print(json.dumps({"nxs": RELEASE, "refused": {"fact": fact, "alternatives": list(alternatives)}},
-                         indent=2))
-        return
-    err("\n".join([fact, *(f"  - {alt}" for alt in alternatives)]))
+        return json.dumps({"nxs": RELEASE, "refused": {"fact": fact, "alternatives": list(alternatives)}}, indent=2)
+
+    return "\n".join([fact, *(f"  - {alt}" for alt in alternatives)])
 
 
 def refusal_line(fact: str, step: str) -> None:

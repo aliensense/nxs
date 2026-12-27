@@ -8,6 +8,8 @@
 
 #include <algorithm>
 
+#include <redbrain/nxs/PortStart.h>
+
 namespace nxs_ros2 {
 
 LibnxsFrames::~LibnxsFrames() {
@@ -51,12 +53,50 @@ bool LibnxsFrames::open(const std::string &library, const std::string &data_dir,
         at = end + 1;
     }
     _opened_ns = nxs::cam::boot_clock_ns();
+    _link = std::string(record.port) + "/" + record.link;
+    snprintf(_port, sizeof(_port), "%s", record.port);
+    snprintf(_link_name, sizeof(_link_name), "%s", record.link);
+    _format = format;
+    if (access(path, F_OK) == 0) {
+        snprintf(_path, sizeof(_path), "%s", path);
+    }
 
     return true;
 }
 
+void LibnxsFrames::on_rejoin(std::function<void()> closing) {
+    _closing = std::move(closing);
+}
+
 int LibnxsFrames::next(const uint64_t timeout_ns, nxs_frame &out) {
+    // The wait spans a rejoin, so the loop counts no silence for it.
+    if (_path[0] != '\0' && nxs::cam::rejoin_asked(_port, _link_name)) {
+        if (const int rc = rejoin(); rc != 0) {
+            return rc;
+        }
+    }
+
     return nxs_frames_next(_session, timeout_ns, &out);
+}
+
+int LibnxsFrames::rejoin() {
+    say(_link + ": the port's start asks the link to rejoin: the session opens again");
+    if (_closing) {
+        _closing();
+    }
+    nxs_frames_close(_session);
+    int err = 0;
+    char said[2 * nxs::cam::REFUSAL_LEN]{};
+    _session = nxs_frames_open_link(_path, _format, &err, said, sizeof(said));
+    if (_session == nullptr) {
+        const std::string lines(said);
+        say(_link + ": the session did not open again ("
+            + (lines.empty() ? std::string(strerror(err)) : lines.substr(0, lines.find('\n'))) + ")");
+        return -EPIPE;
+    }
+    _opened_ns = nxs::cam::boot_clock_ns();
+
+    return 0;
 }
 
 int LibnxsFrames::copy(const nxs_frame &frame, const std::span<uint8_t> dst) {

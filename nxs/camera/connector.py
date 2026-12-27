@@ -14,7 +14,7 @@ head. The owner's runner reads its staged values by index, in the order
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence, Tuple
+from typing import Mapping, Sequence, Tuple, Union
 
 from nxs._generated_constants import NxsDriverImage, NxsMap
 from nxs.camera import settled, slots
@@ -32,10 +32,11 @@ NO_STREAM = 0xFF
 LANE_COUNTS = (1, 2, 4)
 #: The owner's schedules on a lone head beside its bring-up, each the slots its link's blocks fill:
 #: the program's name, its event, the slots in order and whether a step's failure lets the order go
-#: on. The gain's runs at the bring-up. A retime settles the head's rows at their defaults, so the
-#: timing ends on the GAIN slot, which commits the declared gain and then the declared exposure.
-#: The GAIN slot, and the gain's program with it, stand only where a gain is declared.
-LONE_PROGRAMS = (("gain", Event.INITIALIZATION, (slots.GAIN,), False),
+#: on. A retime settles the head's rows at their defaults, so the timing ends on the GAIN slot,
+#: which commits the declared gain and then the declared exposure, as the bring-up's own order does
+#: before the owner's steps after the links (`_ordered`). The GAIN slot, and the gain's program with
+#: it, stand only where a gain is declared.
+LONE_PROGRAMS = (("gain", Event.FORCED, (slots.GAIN,), False),
                  ("park", Event.PARK, (slots.HEAD_PARKED,), True),
                  ("gate-on", Event.FORCED, (slots.STREAM_ON,), False),
                  ("gate-off", Event.FORCED, (slots.STREAM_OFF,), False),
@@ -45,7 +46,7 @@ LONE_PROGRAMS = (("gain", Event.INITIALIZATION, (slots.GAIN,), False),
 _TAIL = (settled.TIMED_LINE_NS, settled.TIMED_FRAME_NS, settled.TIMED_VC)
 
 
-def plan(solved: Solved, before, after, names) -> Plan:
+def plan(solved: Solved, before, after, names, per_link=()) -> Plan:
     """The owner's plan at its connector in the root `solved` reads, with its programs `before` and
     `after` the links and its entry names `names`.
 
@@ -53,12 +54,14 @@ def plan(solved: Solved, before, after, names) -> Plan:
     and `names` names each entry. The plan stages the connector's stream places, its connection
     and its timed stream (`staging`). A lone head and a described port hold the connector as their
     resource, named by the root's port. The bring-up runs `before`, the slot `up` on the connector and `after`, and each
-    entry a step runs is a program of its own by its name."""
+    entry a step runs is a program of its own by its name. Each entry of `per_link` also runs once for each camera
+    link of a port with an NXS Hub, for that link's resource, before `after` (`_linked`): the kernel skips the
+    step of a link that is down, so the owner learns which links came up."""
     connector = next(p.name for p in connector_ports(solved.through) if p.type == NxsMap.PortType.CSI)
     found = solved.attributes.get(connector, {})
     lone = any(name in found for name in settled.LINK_FACTS)
     alone = lone or int(solved.facts.get(settled.OWNED, 1)) == 0
-    ordered = _ordered(solved, connector, found, tuple(before), tuple(after), lone)
+    ordered = _ordered(solved, connector, found, tuple(before), tuple(after), lone, _linked(solved, per_link))
     entries = _entries(ordered, names)
     holds = lone or _described(solved)
     held = (Resource(connector, named=solved.through),) if holds else ()
@@ -118,15 +121,19 @@ def describe_connector(name: str, lanes: int, vcs: int):
 
 
 def _ordered(solved: Solved, connector: str, found: Mapping[str, int], before: Tuple[int, ...],
-             after: Tuple[int, ...], lone: bool) -> Tuple[Program, ...]:
+             after: Tuple[int, ...], lone: bool, linked: Tuple[Step, ...]) -> Tuple[Program, ...]:
     """The owner's programs with an order. None where the image touches no head, or a lone
     connector carries no camera. Where another node masters the NXS Hub's bus the bring-up runs the
-    owner's own steps alone, those after the links whether or not a camera rides the port."""
+    owner's own steps alone, those after the links whether or not a camera rides the port, each
+    link's steps `linked` before them. A lone head's declared gain is written before them all, since
+    the owner counts the head's frames there, as an NXS Hub's part of the bring-up writes its heads'."""
     cameras = _carries_camera(found)
     if _unstaged(solved, lone, cameras):
         return ()
     passive = int(solved.facts.get(settled.OWNED, 1)) == 0
-    up = _up(connector, before, after if cameras or passive else (), passive, lone)
+    gained = lone and not passive and settled.GAIN_MDB in found
+    gain = (Slot(slots.GAIN, connector),) if gained else ()
+    up = _up(connector, before, (*gain, *linked, *_steps(after)) if cameras or passive else (), passive, lone)
     return up + (_lone(connector, found) if lone and not passive else ())
 
 
@@ -141,13 +148,13 @@ def _unstaged(solved: Solved, lone: bool, cameras: bool) -> bool:
     return int(solved.facts.get(settled.STAGED, 1)) == 0 or (lone and not cameras)
 
 
-def _up(connector: str, before: Tuple[int, ...], after: Tuple[int, ...], passive: bool,
+def _up(connector: str, before: Tuple[int, ...], after: Tuple[Union[Step, Slot], ...], passive: bool,
         lone: bool) -> Tuple[Program, ...]:
     """The owner's bring-up: its steps `before`, the slot `up` on the connector unless the owner is
-    passive, then its steps `after`; none where that leaves no step. It touches the port unless the
+    passive, then the steps `after`; none where that leaves no step. It touches the port unless the
     head is lone or the owner passive."""
     middle = () if passive else (Slot(slots.UP, connector),)
-    order = (*_steps(before), *middle, *_steps(after))
+    order = (*_steps(before), *middle, *after)
     touches = 0 if lone or passive else NxsMap.PROGRAM_TOUCH_PORT
     return (Program("up", Event.INITIALIZATION, order=order, touches=touches),) if order else ()
 
@@ -155,6 +162,21 @@ def _up(connector: str, before: Tuple[int, ...], after: Tuple[int, ...], passive
 def _steps(entries: Sequence[int]) -> Tuple[Step, ...]:
     """One step of the owner's runner for each of `entries`, in order."""
     return tuple(Step(int(entry)) for entry in entries)
+
+
+def _linked(solved: Solved, entries: Sequence[int]) -> Tuple[Step, ...]:
+    """One step of each of `entries` for each camera link of the root's port, in link order, acting for the
+    resource the NXS Hub holds at the link (`frames_offer.held`). None on a port with no NXS Hub, and for a
+    root a test plans by hand, which names no link."""
+    from nxs.camera.frames_offer import cameras, held
+    from nxs.camera.port import PortView
+
+    view = planned_in(solved) if entries else None
+    port = PortView.of(view) if view is not None else None
+    if port is None or port.nxs_hub is None:
+        return ()
+
+    return tuple(Step(int(entry), resource=held(view, port, link)) for link in cameras(port) for entry in entries)
 
 
 def _lone(connector: str, found: Mapping[str, int]) -> Tuple[Program, ...]:

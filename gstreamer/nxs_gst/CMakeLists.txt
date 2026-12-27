@@ -52,7 +52,7 @@ include(${NXS_FRAMES_PORT_DIR}/frames_port.cmake)
 
 # GStreamer finds a plugin by its file's name: libgstnxs registers the plugin `nxs`.
 add_library(gstnxs MODULE src/nxssrc.cpp src/LinkSource.cpp src/EventsTaker.cpp src/FrameMaps.cpp
-            src/SessionShare.cpp src/CarriedMemory.cpp src/FrameOrigin.cpp)
+            src/SessionShare.cpp src/CarriedMemory.cpp src/FrameOrigin.cpp src/LinkClaim.cpp)
 target_include_directories(gstnxs PRIVATE "${NXS_INCLUDE_DIR}" "${NXS_PRIVATE_INCLUDE_DIR}")
 target_compile_definitions(gstnxs PRIVATE NXSSRC_VERSION="${NXSSRC_VERSION}")
 target_link_libraries(gstnxs PRIVATE nxs PkgConfig::GST)
@@ -90,7 +90,7 @@ install(TARGETS nxs-encoder RUNTIME DESTINATION "${NXS_ENCODER_DIR}")
 if(TARGET testframes)
     add_executable(test_nxssrc test/test_nxssrc.cpp)
     target_include_directories(test_nxssrc PRIVATE "${NXS_INCLUDE_DIR}" "${NXS_PRIVATE_INCLUDE_DIR}")
-    target_link_libraries(test_nxssrc PRIVATE nxs PkgConfig::GST)
+    target_link_libraries(test_nxssrc PRIVATE nxs PkgConfig::GST ${CMAKE_DL_LIBS})
     # Its checks are asserts, which a release build would compile out.
     target_compile_options(test_nxssrc PRIVATE -UNDEBUG)
     target_compile_definitions(test_nxssrc PRIVATE NXS_TESTFRAMES_PATH="$<TARGET_FILE:testframes>")

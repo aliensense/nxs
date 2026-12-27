@@ -6,31 +6,32 @@
 #include <frames_port/OwnerSocket.h>
 #include <frames_port/SlotPool.h>
 
+#include "nxs_ros2/LibnxsFrames.h"
 #include "nxs_ros2/PortAdapters.h"
 
 namespace nxs_ros2 {
 
 /**
- * @brief   The frames port of an owner main, the camera node or
- *          `nxs-camera-owner`: what its frame loop runs over.
+ * @brief   The camera node's frames port: what its frame loop runs over.
  *
  * @details Where the starter handed down a listener, the loop runs over
  *          the port's `PortSource` and `PortSink` and the port thread
  *          serves the link's consumers. Where it handed none, the loop runs
- *          over the session and the main's sink as they are, and nothing
+ *          over the session and the node's sink as they are, and nothing
  *          else starts. The port's depth is the record's `frames_depth`
  *          line, which `set_depth` wrote from `--depth`, 0 where the record
- *          states none.
+ *          states none. A rejoin's close of the session first has the
+ *          port forget the closed session's buffers (`FramesPort::forget_session`).
  */
 class OwnerPort {
 public:
     /**
      * @brief   An owner's port, not started.
      * @param   frames  The link's session.
-     * @param   sink    The main's sink: the topics, or the plain owner's lines.
+     * @param   sink    The node's sink, its topics.
      * @param   say     Says one line, from the loop's thread and from the port's.
      */
-    OwnerPort(FrameSourceI &frames, CameraSinkI &sink, std::function<void(const std::string &)> say)
+    OwnerPort(LibnxsFrames &frames, CameraSinkI &sink, std::function<void(const std::string &)> say)
         : _frames(frames)
           , _sink(sink)
           , _say(std::move(say)) {
@@ -38,6 +39,7 @@ public:
 
     ~OwnerPort() {
         stop();
+        _frames.on_rejoin({});
     }
 
     OwnerPort(const OwnerPort &) = delete;
@@ -66,6 +68,7 @@ public:
                       *_wire, _pool);
         _source.emplace(_frames, *_port);
         _served_sink.emplace(_sink, *_port, _frames);
+        _frames.on_rejoin([this] { _port->forget_session(); });
         const int rc = _wire->start(*_port);
         if (rc != 0) {
             _say(std::string(record.port) + "/" + record.link + ": the link's frames port did not start ("
@@ -87,13 +90,13 @@ public:
         return _source ? static_cast<FrameSourceI &>(*_source) : _frames;
     }
 
-    /// The sink the loop runs over: the port's while it serves, else the main's.
+    /// The sink the loop runs over: the port's while it serves, else the node's.
     [[nodiscard]] CameraSinkI &sink() {
         return _served_sink ? static_cast<CameraSinkI &>(*_served_sink) : _sink;
     }
 
 private:
-    FrameSourceI &_frames;
+    LibnxsFrames &_frames;
     CameraSinkI &_sink;
     std::function<void(const std::string &)> _say;
     std::string _path;

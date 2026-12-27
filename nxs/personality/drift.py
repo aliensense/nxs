@@ -1,6 +1,8 @@
 """Drift detection: compare a pod's live state against its declaration entry.
 `apply` consumes the result to repair (declaration wins), `freeze` to adopt
 (device wins), `describe` to display."""
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -8,6 +10,7 @@ from nxs._generated_constants import NxsMap, RunnerStates
 from nxs.personality.declared_firmware import runs_build
 from nxs.suite.schema import PodSpec
 from nxs.version import device_proves_patch, device_runs, parse_version
+from nxs.personality.served_name import running_entry
 from nxs.personality.state import SuiteState
 from nxs.suite.views import declared_values, live_values, rows_drift
 
@@ -17,6 +20,8 @@ class PodDrift:
     personality: bool = False
     shape: bool = False
     params: Dict[str, Tuple[object, object]] = field(default_factory=dict)
+    #: The index each of the pod's parameters was read at, by name.
+    indices: Dict[str, int] = field(default_factory=dict)
     #: The pod's own rows whose served value differs from the declared one,
     #: by name: (declared, live).
     rows: Dict[str, Tuple[object, object]] = field(default_factory=dict)
@@ -25,6 +30,10 @@ class PodDrift:
     #: no personality drift, and compose names the Click's absence. Its
     #: parameters are compared as any stored panel's are.
     click_absent: bool = False
+
+    def deploys(self) -> bool:
+        """Whether a compose puts the declared panel into the store again, over the image it holds."""
+        return self.personality or self.shape
 
     def any(self) -> bool:
         return self.personality or self.shape or bool(self.params) or bool(self.rows) or self.fw
@@ -149,18 +158,31 @@ def _settled(transport) -> Tuple[bool, bool]:
     return runner == state.MEASURING, runner == state.PROBE_FAILED and verdict == NxsMap.ProbeVerdict.SILENT
 
 
+def panel_hash(panel: list) -> str:
+    """Digest of the panel as deployed: each sensor's personality, its config
+    and the image this tool compiled for it. A tool that compiles the same
+    intent into another image redeploys it."""
+    payload = [{"personality": spec.personality, "config": spec.config,
+                "image": hashlib.sha256(compiled.bytecode).hexdigest()}
+               for spec, compiled in panel]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def _stored_as_declared(pod: PodSpec, panel: list, transport, state: SuiteState, expected_hash: str) -> bool:
     """Whether the store holds the declared panel: the CLICK socket holds
     its one personality, and the panel digest the last deploy recorded."""
     return len(click_sockets(transport)) == len(panel) and state.pod(pod.name).get("panel_hash") == expected_hash
 
 
-def _personality_drift(pod: PodSpec, panel: list, active: Optional[str], transport, state: SuiteState,
-                       expected_hash: str) -> Tuple[bool, bool]:
-    """`(drift, click_absent)` of the personality of the compiled `panel`,
-    `active` the personality the pod runs. Drift is a click personality run
-    or stored where the panel is empty, one the panel does not name, or one
-    that does not measure on the settle bound: one whose probe failed on a
+def _personality_drift(pod: PodSpec, panel: list, transport, state: SuiteState,
+                       expected_hash: str) -> Tuple[bool, bool, object]:
+    """`(drift, click_absent, compiled)` of the personality of the compiled
+    `panel`, `compiled` the one of it the pod runs. The name is read once the
+    runner settled: a runner that just started has not reported its socket.
+    Drift is a click personality run or stored where the panel is empty, one
+    the panel does not name, or one that does not measure on the settle
+    bound: one whose probe failed on a
     part that answered waits in PROBE_FAILED, a stopped one in LOADING, and
     the deploy's own verdict names why it does not come up. A Click nothing
     answers over the declared panel, stored and active, is `click_absent`
@@ -169,15 +191,28 @@ def _personality_drift(pod: PodSpec, panel: list, active: Optional[str], transpo
     if not panel:
         # A socket no click feeds is empty: a click personality running or
         # stored is personality drift.
-        return bool(active or click_sockets(transport)), False
-    if active not in [compiled.name for _, compiled in panel]:
-        return True, False
+        return bool(transport.read_personality_name() or click_sockets(transport)), False, None
     measures, silent = _settled(transport)
+    runs = running_entry(transport, panel)
+    if runs is None:
+        return True, False, None
     if silent:
         absent = _stored_as_declared(pod, panel, transport, state, expected_hash)
-        return not absent, absent
+        return not absent, absent, runs[1]
 
-    return not measures, False
+    return not measures, False, runs[1]
+
+
+def panel_drift(pod: PodSpec, panel: list, transport, state: SuiteState,
+                expected_hash: str) -> Tuple[PodDrift, object]:
+    """What decides whether a compose deploys `panel` (`PodDrift.deploys`), with the personality of it the pod runs."""
+    drift = PodDrift()
+    drift.personality, drift.click_absent, compiled = _personality_drift(pod, panel, transport, state, expected_hash)
+    # A Click nothing answers leaves its declared panel stored, and a parameter tuned by hand still drifts.
+    if panel and not (drift.personality or drift.click_absent):
+        drift.shape = not _stored_as_declared(pod, panel, transport, state, expected_hash)
+
+    return drift, compiled
 
 
 def detect_pod_drift(pod: PodSpec, panel: list, transport,
@@ -188,20 +223,16 @@ def detect_pod_drift(pod: PodSpec, panel: list, transport,
     `expected_hash` the declaration's panel digest. `pin` and `image` are
     the firmware the switch converges the pod to, as `firmware_drift` takes
     them."""
-    drift = PodDrift(fw=firmware_drift(pod, state, transport, pin, image),
-                      rows=rows_drift(pod, transport) or {})
-    active = transport.read_personality_name()
-    drift.personality, drift.click_absent = _personality_drift(pod, panel, active, transport, state, expected_hash)
-    if drift.personality or not panel:
-        return drift
-    # A Click nothing answers leaves its declared panel stored, and a parameter tuned by hand still drifts.
-    if not drift.click_absent and not _stored_as_declared(pod, panel, transport, state, expected_hash):
-        drift.shape = True
+    fw, rows = firmware_drift(pod, state, transport, pin, image), rows_drift(pod, transport) or {}
+    drift, compiled = panel_drift(pod, panel, transport, state, expected_hash)
+    drift.fw, drift.rows = fw, rows
+    if drift.deploys() or not panel:
         return drift
 
-    compiled = next(c for _, c in panel if c.name == active)
     desired = declared_values(compiled)
-    live = live_values(transport.read_capabilities(), compiled)
+    served = transport.read_capabilities()
+    live = live_values(served, compiled)
+    drift.indices = {param["name"]: param["idx"] for param in served if "idx" in param}
     drift.params = {name: (desired[name], live[name])
                     for name in desired.keys() & live.keys()
                     if desired[name] != live[name]}

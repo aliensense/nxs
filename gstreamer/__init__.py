@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional
 
 from nxs.description import Description
+from nxs.host.page import Node
 from nxs.owner import Run, node_install
 from nxs.records.identity import IdentityHead
 
@@ -27,6 +28,12 @@ class GstreamerBlock:
     def options(self, _view) -> Dict[str, object]:
         """The rows a declaration may set on the node: none."""
         return {}
+
+    def on_host(self) -> Optional[Node]:
+        """The node's row of the host page: whether `nxssrc` is installed, and the GStreamer it is built for."""
+        state = install.state()
+
+        return None if state is None else Node(install.NAME, install.page_line(state), state)
 
     def install(self, _run: Run) -> int:
         return node_install(install.install)

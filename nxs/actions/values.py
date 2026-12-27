@@ -1,46 +1,46 @@
 # Copyright (c) 2026 Aliensense.
 # SPDX-License-Identifier: Apache-2.0
 
-"""`nxs <node> set k=v ...` as an action over a session's holder. Where
-the node's block states a `set` program in its root's image, each value is
-read as the row's own value, or in the unit written after it (`_in_unit`),
-held where the block holds it (`within`, a range row's bound), judged by a
-dry compose of the root with the held values in place, whose refusal is
-said in the block's words (`refused`) or the kernel's line (`_judged`),
-refused where a loop on the node's link writes the row (`owned`, the loop
-read from the claim of the row that holds the link's session), then set through the holder row by row, each said with the value in
-effect in the block's words of that row's commit (`said`) beside the value
-asked (`_set`). A row from which the node's block derives staged values
-(`imaged`, the NXS Hub's frame sync) is set by a new image: under nxsd the
-root composed again with the value is brought up on that image, which
-holds until the next compose (`_set_imaged`). A row the generation's
-variants move (a camera's `mode`) brings the root up on the image the
-generation holds of the value (`_set_followed`). A node whose
-block states none takes the tool's own set where it reaches an NXS Pod:
-the pod's personality parameters and its device's over its client. No
-value is written to the declaration: a value kept is the declaration's,
-edited, then `nxs compose`."""
+"""`nxs <node> set k=v ...` as an action over a session's holder. Where the node's block states a `set` program in
+its root's image, each value is read as the row's own value, or in the unit written after it (`_in_unit`), held
+where the block holds it (`within`, a range row's bound), judged by a dry compose of the root with the held values
+in place, whose refusal is said in the block's words (`refused`) or the kernel's line (`_judged`). The root is
+judged as it runs: the live image a set by a new image or a variant a set chose handed the holder (`Holder.live`),
+else the generation's declaration. A row a loop, the frame sync or a declaration owns on the node's link is refused
+(`owned`, the loop read from the claim of the row that holds the link's session). Each value is then set through the
+holder row by row, each said with the value in effect in the block's words of that row's commit (`said`) beside the
+value asked (`_set`). A row from which the node's block derives staged values (`imaged`, the NXS Hub's frame sync)
+is set by a new image: under nxsd the root composed again with the value is brought up on that image, which holds
+until the next compose (`_set_imaged`). A word the node's block sets beside its rows (`beside`) is set by the block
+(`set_beside`), and a row set that took is handed to the block where it keeps the value beyond the commit (`taken`).
+A row the generation's variants move (a camera's `mode`) brings the root up on the image the generation holds of the
+value, or where a set by a new image runs, on that image with the value laid over it (`_set_followed`). The followed
+values a set brought up last until the next activation, which the store's record of the activation keeps
+(`generations.record_activation`). A node whose block states none takes the tool's own set where it reaches an NXS
+Pod: the pod's personality parameters and its device's over its client. No value is written to the declaration: a
+value kept is the declaration's, edited, then `nxs compose`."""
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
+import itertools
 import math
 import re
 import zlib
 from decimal import Decimal
-from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from nxs import blocks, consumers, generations, holder, roots, store, term
+from nxs import blocks, consumers, generations, holder_roots, roots, store, term
 from nxs._generated_constants import NxsMap
 from nxs.actions import programs
 from nxs.actions.address import Address, NoAddress, boxed, resolve, spoken
-from nxs.actions.roots import DONE, FAILED, REBOOT, REFUSED, elsewhere
+from nxs.actions.roots import (DONE, FAILED, PRINTED, REBOOT, REFUSED, claimed, elsewhere, own_claim, say_ended,
+                               worst)
 from nxs.actions.session import Session
 from nxs.description import DescriptionError, parse, present
 from nxs.finding import Finding
-from nxs.image_program import load
 from nxs.records import graph as rg
 from nxs.roots import resources
 from nxs.suite import schema
@@ -64,11 +64,71 @@ def set_values(session: Session, args: argparse.Namespace) -> int:
     rig, found = _set_by(token, [key for key, _value in given])
     if found is None:
         return _unsettable(session, token, given, args, rig)
+    status = DONE
+    for beside, run in _runs(rig, found.node, given):
+        status = _set_beside(session, rig, found, run) if beside else _set_rows(session, rig, found, run)
+        if status != DONE:
+            break
+
+    return status
+
+
+def _runs(rig: schema.Rig, node: str, given: Sequence[Tuple[str, str]]) -> List[Tuple[bool, List[Tuple[str, str]]]]:
+    """`given` cut into runs in its order, each of words the node's block sets beside its rows (`beside`) or of
+    its rows: whether the run is beside them, and its pairs."""
+    words = tuple(getattr(blocks.find(rig.graph.nodes[node].type), "beside", tuple)())
+
+    return [(beside, list(run)) for beside, run in itertools.groupby(given, key=lambda pair: pair[0] in words)]
+
+
+def _set_rows(session: Session, rig: schema.Rig, found: Address, given: Sequence[Tuple[str, str]]) -> int:
+    """The rows of `given` of the node `found` names, read in their units (`_in_unit`) and set (`_set_found`)."""
     asked = _in_unit(rig, found.node, given, session.say)
     if asked is None:
         return REFUSED
 
     return _set_found(session, rig, found, asked)
+
+
+def _set_beside(session: Session, rig: schema.Rig, found: Address, given: Sequence[Tuple[str, str]]) -> int:
+    """Each word of `given` that the block of the node `found` names sets beside its rows, set by the block
+    (`set_beside`, handed a `blocks.Beside`) and its line said: REFUSED with the block's refusal said, and where
+    the root runs elsewhere."""
+    block = blocks.find(rig.graph.nodes[found.node].type)
+    if (refused := elsewhere(found.root, session.holder.read().get(found.root))) is not None:
+        session.say(refused)
+        return REFUSED
+    live = session.holder.live(found.root)
+    composed = live if live is not None else _dry(rig.graph, found, {})
+    resource = _riding(composed, found.node)
+    where = f"{composed.name}/{spoken(composed, resource)}" if resource is not None else composed.name
+    loop = _loop(composed, resource) if resource is not None else None
+    cells = functools.partial(_cells, session, found)
+    for word, value in given:
+        try:
+            session.say(block.set_beside(blocks.Beside(found.node, word, value, composed, live, where, loop, cells)))
+        except blocks.Refused as refused:
+            return _refusal(session, block, found, refused)
+
+    return DONE
+
+
+def _cells(session: Session, found: Address, rows: Sequence[str], array: int) -> Optional[Dict[str, int]]:
+    """The word of the cell array `array` (0 LIVE) of each row of `rows` of the node `found` names, read from the
+    open root one row at a time (`Owner.cells`), by row name. None where a read does not end 0 or the holder
+    holds no such root."""
+    words: Dict[str, int] = {}
+    try:
+        held = session.holder.root_owner(found.root)
+        for row in rows:
+            ended = held.cells(found.node, row, 1, array)
+            if ended.rc != 0 or not ended.values:
+                return None
+            words[row] = int(ended.values[0])
+    except LookupError:
+        return None
+
+    return words
 
 
 def _unsettable(session: Session, token: Optional[str], given: Sequence[Tuple[str, str]], args: argparse.Namespace,
@@ -91,7 +151,7 @@ def _set_found(session: Session, rig: schema.Rig, found: Address, asked: Mapping
         return _set_followed(session, rig, generation, found, asked, followed)
     imaged = getattr(blocks.find(rig.graph.nodes[found.node].type), "imaged", tuple)()
     if any(key in imaged for key in asked) or not _states_set(generation, found):
-        return _set_imaged(session, rig, found, asked, imaged)
+        return _set_imaged(session, rig, generation, found, asked, imaged)
 
     return _commit(session, rig, found, asked)
 
@@ -170,7 +230,7 @@ def pairs(texts: Sequence[str], node: str, say=None) -> Optional[List[Tuple[str,
 
 def _states_set(generation: generations.Generation, found: Address) -> bool:
     """Whether the block of the node `found` names states a `set` program in its root's image."""
-    records = rg.read_records({int(t): bytes(p) for t, p in load(generation.root(found.root).image).trailer})
+    records = rg.read_image(generation.root(found.root).image, found.root)
     index = next((block.block for block in records.blocks if block.name == found.node), None)
 
     return any(row.block == index and row.name == "set" for row in records.programs)
@@ -241,32 +301,54 @@ def _power(row: Any, unit: str) -> Optional[int]:
 
 
 def _commit(session: Session, rig: schema.Rig, found: Address, asked: Mapping[str, int]) -> int:
-    """Each value of `asked` held where its block holds it (`within`), judged by a dry compose of the root
-    with the held values, then set through the holder row by row (`_set`). REFUSED with its refusal said
-    where the block or the dry compose refuses a value."""
+    """Each value of `asked` judged on the root as it runs (`_verdict`), then set through the holder row by row
+    (`_set`). REFUSED with its refusal said where the judgement refuses a value."""
     block = blocks.find(rig.graph.nodes[found.node].type)
-    within = getattr(block, "within", None)
     try:
-        held = {key: within(found.node, key, value) if within is not None else (value, None)
-                for key, value in asked.items()}
+        held, composed = _verdict(rig.graph, found, asked, session.holder.live(found.root))
     except blocks.Refused as refused:
         return _refusal(session, block, found, refused)
-    composed = _judged(session, rig, found, {key: value for key, (value, _bound) in held.items()})
-    if composed is None:
-        return REFUSED
-    if (owned := _owned(block, composed, found.node, tuple(asked))) is not None:
-        return _refusal(session, block, found, owned)
     units = _units(rig, found.node, asked)
 
     return _set(session, block, composed, found, {key: (value, *held[key], units[key]) for key, value in asked.items()})
 
 
-def _set_imaged(session: Session, rig: schema.Rig, found: Address, asked: Mapping[str, int],
-                imaged: Sequence[str]) -> int:
+def _verdict(graph: Any, found: Address, asked: Mapping[str, int],
+             live: Any) -> Tuple[Dict[str, Tuple[int, Optional[str]]], roots.Composed]:
+    """The whole judgement of a set of `asked` through the `set` program of the node `found` names, on its root
+    as it runs at `live`, the composed root of the live image the holder runs (`Holder.live`), else at the
+    declaration `graph` states. Each value is held where its block holds it (`within`). The dry compose lays the held
+    values over the values the root runs. No loop or declaration may own a row of `asked` on the root as it
+    runs, with no value of the set laid over (`_owned`). The values held with the bound each was held to, and
+    the dry compose. `blocks.Refused` where any of them refuses."""
+    block = blocks.find(graph.nodes[found.node].type)
+    within = getattr(block, "within", None)
+    held = {key: within(found.node, key, value) if within is not None else (value, None)
+            for key, value in asked.items()}
+    kept = {key: value for key, (value, _bound) in held.items()}
+    composed = _dry(graph, found, kept, _base(live))
+    running = live if live is not None else _dry(graph, found, {})
+    with blocks.asking(_asked(found, kept, running.view.composition.values)):
+        owned = _owned(block, running, found.node, tuple(asked))
+    if owned is not None:
+        raise owned
+
+    return held, composed
+
+
+def _base(live: Any, otherwise: roots.Composition = roots.Composition()) -> roots.Composition:
+    """The composition a set's dry compose lays its values over: that of `live`, the composed root of the live
+    image the holder runs (`Holder.live`), else `otherwise`."""
+    return live.view.composition if live is not None else otherwise
+
+
+def _set_imaged(session: Session, rig: schema.Rig, generation: generations.Generation, found: Address,
+                asked: Mapping[str, int], imaged: Sequence[str]) -> int:
     """Each value of `asked`, rows the node's block sets by a new image of its root (`imaged`): the root
-    composed again with them, as the dry compose judges them with the root facts its owner reads here,
-    handed to the holder and brought up on that image, then judged (`_brought`). REFUSED for a row the
-    block sets no other way, and with no nxsd, which alone keeps the image until the next compose."""
+    composed again with them, as the dry compose judges them, laid over the values of the live image the
+    holder runs (`Holder.live`), else with the root facts its owner reads here. That root is handed to the
+    holder and brought up on its image, then judged (`_brought`). REFUSED for a row the block sets no other
+    way, and with no nxsd, which alone keeps the image until the next compose."""
     other = [key for key in asked if key not in imaged]
     if other:
         session.say(Finding(found.node, f"a run sets {' and '.join(imaged)} by a new image; {', '.join(other)} "
@@ -276,66 +358,109 @@ def _set_imaged(session: Session, rig: schema.Rig, found: Address, asked: Mappin
     if not session.resident:
         session.say(_unkept(found, asked))
         return REFUSED
-    composed = _judged(session, rig, found, asked, _facts(rig, found.root))
+    base = _base(session.holder.live(found.root), holder_roots.composition(rig, found.root, {}))
+    composed = _judged(session, rig, found, asked, base, imaged=True)
     if composed is None:
         return REFUSED
     if (refused := elsewhere(found.root, session.holder.read().get(found.root))) is not None:
         session.say(refused)
         return REFUSED
-    before = session.holder.image(found.root, composed)
-    if _brought(session, rig, found, asked, composed, session.holder.up(found.root)):
-        return DONE
-    session.holder.image(found.root, before)
-    session.holder.up(found.root)
 
-    return FAILED
+    return _counted_up(session, rig, generation, found, asked, composed)
 
 
 def _set_followed(session: Session, rig: schema.Rig, generation: generations.Generation, found: Address,
                   asked: Mapping[str, int], followed: Sequence[str]) -> int:
     """Each value of `asked`, rows the generation's variants move (`followed`, a camera's `mode`): the root
-    handed the generation's image of its values with `asked` in place (`_followed_image`) and brought up on
-    it, then judged (`_brought`), so no SET request reaches a node that refuses the row while it streams.
-    REFUSED for a row beside them that is not followed, and for values the generation holds no image of.
-    The image the root runs already brings nothing up (`_already`)."""
-    other = [key for key in asked if key not in followed]
-    if other:
-        session.say(Finding(found.node, f"{', '.join(key for key in asked if key in followed)} runs by the "
-                                         f"image its generation holds of the value; set {', '.join(other)} "
-                                         f"on its own"))
+    handed the root composed at its followed values with `asked` in place (`_followed_root`) and brought up
+    on its image, then judged (`_counted_up`), so no SET request reaches a node that refuses the row while it
+    streams. A set whose root keeps its image records the followed values it moved in the store's record of the
+    activation (`generations.record_activation`), so they last across a load until the next activation
+    (`holder_roots.chosen_moved`); any other records nothing. REFUSED for a row beside them that is not
+    followed, and for values the generation holds no image of. The image the root runs already brings nothing
+    up (`_already`)."""
+    if _unfollowed(session, found, asked, followed):
         return REFUSED
     read = session.holder.read().get(found.root)
     if (refused := elsewhere(found.root, read)) is not None:
         session.say(refused)
         return REFUSED
-    composed, (image, lacks) = generation.root(found.root), _followed_image(rig, generation, found, asked, read)
+    moved, (image, lacks) = _moved(rig, generation, found, asked, read)
     if image is None:
         session.say(lacks)
         return REFUSED
-    if read is not None and read.snapshot.parsed_crc == read.snapshot.wanted_crc == zlib.crc32(image) & 0xFFFFFFFF:
-        return _already(session, rig, composed, found, asked)
-    wanted = dataclasses.replace(composed, image=image)
-    before = session.holder.image(found.root, wanted)
-    if _brought(session, rig, found, asked, wanted, session.holder.up(found.root)):
-        return DONE
-    session.holder.image(found.root, before)
-    session.holder.up(found.root)
+    wanted = _followed_root(session, rig, generation, found, asked, moved, image)
+    if wanted is None:
+        return REFUSED
+    crc = zlib.crc32(wanted.image) & 0xFFFFFFFF
+    same = read is not None and read.snapshot.parsed_crc == read.snapshot.wanted_crc == crc
+    if same and holder_roots.runs_at(rig, found.node, read.values.get(found.node, {}), asked):
+        return _already(session, rig, wanted, found, asked)
+    if not session.resident and (held := claimed(found.root, generation.root(found.root))) is not None:
+        session.say(held)
+        return REFUSED
 
-    return FAILED
+    return _counted_up(session, rig, generation, found, asked, wanted,
+                       lambda: generations.record_activation(generation, found.root, moved))
 
 
-def _followed_image(rig: schema.Rig, generation: generations.Generation, found: Address, asked: Mapping[str, int],
-                    read: Any) -> Tuple[Optional[bytes], Optional[Finding]]:
-    """The image of the root `found` names that `generation` holds for its Context's values as the holder
-    `read` them, with `asked` in place on its node: the root's own where no followed value leaves the
-    one its own image runs (`holder.moved_values`). None with the finding that names what the generation lacks and
-    `nxs compose`."""
-    composed = generation.root(found.root)
-    values = {node: dict(rows) for node, rows in (read.values if read is not None else {}).items()}
-    values.setdefault(found.node, {}).update(asked)
-    moved = holder.moved_values(rig, composed, values)
+def _counted_up(session: Session, rig: schema.Rig, generation: generations.Generation, found: Address,
+                asked: Mapping[str, int], composed: roots.Composed, record: Callable[[], None] = lambda: None) -> int:
+    """The root `found` names handed the image of `composed` and brought up on it inside one hold, since the image
+    makes the same bring-up due for the root's own thread, then judged (`_brought`): DONE where it holds the set,
+    else FAILED, a stop for a boot as `say_ended` ends it. The root keeps the image and `record` runs where the set
+    holds or its steps are done or printed. Any other end hands back the image it ran before and brings it up."""
+    before, kept = None, False
+    try:
+        with session.holder.quiet(found.root):
+            before = session.holder.image(found.root, composed)
+            end = session.holder.up(found.root)
+        if end.state == "REBOOT":
+            status = say_ended(session, generation, found.root, found.root, end, "bring-up", False)
+        else:
+            status = DONE if _brought(session, rig, found, asked, composed, end) else FAILED
+        if status in (DONE, REBOOT, PRINTED):
+            record()
+            kept = True
+    finally:
+        if not kept and before is not None:
+            with session.holder.quiet(found.root):
+                session.holder.image(found.root, before)
+                back = session.holder.up(found.root)
+    if not kept and (back.steps or back.state == "REBOOT" or back.rc != 0):
+        # The image handed back stops on its own: its steps and its line are the set's to say.
+        status = worst([status, say_ended(session, generation, found.root, found.root, back, "bring-up", False)])
+
+    return status
+
+
+def _unfollowed(session: Session, found: Address, asked: Mapping[str, int], followed: Sequence[str]) -> bool:
+    """Whether `asked` holds a row beside the followed ones (`followed`), which a set runs on its own, said."""
+    other = [key for key in asked if key not in followed]
+    if other:
+        session.say(Finding(found.node, f"{', '.join(key for key in asked if key in followed)} runs by the "
+                                         f"image its generation holds of the value; set {', '.join(other)} "
+                                         f"on its own"))
+
+    return bool(other)
+
+
+def _moved(rig: schema.Rig, generation: generations.Generation, found: Address, asked: Mapping[str, int],
+           read: Any) -> Tuple[Dict[str, Dict[str, int]], Tuple[Optional[bytes], Optional[Finding]]]:
+    """The followed values of the root `found` names that leave its own image, `asked` on its node over what the
+    holder `read` and what a set chose (`holder_roots.chosen_moved`), and the image `generation` holds of them."""
+    moved = holder_roots.chosen_moved(generation, rig, generation.root(found.root),
+                                      read.values if read is not None else {}, {found.node: asked})
+
+    return moved, _followed_image(generation, found, moved)
+
+
+def _followed_image(generation: generations.Generation, found: Address,
+                    moved: Mapping[str, Mapping[str, int]]) -> Tuple[Optional[bytes], Optional[Finding]]:
+    """The image of the root `found` names that `generation` holds at the followed values `moved`: the root's
+    own for none. None with the finding that names what the generation lacks and `nxs compose`."""
     if not moved:
-        return composed.image, None
+        return generation.root(found.root).image, None
     try:
         image = generation.image_at(found.root, moved)
     except LookupError as refused:
@@ -343,6 +468,26 @@ def _followed_image(rig: schema.Rig, generation: generations.Generation, found: 
     lacks = None if image is not None else f"generation {generation.id} {generation.lacks(found.root, moved)}"
 
     return image, None if lacks is None else Finding(found.root, lacks, ["nxs compose"])
+
+
+def _followed_root(session: Session, rig: schema.Rig, generation: generations.Generation, found: Address,
+                   asked: Mapping[str, int], moved: Mapping[str, Mapping[str, int]],
+                   image: bytes) -> Optional[roots.Composed]:
+    """The root `found` names composed with the followed values `moved` and `asked` laid over the values of the
+    live image the holder runs (`Holder.live`). With no live image they are laid over the root facts its owner
+    reads here, as `nxs compose` composes a variant (`holder_roots.composition`). The compose runs at `image`,
+    the generation's image of them, where the root runs an image of `generation` or none, so two sets in a row
+    name the generation's images. Over a live image of a set by a new image it runs at that compose's image, so
+    the values that set brought stay. None where the compose refuses, the refusal said."""
+    live = session.holder.live(found.root)
+    base = _base(live, holder_roots.composition(rig, found.root, {}))
+    laid = {node: dict(rows) for node, rows in base.values.items()}
+    for node, rows in moved.items():
+        laid.setdefault(node, {}).update(rows)
+    composed = _judged(session, rig, found, asked, dataclasses.replace(base, values=laid), base, imaged=True)
+    imaged = live is not None and zlib.crc32(live.image) & 0xFFFFFFFF not in generation.crcs(found.root)
+
+    return composed if composed is None or imaged else dataclasses.replace(composed, image=image)
 
 
 def _already(session: Session, rig: schema.Rig, composed: roots.Composed, found: Address,
@@ -365,25 +510,28 @@ def _already(session: Session, rig: schema.Rig, composed: roots.Composed, found:
 
 def _brought(session: Session, rig: schema.Rig, found: Address, asked: Mapping[str, int], composed: roots.Composed,
              end: Any) -> bool:
-    """Whether the bring-up on the image of `composed`, which ended as `end`, holds the set: the delivery
-    check holds each camera link of the root to the rate it runs there (`delivery.counted`) and its words
-    are said, the rows' own lines where the root has no such link. A check whose links delivered frames
-    and lack the rate says what each delivered and the set to run instead (`_instead`), and a bring-up
-    that does not end 0 its report."""
+    """Whether the bring-up on the image of `composed`, which ended as `end`, holds the set. On a root with
+    camera links a bring-up that ended 0 holds it: its delivery check counted each link at the rate it runs
+    and said the rate it verified to this command (`delivery.deliver`). One that did not end 0 has each link
+    counted again (`delivery.counted`): where the links delivered frames and lack the rate, what each
+    delivered and the set to run instead (`_instead`) are said, else the bring-up's report. A root with no
+    camera link says the rows' own lines where it ended 0, else its report."""
     from nxs.camera import delivery
 
-    held = delivery.counted(found.root, rates) if (rates := delivery.rates_of(composed)) else {}
+    rates = delivery.rates_of(composed)
+    if rates and end.rc == 0:
+        return True
+    held = delivery.counted(found.root, rates) if rates else {}
     lacking = [link for link, (_rate, _fps, ok) in held.items() if not ok]
     if lacking and any(fps for _rate, fps, _ok in held.values()):
         session.say(delivery.said(found.root, held, _instead(rig, found, asked, held)))
         return False
-    if end.rc != 0 or lacking:
+    if end.rc != 0:
         session.say(f"{found.node}: {', '.join(asked)} not set: {end.report}")
         return False
     block, units = blocks.find(rig.graph.nodes[found.node].type), _units(rig, found.node, asked)
-    for line in [delivery.said(found.root, held)] if held else [
-            _said(block, composed, found.node, key, value, units[key]) for key, value in asked.items()]:
-        session.say(line)
+    for key, value in asked.items():
+        session.say(_said(block, composed, found.node, key, value, units[key]))
 
     return True
 
@@ -399,7 +547,7 @@ def _instead(rig: schema.Rig, found: Address, asked: Mapping[str, int],
     delivered = [fps for _rate, fps, _ok in held.values() if fps]
     if row is None or not delivered:
         return None
-    scale, facts = 10 ** -present(row).exponent, _facts(rig, found.root)
+    scale, facts = 10 ** -present(row).exponent, holder_roots.composition(rig, found.root, {}).facts
     running = asked.get(row.name, node.values.get(row.name, row.default))
     top = min(math.floor(min(delivered)), math.ceil(running / scale) - 1)
     root = next(r for r in roots.roots(rig.graph) if r.name == found.root)
@@ -432,13 +580,6 @@ def _unkept(found: Address, asked: Mapping[str, int]) -> str:
             f"which nxsd alone keeps until the next compose: state {where} in the declaration, then nxs compose")
 
 
-def _facts(rig: schema.Rig, root: str) -> Mapping[str, Any]:
-    """The root facts a compose of the root `root` states, its owner's block's as it reads them here (`plan.here`)."""
-    from nxs.actions import plan
-
-    return next((composition.facts for (_owner, name), composition in plan.here(rig).items() if name == root), {})
-
-
 def _units(rig: schema.Rig, node: str, asked: Mapping[str, int]) -> Dict[str, str]:
     """The unit each row of `asked` of `node` reads in, as a set's line writes it after the value."""
     rows = {row.name: row for row in rig.graph.nodes[node].description.rows}
@@ -447,15 +588,48 @@ def _units(rig: schema.Rig, node: str, asked: Mapping[str, int]) -> Dict[str, st
 
 
 def _judged(session: Session, rig: schema.Rig, found: Address, asked: Mapping[str, int],
-            facts: Mapping[str, Any] = MappingProxyType({})) -> Optional[roots.Composed]:
-    """The dry compose of the root `found` names with `asked` on its node and the root facts `facts`, None
-    where it refuses them, the refusal said (`_refusal`)."""
-    root = next(r for r in roots.roots(rig.graph) if r.name == found.root)
+            base: roots.Composition = roots.Composition(), running: Optional[roots.Composition] = None,
+            imaged: bool = False) -> Optional[roots.Composed]:
+    """The dry compose of `asked` on the root `found` names (`_dry`). None where it refuses them, the refusal
+    said (`_refusal`)."""
     try:
-        return roots.compose(rig.graph, root, roots.Composition(values={found.node: dict(asked)}, facts=facts))
+        return _dry(rig.graph, found, asked, base, running, imaged)
     except blocks.Refused as refused:
         _refusal(session, blocks.find(rig.graph.nodes[found.node].type), found, refused)
         return None
+
+
+def _dry(graph: Any, found: Address, asked: Mapping[str, int], base: roots.Composition = roots.Composition(),
+         running: Optional[roots.Composition] = None, imaged: bool = False) -> roots.Composed:
+    """The dry compose of the root `found` names in the declaration `graph` states, at the composition `base`
+    with `asked` laid over its node's values, as the judgement of that set on the root the port runs at
+    `running`, `base` for None (`_asked`). A set by a new image (`imaged`) is judged at `base`'s root facts, any
+    other through the node's `set` program. `blocks.Refused` where the compose refuses."""
+    root = next(r for r in roots.roots(graph) if r.name == found.root)
+    laid = {node: dict(rows) for node, rows in base.values.items()}
+    laid.setdefault(found.node, {}).update(asked)
+    with blocks.asking(_asked(found, asked, (running or base).values, base.facts if imaged else None)):
+        return roots.compose(graph, root, dataclasses.replace(base, values=laid))
+
+
+def _asked(found: Address, asked: Mapping[str, int], running: Mapping[str, Mapping[str, int]],
+           facts: Optional[Mapping[str, Any]] = None) -> blocks.Asked:
+    """The set of `asked` on the node `found` names, as the composes and the refusals that judge it read it, laid
+    over the values `running` of the root the port runs, with its whole judgement on a declaration (`_whole`)."""
+    judge = functools.partial(_whole, found, dict(asked), facts) if asked else None
+
+    return blocks.Asked(found.node, dict(asked), running, judge)
+
+
+def _whole(found: Address, asked: Mapping[str, int], facts: Optional[Mapping[str, Any]], graph: Any) -> None:
+    """The whole judgement of a set of `asked` on the node `found` names, on the declaration `graph` states, as
+    the set's own path takes it with no live value, since a compose ends every live set. A set by a new image
+    takes the dry compose at the root facts `facts` its own judgement read. Any other takes the judgement of the
+    node's `set` program (`_verdict`). `blocks.Refused` where that path refuses the set."""
+    if facts is not None:
+        _dry(graph, found, asked, roots.Composition(facts=facts))
+    else:
+        _verdict(graph, found, asked, None)
 
 
 def _refusal(session: Session, block: Any, found: Address, refused: blocks.Refused) -> int:
@@ -486,8 +660,22 @@ def _set(session: Session, block: Any, composed: roots.Composed, found: Address,
             return failed
         effect = end.values[0] if end.values else held
         session.say(_said(block, composed, found.node, key, effect, unit) + _beside(value, effect, unit, bound))
+        if (kept := _taken(block, composed, found.node, key, effect, session.holder.live(found.root))) is not None:
+            session.say(kept)
 
     return DONE
+
+
+def _taken(block: Any, composed: roots.Composed, node: str, key: str, effect: int, live: Any) -> Optional[str]:
+    """The block's line of a set of the row `key` of `node` that took at `effect` (`taken`, handed the row, the
+    value in effect, the node's resource as `<root>/<member>`, the root and the root of the live image the
+    holder runs, `live`), where it keeps the value beyond the commit; None where it states none or keeps
+    nothing."""
+    taken, resource = getattr(block, "taken", None), _riding(composed, node)
+    if taken is None or resource is None:
+        return None
+
+    return taken(key, effect, f"{composed.name}/{spoken(composed, resource)}", composed, live)
 
 
 def _failed(session: Session, found: Address, key: str, end: Any) -> Optional[int]:
@@ -515,25 +703,51 @@ def _said(block: Any, composed: roots.Composed, node: str, key: str, effect: int
 
 
 def _owned(block: Any, composed: roots.Composed, node: str, keys: Sequence[str]) -> Optional[blocks.Refused]:
-    """The block's refusal of the first row of `keys` that a loop on the node's link writes (`owned`, handed
-    the link as `<root>/<resource>` and where the loop runs, `_loop`); None for none."""
+    """The block's refusal of the first row of `keys` that a loop on the node's link writes, or a declaration
+    holds, on the root `composed` (`owned`, handed the link as `<root>/<resource>`, where the loop runs,
+    `_loop`, and the root); None for none."""
     owned, resource = getattr(block, "owned", None), _riding(composed, node)
     if owned is None or resource is None:
         return None
     link, loop = f"{composed.name}/{spoken(composed, resource)}", _loop(composed, resource)
 
-    return next((refused for refused in (owned(node, key, link, loop) for key in keys) if refused is not None), None)
+    return next((refused for refused in (owned(node, key, link, loop, composed) for key in keys)
+                 if refused is not None), None)
+
+
+def refusal_now(block: Any, composed: roots.Composed, node: str, row: str) -> Optional[str]:
+    """The line a set of the row `row` of `node` prints now whatever its value: the fact of the block's refusal
+    of a row a loop on the node's link writes (`_owned`), which the set says before any write. None where no
+    check that reads no value refuses the row."""
+    refused = _owned(block, composed, node, (row,))
+
+    return str(refused) if refused is not None else None
 
 
 def _loop(composed: roots.Composed, resource: str) -> Optional[str]:
     """Where a loop runs on `resource`: the line of the process that holds the claim of the root's consumer
-    row that serves the resource, the row that holds its session; None where no such claim is held."""
-    for row in (consumers.row_of(row) for row in composed.consumers):
-        held = store.holder_of(consumers.claim_path(row.claim)) if row.resource == resource and row.claim else None
-        if held is not None:
-            return held or "a process that wrote no line"
+    row that serves the resource, the row that holds its session, else of the link's own claim, which a
+    pipeline that opens the link itself holds (`own_claim`); None where no such claim is held."""
+    claims = [row.claim for row in map(consumers.row_of, composed.consumers) if row.resource == resource and row.claim]
+    own = own_claim(composed, resource)
+    for claim in (*claims, *([own] if own else [])):
+        if (held := consumers.claim_holder(claim)) is not None:
+            return held or store.NO_LINE
 
     return None
+
+
+def loop_at(block: Any, composed: roots.Composed, node: str) -> Optional[str]:
+    """Where a loop runs on the resource the node `node` stands behind (`_loop`), as a set judges it: None for no
+    loop, for a node behind no resource, and where the block's `loops`, handed the node, its link as
+    `<root>/<resource>` and the root, answers that no loop runs on the link."""
+    resource = _riding(composed, node)
+    loop = _loop(composed, resource) if resource is not None else None
+    loops = getattr(block, "loops", None)
+    if loop is None or loops is None:
+        return loop
+
+    return loop if loops(node, f"{composed.name}/{spoken(composed, resource)}", composed) else None
 
 
 def _riding(composed: roots.Composed, node: str) -> Optional[str]:
@@ -548,8 +762,6 @@ def _beside(value: int, effect: int, unit: str, bound: Optional[str]) -> str:
         return f" ({value}{unit} asked, clamped to the row's {bound})"
 
     return f" ({value}{unit} asked)" if effect != value else ""
-
-
 
 
 def _today(token: Optional[str], given: Sequence[Tuple[str, str]], args: argparse.Namespace) -> int:

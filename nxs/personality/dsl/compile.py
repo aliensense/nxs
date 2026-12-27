@@ -514,6 +514,26 @@ class _CompilePhase(_ProbePhase):
                 'addr_bytes': prof.addr_bytes, 'data_width': prof.data_width,
                 'byte_order': prof.byte_order}
 
+    def _refuse_no_i2c_addrs(self):
+        """Refuse a personality an NXS Pod binds at an I²C address that declares no `I2C_ADDRS`: a camera
+        head, and a Click whose `BUSES` name I²C. The pod refuses a camera image that carries no address, and
+        a Click on I²C with none binds no bus. A native head, an NXS Hub program the host runs and a Click on
+        SPI or a stream declare none."""
+        cls = type(self)
+        if getattr(cls, 'I2C_ADDRS', None):
+            return
+        model = int(getattr(cls, 'EXECUTION_MODEL', ExecutionModel.LOOP))
+        buses = {str(bus).lower() for bus in getattr(cls, 'BUSES', ()) or ()}
+        if (self.BUS_KIND != BUS_REGISTER or 'i2c' not in buses or model == ExecutionModel.SCHEDULE
+                or getattr(cls, 'NATIVE', False)):
+            return
+        raise CompileError(f"{cls.__name__}: declares no I2C_ADDRS, and an NXS Pod {self._i2c_addrs_step()}")
+
+    def _i2c_addrs_step(self) -> str:
+        """What a pod does with an I²C Click's address, and the declaration that gives one."""
+        return ("binds an I2C Click only at an address its image carries: declare each address its straps "
+                "select, I2C_ADDRS = [0x68, 0x69], or BUSES = ('spi',) for a part on SPI alone")
+
     def _companion_addr(self, dev, lineno=None):
         """Resolve a `dev=` name to its declared companion address; an unknown
         name is a CompileError."""

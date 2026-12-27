@@ -14,6 +14,8 @@
 #include <variant>
 #include <vector>
 
+#include <redbrain/nxs/ConsumerSession.h>
+
 namespace nxs_ros2 {
 
 /// How long the node waits for the tool's set before it answers: a Python start on the Jetson takes seconds.
@@ -176,13 +178,14 @@ std::vector<std::string> describe_argv(const SetTarget &target);
 std::string record_name(const std::string &port, const std::string &link);
 
 /**
- * @brief   The directories a link's capture record may lie in, in the
- *          state store's order: the host's, then the user's.
- * @param   xdg_state_home  `$XDG_STATE_HOME`, empty for none.
- * @param   home            `$HOME`, empty for none.
- * @return  The directories.
+ * @brief   A folder of the tool's state store: `capture`, which holds the
+ *          links' capture records, or `sets`, which holds the logs of the
+ *          tool's sets.
+ * @param   name    The folder's name.
+ * @param   system  The root that stands for `/var/lib/aliensense`.
+ * @return  Its path, empty for a host with neither a shared store nor a home.
  */
-std::vector<std::string> capture_dirs(const std::string &xdg_state_home, const std::string &home);
+std::string store_folder(const std::string &name, const char *system = nxs::cam::SYSTEM_STORE);
 
 /// One run of the tool: its exit status and the lines it printed, its output and its errors together.
 struct ToolRun {

@@ -20,7 +20,7 @@ import io
 import os
 import re
 from decimal import Decimal
-from typing import Any, Mapping, MutableMapping, MutableSequence, Optional, Sequence
+from typing import Any, Mapping, MutableMapping, MutableSequence, Optional, Sequence, Tuple
 
 import yaml
 from yaml import safe_load
@@ -122,7 +122,107 @@ def save(doc, path: str, notes: Optional[Mapping[str, str]] = None) -> None:
     out = io.StringIO()
     if doc.get("nodes"):
         yaml.dump(_noted(_lay(_read(yaml, path), doc), notes or {}), out)
-    _land(path, out.getvalue())
+    landed(path, out.getvalue())
+
+
+def landed(path: str, text: str, like: Optional[Tuple[int, int, int]] = None) -> None:
+    """`text` at `path` whole: the one write of a file a person may have changed, a declaration first. The
+    text goes into a new file beside `path`, made for this user alone and through no symlink (`_beside`). It
+    reaches the disk and takes `path`'s place under the write's lock. The name is replaced and never
+    followed: a symlink at `path` gives way to the file, and what it names is not written. The file takes
+    the mode, the owner and the group of `like`, those of the plain file `path` names where none is given:
+    of the mode the rights to read, write and run always, the owner and the group where root writes. Where
+    no plain file answers the look, as where a symlink leads nowhere or to `/dev/null`, it takes what this
+    user's mask gives a new one. A symlink in the directory's own path is followed. What a killed write of
+    this user's left beside `path` is removed first (`_stale`). OSError where a step fails: `path` is as it
+    was, and no file stays beside it.
+
+    The functions of `LANDING` name nothing of this module but each other: their source is also the program
+    the root helper runs under sudo (`nxs.install.privileged`)."""
+    import os
+    import stat
+
+    directory, name = os.path.split(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    if like is None:
+        try:
+            was = os.stat(path)
+            if stat.S_ISREG(was.st_mode):
+                like = (was.st_mode, was.st_uid, was.st_gid)
+        except OSError:
+            pass
+    _stale(directory, f".{name}.")
+    held, beside = _beside(directory, f".{name}.")
+    try:
+        with os.fdopen(held, "w", encoding="utf-8") as file:
+            if like is None:
+                mask = os.umask(0)
+                os.umask(mask)
+                like = (0o666 & ~mask, -1, -1)
+            elif os.geteuid() == 0:
+                os.fchown(held, like[1], like[2])
+            os.fchmod(held, like[0] & 0o777)
+            file.write(text)
+            file.flush()
+            os.fsync(held)
+            os.replace(beside, path)
+    except BaseException:
+        try:
+            os.unlink(beside)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _beside(directory: str, prefix: str):
+    """A new file in `directory` for one write, open and locked: its descriptor and its name. From the lock
+    on the file is the write's own, and the clean-up of another write leaves it (`_stale`). A file the
+    clean-up took before the lock is made again. A filesystem that gives no lock gives the file without
+    one, and no clean-up removes a file there."""
+    import fcntl
+    import os
+    import tempfile
+
+    while True:
+        held, beside = tempfile.mkstemp(prefix=prefix, suffix=".nxs-part", dir=directory)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+        except OSError:
+            return held, beside
+        if os.fstat(held).st_nlink:
+            return held, beside
+        os.close(held)
+
+
+def _stale(directory: str, prefix: str) -> None:
+    """Remove what a killed write left in `directory`: each plain file of this user's that `landed` made for
+    a name of `prefix` and no running write holds. A running write holds a lock on its file, so one whose
+    lock is free was left. A name of that form is opened through no symlink and with no wait, and what is
+    then no plain file of this user's stays."""
+    import fcntl
+    import os
+    import stat
+
+    for name in os.listdir(directory):
+        if not (name.startswith(prefix) and name.endswith(".nxs-part")):
+            continue
+        try:
+            held = os.open(os.path.join(directory, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            seen = os.fstat(held)
+            if stat.S_ISREG(seen.st_mode) and seen.st_uid == os.geteuid():
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.unlink(os.path.join(directory, name))
+        except OSError:
+            pass
+        finally:
+            os.close(held)
+
+
+#: The one write and the functions it is made of, in the order a program states them (`landed` last).
+LANDING = (_stale, _beside, landed)
 
 
 def _noted(laid, notes: Mapping[str, str]):
@@ -235,13 +335,4 @@ def _same(old, new) -> bool:
     return read == new and isinstance(read, bool) == isinstance(new, bool)
 
 
-def _land(path: str, text: str) -> None:
-    """`text` at `path` whole: a temporary beside it, then an atomic replace."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    temporary = f"{path}.tmp"
-    with open(temporary, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(temporary, path)
-
-
-__all__ = ["add_node", "connect", "drop", "render", "save", "set_rows"]
+__all__ = ["LANDING", "add_node", "connect", "drop", "landed", "render", "save", "set_rows"]

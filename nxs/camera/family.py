@@ -33,6 +33,7 @@ import nxs.camera.port_types  # noqa: F401 (its import registers the family's po
 import nxs.personality.port_types  # noqa: F401 (the I²C bus and the GPIO line a camera's ports take)
 from nxs.camera import capture_file, declared, scan, solve
 from nxs.camera.joins import encodings_of, unshared
+from nxs.camera.port import composing
 from nxs.personality.pins import CHROMACITY, HOST_ADDRESS
 from nxs.personality.description_pod import ADDRESS
 
@@ -159,8 +160,15 @@ def taken(graph, end) -> Optional[Tuple[str, ...]]:
 def settle(view) -> laws.Settled:
     """The family's settle law: `solve.settle`, then at each frames output of the root's consumers
     (`root_consumers.drawn`) what the inputs drawn there take (`taken`), as `ENCODING`. A consumer stands in
-    no tree, so this is where its block reads what is drawn on its output."""
-    found = solve.settle(view)
+    no tree, so this is where its block reads what is drawn on its output. Each refusal of the solve offers
+    only its ways out that compose on the root (`port.composing`), beside the other places its pass refused."""
+    try:
+        found = solve.settle(view)
+    except blocks.Refused as refused:
+        places = {each.where for each in (refused, *refused.also)}
+        for each in (refused, *refused.also):
+            each.alternatives = composing(view, each.alternatives, each.where, places - {each.where})
+        raise
     outputs = {end: {ENCODING: list(stated)} for end in _consumers_outputs(view)
                if (stated := taken(view.graph, end)) is not None}
 

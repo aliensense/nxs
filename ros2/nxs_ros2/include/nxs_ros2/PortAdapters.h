@@ -43,7 +43,7 @@ private:
 };
 
 /**
- * @brief   The main's sink as the frame loop sees it beside a frames port:
+ * @brief   The node's sink as the frame loop sees it beside a frames port:
  *          the frame's copy lands in the port's slot while a copy seat is
  *          attached, and each published frame goes to the port's fan-out
  *          with the stamp it was published at and its own index.
@@ -51,8 +51,8 @@ private:
 class PortSink final : public CameraSinkI {
 public:
     /**
-     * @brief   The loop's sink over the main's sink and a port.
-     * @param   inner   The main's sink: the topics, or the plain owner's lines.
+     * @brief   The loop's sink over the node's sink and a port.
+     * @param   inner   The node's sink, its topics.
      * @param   port    The frames port.
      * @param   source  The session `serve` describes ring buffers through.
      */

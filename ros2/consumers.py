@@ -18,7 +18,7 @@ import sys
 from typing import Mapping, Optional, Tuple
 
 from nxs.compose import Plan
-from nxs.consumers import Consumer
+from nxs.consumers import Consumer, link_claim
 from nxs.root_consumers import RESOURCE, Source
 
 from . import ros2_package
@@ -97,7 +97,7 @@ def _camera(source: Source, base: str, env: Mapping[str, str]) -> Consumer:
             f"file://{CAMERA_INFO_DIR}/{port}_{link}.yaml", "--frames", offer["frames"], *data, *row, *encoding,
             "--set-command", tool())
 
-    return Consumer(f"ros2-{port}-{link}", argv, resource=_resource(source), claim=f"{port}-{link}")
+    return Consumer(f"ros2-{port}-{link}", argv, resource=_resource(source), claim=link_claim(port, link))
 
 
 def _encoded(source: Source, base: str, env: Mapping[str, str]) -> Consumer:

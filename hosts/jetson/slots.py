@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import yaml
+from nxs.store import load_yaml
 
 from nxs._generated_constants import NxsMap
 from nxs.host.table import REG_BITS_DEFAULT, VAL_BITS_DEFAULT, register_map
@@ -47,8 +48,6 @@ def slots(package, solved) -> tuple[dict[str, str], dict[str, Any]]:
               "direct" if direct else "dual": "", "clock_hz": str(int(solved.table[0].mclk_khz) * 1000),
               "discontinuous": "yes" if solved.settled.get("clock_mode") == NxsMap.ClockMode.NON_CONTINUOUS else "no",
               **_named("module", module), **_named("vc0", vc0)}
-    if solved.settled.get("pclk_khz"):
-        values["serdes_hz"] = str(int(solved.settled["pclk_khz"]) * 1000)
     controls = [{"reg": str(n), "sensor": sensor.compatible,
                  **({"inck_hz": str(sensor.line_clock_hz)} if sensor.line_clock_hz is not None else {})}
                 for n, sensor in enumerate(solved.pool)]
@@ -142,7 +141,7 @@ def _mode(index: int, mode, solved, facts: Mapping[str, Any]) -> dict[str, str]:
     """A mode block's values: its row's, the line clock the receiver times the lanes with, the frame rates
     in the framerate factor's units, the exposure's range and the lane polarity."""
     rate, exposure, gain, ratio = mode.framerate, mode.exposure, mode.gain, mode.hdr_ratio
-    pix_clk_hz, line_length = _line_clock(mode, solved.lanes, solved.settled.get("pclk_khz"))
+    pix_clk_hz, line_length = _line_clock(mode, solved)
     ceiling = mode.exposure_ceiling_us()
     embedded = solved.settled.get("embedded_vc")
     polarity = _polarity(facts.get("lane_polarity"), sensors().get(mode.model, {}).get("lane_polarity"))
@@ -164,14 +163,16 @@ def _mode(index: int, mode, solved, facts: Mapping[str, Any]) -> dict[str, str]:
     return {key: str(int(value) if isinstance(value, float) else value) for key, value in values.items()}
 
 
-def _line_clock(mode, lanes: int, pclk_khz: Optional[int]) -> tuple[int, int]:
-    """The pixel clock and line length a mode's node carries. Where the source states no pixel clock the
-    receiver times the lanes with the CSI stream's own clock, and the line counts in it keep the line time."""
-    csi_hz = None if pclk_khz else mode.csi_pix_clk_hz(lanes)
-    if csi_hz is None or csi_hz == mode.pix_clk_hz:
+def _line_clock(mode, solved) -> tuple[int, int]:
+    """The pixel clock and line length a mode's node carries. The receiver derives its lane rate back from the
+    clock, so the clock is the CSI stream's at the rate the connection settled, and at the mode's own where it
+    settled none. The line is the sensor's, counted in that clock, and never shorter than the picture, which NVIDIA's
+    capture stack asks for: the lanes carry one pixel a period, so a slower link stretches the line."""
+    csi_hz = mode.csi_pix_clk_hz(solved.lanes, solved.settled.get("rate_mbps"))
+    if csi_hz is None:
         return mode.pix_clk_hz, mode.line_length
 
-    return csi_hz, int(round(mode.line_length * csi_hz / mode.pix_clk_hz))
+    return csi_hz, max(int(mode.width), int(round(mode.line_length * csi_hz / mode.pix_clk_hz)))
 
 
 def _polarity(connector: Optional[int], module: Optional[int]) -> Optional[int]:
@@ -193,7 +194,7 @@ def sensors(path: Path = SENSORS) -> Mapping[str, Mapping[str, Any]]:
     """The host's facts of each sensor module in the table at `path`, by model, each entry held to its keys.
     RuntimeError naming the file and the model for a table that does not read and an entry it cannot carry."""
     try:
-        raw = yaml.safe_load(path.read_text()) or {}
+        raw = load_yaml(path.read_text()) or {}
     except (OSError, yaml.YAMLError) as exc:
         raise RuntimeError(f"{path}: {exc}") from None
     if not isinstance(raw, dict):

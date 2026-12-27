@@ -178,9 +178,19 @@ def physical_ports(ports: Sequence[Port]) -> Tuple[Port, ...]:
 def from_compiled(compiled) -> Description:
     """The description of a compiled image (`CompiledDriver`): its trailer's
     records, whatever program the image runs. A compiled graph carries the
-    rig's records and describes no block."""
-    if TrailerRecord.GRAPH_SOURCE in {int(t) for t, _ in compiled.trailer}:
+    rig's records, and a subsystem's image its drawing, and neither
+    describes a block (`image_model.kind`). An image that holds what this
+    tool does not read (`image_model.unread`) is refused by name."""
+    from nxs.image_model import SOLVER_OUTPUT, SUBSYSTEM, kind, unread
+
+    held = kind(compiled)
+    if held == SOLVER_OUTPUT:
         raise DescriptionError(f"{compiled.name} is a compiled graph and describes no block")
+    if held == SUBSYSTEM:
+        raise DescriptionError(f"{compiled.name} is a subsystem's drawing, which the solver flattens, and "
+                               f"describes no block")
+    if unread(compiled):
+        raise DescriptionError(f"{compiled.name} holds {unread(compiled)}, which this nxs does not read")
     return from_records(compiled.trailer)
 
 

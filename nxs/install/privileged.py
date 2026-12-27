@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import getpass
 import hashlib
+import inspect
 import json
 import os
 import shlex
@@ -25,7 +26,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Mapping, Optional, Sequence
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 from nxs import store
 
@@ -202,9 +203,12 @@ def typed(argv: Sequence[str]) -> List[str]:
 def as_root(argv: List[str]) -> List[str]:
     """`argv` under root: itself when running as root, else through sudo,
     non-interactive when no terminal can be asked."""
-    if is_root():
-        return list(argv)
-    return ["sudo"] + ([] if sys.stdin is not None and sys.stdin.isatty() else ["-n"]) + without_bytecode(argv)
+    return list(argv) if is_root() else [*_sudo(), *without_bytecode(argv)]
+
+
+def _sudo() -> List[str]:
+    """sudo as this process calls it: non-interactive where no terminal can be asked."""
+    return ["sudo"] if sys.stdin is not None and sys.stdin.isatty() else ["sudo", "-n"]
 
 
 def without_bytecode(argv: Sequence[str]) -> List[str]:
@@ -237,16 +241,62 @@ def read_text(target: str) -> Optional[str]:
         return None
 
 
-def write_text(target: str, text: str) -> None:
+def write_text(target: str, text: str, like: Optional[Tuple[int, int, int]] = None) -> None:
     """Write `text` to a path root owns, creating its directory when the
-    machine lacks it; RootRefused when it cannot be written. Unchanged content
-    is not rewritten."""
-    if read_text(target) == text:
+    machine lacks it; RootRefused when it cannot be written. A plain file
+    that holds the text already is not written again, where no `like` is
+    given. Root writes the file whole, with the mode, the owner and the
+    group of `like` where one is given, as the tool writes every file a
+    person may have changed (`nxs.suite.write.landed`): in this process
+    where the tool runs as root, and as a program of that function's source
+    under sudo for a person, the text on its standard input."""
+    from nxs.suite import write
+
+    if like is None and not os.path.islink(target) and read_text(target) == text:
         return
     if is_root():
-        _write_itself(target, text)
-    else:
-        _write_through_sudo(target, text)
+        try:
+            write.landed(target, text, like)
+        except OSError as exc:
+            raise RootRefused(f"cannot write {target}: {exc.strerror or exc}") from exc
+        return
+    _written_through_sudo(target, text, like)
+
+
+def _written_through_sudo(target: str, text: str, like: Optional[Tuple[int, int, int]]) -> None:
+    """`text` at `target` by the tool's one write, run as a program under sudo (`_program`), which is handed
+    the text's length in bytes; RootRefused with the last line the run said where it fails. sudo is asked for
+    the interpreter itself, which a rule on named commands then names: `-B` keeps bytecode away here, with no
+    `env` before it."""
+    data = text.encode("utf-8")
+    stated = [str(number) for number in (len(data), *(like or ()))]
+    try:
+        proc = subprocess.run([*_sudo(), sys.executable, "-I", "-S", "-B", "-c", _program(), target, *stated],
+                              input=data, capture_output=True)
+    except OSError as exc:
+        raise RootRefused(f"cannot write {target}: {exc}") from exc
+    if proc.returncode != 0:
+        why = (proc.stderr.decode("utf-8", "replace").strip().splitlines() or ["sudo refused"])[-1]
+        raise RootRefused(f"cannot write {target}: {why}")
+
+
+def _program() -> str:
+    """The tool's one write (`nxs.suite.write.LANDING`) as a program of its own, which root runs for a
+    person: the target is its first argument, then the text's length in bytes, then a mode, an owner and a
+    group as numbers where they are given, and the text is its standard input. The input ends too where the
+    tool is killed while sudo waits, so a text of another length is refused and nothing is written. It
+    imports the standard library alone. The tool's own
+    interpreter runs it with no site directory (`-S`), so no `.pth` file and no package of a person's
+    install is read as root. That interpreter is a file of the person's install all the same. A failed run
+    says the write's one line."""
+    from nxs.suite import write
+
+    return ("from __future__ import annotations\nimport sys\n"
+            + "\n".join(inspect.getsource(part) for part in write.LANDING)
+            + "\ntext = sys.stdin.buffer.read()\n"
+            "if len(text) != int(sys.argv[2]):\n    sys.exit('the text did not arrive whole')\n"
+            "try:\n    landed(sys.argv[1], text.decode('utf-8'), tuple(map(int, sys.argv[3:])) or None)\n"
+            "except OSError as failed:\n    sys.exit(failed.strerror or str(failed))\n")
 
 
 def run(argv: List[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -260,31 +310,6 @@ def run(argv: List[str], check: bool = True) -> subprocess.CompletedProcess:
         why = (proc.stderr or "").strip() or f"exit {proc.returncode}"
         raise RootRefused(f"{' '.join(argv[:2])}: {why}")
     return proc
-
-
-def _write_itself(target: str, text: str) -> None:
-    """`write_text` as root: the directory made, the file written."""
-    try:
-        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-        with open(target, "w", encoding="utf-8") as fh:
-            fh.write(text)
-    except OSError as exc:
-        raise RootRefused(f"cannot write {target}: {exc}") from exc
-
-
-def _write_through_sudo(target: str, text: str) -> None:
-    """`write_text` as a person: the missing directory made under root, then the file through `sudo tee`."""
-    parent = os.path.dirname(target) or "."
-    if not os.path.isdir(parent):
-        run(["install", "-d", "-m", "755", parent])
-    try:
-        proc = subprocess.run(as_root(["tee", target]), input=text, text=True,
-                              capture_output=True)
-    except OSError as exc:
-        raise RootRefused(f"cannot write {target}: {exc}") from exc
-    if proc.returncode != 0:
-        why = (proc.stderr or "").strip() or "sudo refused"
-        raise RootRefused(f"cannot write {target}: {why}")
 
 
 def _check(act: Act) -> None:
@@ -312,13 +337,19 @@ def _own(directory: Path) -> Path:
 
 def _script(act: Act, directory: Path) -> str:
     """The shell script that installs each file of `act` from `directory` with its mode, then runs the
-    commands in order, stopping at the first that fails."""
+    commands in order, stopping at the first that fails. A file is installed beside its target, reaches the
+    disk and is moved into its place, so an install that fails part way leaves the file the target had and
+    nothing beside it. The files land in the order the act holds them. The name beside the target is a fixed
+    one: every directory an act installs into is root's alone."""
     lines = ["#!/bin/sh", f"# {act.name}: staged by nxs; sh this file as root to apply it", "set -e"]
     for path in act.files:
         staged = directory / "files" / path.lstrip("/")
         mode = f"{act.modes.get(path, FILE_MODE):04o}"
+        beside = shlex.quote(f"{path}.tmp")
         lines.append(shlex.join(["mkdir", "-p", os.path.dirname(path)]))
-        lines.append(shlex.join(["install", "-m", mode, str(staged), path]))
+        for step in (f"{shlex.join(['install', '-m', mode, str(staged)])} {beside}", f"sync {beside}",
+                     f"mv -f {beside} {shlex.quote(path)}"):
+            lines.append(f"{step} || {{ rm -f {beside}; exit 1; }}")
     lines += [shlex.join(without_bytecode(command)) for command in act.commands]
     return "\n".join(lines) + "\n"
 

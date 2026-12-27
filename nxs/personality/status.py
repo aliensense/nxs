@@ -11,6 +11,7 @@ from typing import List, Mapping, Optional, Tuple
 
 from nxs._generated_constants import NxsMap, RunnerStates
 from nxs.personality.client import exc_detail
+from nxs.personality.description_pod import whole_name
 from nxs.personality.drift import CLICK_SOCKET, HEAD_SOCKET, detect_pod_drift, held_sockets, socket_names
 from nxs.suite.schema import SuiteConfig, PodSpec
 from nxs.personality.state import SuiteState
@@ -59,7 +60,7 @@ def collect_status(cfg: SuiteConfig, state: SuiteState,
         transport = _answering(pod, row, opener)
         row.up = transport is not None
         row.degraded = row.degraded and row.up
-        row.earlier_interface = _try(lambda: _earlier_interface(transport), None) if row.up else None
+        row.earlier_interface = _try(lambda: earlier_interface(transport), None) if row.up else None
         if row.up and row.earlier_interface is None:
             _read_row(row, pod, state, transport, personalities_dir)
         close_client(transport)
@@ -143,7 +144,7 @@ def running_personality(transport) -> str:
     socket runs, "" where it holds none."""
     from nxs.personality.client import running_socket
 
-    name = transport.read_personality_name()
+    name = whole_name(transport)
     if name:
         return name
     runner = _try(lambda: transport.read_runner_state(), RunnerStates.RunnerState.NO_DRIVER)
@@ -152,7 +153,7 @@ def running_personality(transport) -> str:
     return "" if _try(lambda: running_socket(transport), None) is not None else RAM_IMAGE
 
 
-def _earlier_interface(transport) -> Optional[int]:
+def earlier_interface(transport) -> Optional[int]:
     """The release of the earlier host interface the pod serves, which `nxs
     compose` upgrades and no other read of this tool decodes; None for any
     other pod."""
@@ -211,35 +212,45 @@ def _vm_verdict(transport) -> str:
 def _calib_verdict(transport) -> str:
     """Solved-calibration verdict from the device's record: `ok` (every solved
     bucket bound to the running sensor), `unguarded` (solved, no identity),
-    `STALE` (a bucket solved for another sensor), `-` (nothing solved)."""
+    `STALE` (a bucket solved for another sensor), `-` (nothing solved, or a sensor whose name does not read)."""
     from nxs._generated_constants import Calibration as CalConstants
     from nxs.personality.client import SupportsCalibration, active_driver_tag
-    from nxs.personality.click_facts import IDENTITY_M
+    from nxs.personality.served_name import TypeUnread
     if not isinstance(transport, SupportsCalibration):
         return "-"
     record = transport.read_calibration()
     # Costs nothing on an untagged record: `active_driver_tag` short-circuits
     # rather than peeking the device for a comparison that cannot matter.
-    active_tag = active_driver_tag(transport, record)
-    guard_of = CalConstants.BucketGuard
-    solved = False
-    unguarded = False
-    buckets = [(record.bucket_guard(v, active_tag),
-                tuple(record.m[v]) != IDENTITY_M or any(record.b[v]))
-               for v in range(3)]
-    buckets.append((record.bucket_guard(len(record.personality_tags), active_tag),
-                    bool(record.encoder_zero)))
-    for guard, touched in buckets:
-        if guard == guard_of.UNGUARDED and not touched:
-            continue
-        if guard == guard_of.STALE:
-            return "STALE"
-        solved = True
-        unguarded = unguarded or guard == guard_of.UNGUARDED
-    if not solved:
+    try:
+        guards = _solved_guards(record, active_driver_tag(transport, record))
+    except TypeUnread:
+        return "-"
+    if CalConstants.BucketGuard.STALE in guards:
+        return _stale(transport)
+    if not guards:
         return "-"
 
-    return "unguarded" if unguarded else "ok"
+    return "unguarded" if CalConstants.BucketGuard.UNGUARDED in guards else "ok"
+
+
+def _solved_guards(record, active_tag: int) -> set:
+    """The guard of each bucket of `record` that was solved: one bound to a sensor, or one that changes a value."""
+    from nxs._generated_constants import Calibration as CalConstants
+    from nxs.personality.click_facts import IDENTITY_M
+
+    buckets = [(record.bucket_guard(v, active_tag), tuple(record.m[v]) != IDENTITY_M or any(record.b[v]))
+               for v in range(3)]
+    buckets.append((record.bucket_guard(len(record.personality_tags), active_tag), bool(record.encoder_zero)))
+
+    return {guard for guard, touched in buckets if touched or guard != CalConstants.BucketGuard.UNGUARDED}
+
+
+def _stale(transport) -> str:
+    """The verdict on a bucket no name of the running sensor stamped: `STALE`, `-` where its whole name does not
+    read here, since the bucket may be its own."""
+    from nxs.personality.served_name import served
+
+    return "STALE" if served(transport).is_spelt() else "-"
 
 
 class DriftVerdict(str):
@@ -331,7 +342,7 @@ def assets_pin(firmware_dir: str) -> Optional[str]:
 
 def _drift_verdict(pod, state: SuiteState, transport, personalities_dir) -> str:
     """The drift column (`DriftVerdict`), `?` where drift does not read."""
-    from nxs.discovery import load_click_personality
+    from nxs.discovery import compiled_click
     from nxs.personality.converge import panel_hash
 
     try:
@@ -341,7 +352,7 @@ def _drift_verdict(pod, state: SuiteState, transport, personalities_dir) -> str:
             pin, _path, image = firmware_target(pod)
         except (FileNotFoundError, OSError, ValueError):
             pin, image = None, None
-        panel = [(spec, load_click_personality(spec.personality, personalities_dir)().compile(spec.config))
+        panel = [(spec, compiled_click(spec.personality, spec.config, personalities_dir))
                  for spec in pod.sensors]
         drift = detect_pod_drift(pod, panel, transport, state,
                                   panel_hash(panel), pin, image)

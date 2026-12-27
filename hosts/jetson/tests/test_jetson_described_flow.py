@@ -41,22 +41,24 @@ def test_generate_then_compose_with_no_flag_composes_cam1_and_sends_the_qb_nothi
     assert on.clients == [] and on.node.counters() == (0, 0)
     assert ("nxs-module-cam1: describes the streams of cam1 and runs its own graph; compose sends it nothing"
             in said(composed)), composed.said
-    for port in ("cam0", "cam1"):
-        change = _change(on.machine, port)
-        assert change.installed == change.wanted, (port, sorted(change.wanted))
+    change = _change(on.machine, "cam1")
+    assert change.installed == change.wanted, sorted(change.wanted)
+    assert _change(on.machine, "cam0") is None, "cam0's NXS Hub carries no camera, so its port boots no file"
     assert not [end for end in doc["connections"] if end.startswith("host.cam1.frames")]
     assert on.seen("cam1") == [], composed.said
 
 
 def _change(entered, port: str):
-    """The boot-table change of the current generation's port `port`, as its loader reads the machine now."""
+    """The boot-table change of the current generation's port `port`, as the machine stands now, None for a port that
+    boots no file."""
     from nxs import generations
+    from nxs.host import roles
     from nxs.host.solved import HostSolved
 
     generation = generations.current()
     view = generations.View.of(generation, "host", entered.host.family)
     solved = HostSolved.of(generation.root(port), port, entered.package, view)
-    return entered.package.loader().change(port, entered.package.files(solved), None)
+    return roles.boot_change(entered.package, solved)
 
 
 @pytest.mark.parametrize("answers", [True, False])

@@ -31,11 +31,11 @@ ROLE_TRANSLATE, ROLE_RESET, ROLE_CSI = "source-translate", "source-reset", "sour
 #: The six roles of a link source.
 SOURCE_ROLES = (ROLE_ADDRESS, ROLE_GMSL, ROLE_RELEASE, ROLE_TRANSLATE, ROLE_RESET, ROLE_CSI)
 
-#: The thirteen schedule names: the bring-up, the park, the status read, the reset, the sync, the
-#: free run, the gain, the timing, a link's join and its recovery, the output's gate opened and
-#: closed, and a head's reset.
-SCHEDULES = ("up", "park", "status", "reset", "sync", "free", "gain", "timing", "join", "recover", "gate-on",
-             "gate-off", "head-reset")
+#: The fourteen schedule names: the bring-up, the park, the status read, the reset, the sync, the
+#: free run, the gain, the timing, a link's join, its recovery and its listen again while it stays
+#: down, the output's gate opened and closed, and a head's reset.
+SCHEDULES = ("up", "park", "status", "reset", "sync", "free", "gain", "timing", "join", "recover", "relisten",
+             "gate-on", "gate-off", "head-reset")
 
 __all__ = ["CONVERGED", "GAIN", "HEAD_CONFIGURED", "HEAD_PARKED", "HEAD_RETIMED", "HEAD_STARTED", "ROLE_ADDRESS",
            "ROLE_CSI", "ROLE_GMSL", "ROLE_RELEASE", "ROLE_RESET", "ROLE_TRANSLATE", "SCHEDULES", "SLOTS",

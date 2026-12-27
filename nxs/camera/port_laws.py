@@ -58,10 +58,25 @@ class PortProbe(Protocol):
         """The window to link `link` opened on `bus` at the block's settled `address`, closed at exit."""
 
     def isolate(self, bus, link: str, address: int) -> ContextManager:
-        """Every link but `link` held off on `bus` by the block at its settled `address`, restored at exit."""
+        """Every link but `link` held off on `bus` by the block at its settled `address`, yielding whether
+        `link` locked alone; the links given back as it found them at exit, an exit by an exception too."""
+
+    def listen(self, bus, link: str, address: int) -> ContextManager:
+        """Link `link` at a serializer's strap defaults on `bus` by the block at its settled `address`, as a
+        bring-up puts a link to listen, restored at exit. Optional: a block without it leaves the link as
+        it runs."""
+
+    def give_back(self, bus, address: int) -> Tuple[str, ...]:
+        """The links an isolation on `bus` at the block's settled `address` held off and never gave back, as
+        a run killed inside it leaves them, given back as it found them: the links that locked before it and
+        do not lock now, () or None for none. Optional: a block without it gives nothing back."""
 
     def locked(self, bus, address: int) -> Mapping[str, Optional[bool]]:
         """Each link's lock on `bus` at the block's settled `address`, None where the part reports none."""
+
+    def off(self, bus, address: int) -> Tuple[str, ...]:
+        """The links the block at its settled `address` on `bus` runs off, as a bring-up of the other links
+        leaves a link no declaration names. Optional: a block without it runs every link."""
 
 
 class PortLaws(Protocol):
@@ -161,9 +176,6 @@ class OwnerFacts(Protocol):
     def gate_settle_ms(self) -> Optional[int]:
         """The lanes' rest after the gate switches, in ms, on an owner that starts a port together;
         None on the others."""
-
-    def link_owner_depth(self) -> Optional[int]:
-        """The depth a link owner opens its capture session at, None for the frame library's own."""
 
     def needs_stand_in(self) -> bool:
         """Whether a lost link of a pair of one kind takes the other link's stream while it is down."""

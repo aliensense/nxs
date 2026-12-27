@@ -23,7 +23,21 @@ locks (`link`), and on a connector that takes no NXS Hub (`lone_head`), the
 law finds what rides there one place a pass: the link's serializer
 (`source`), an NXS Pod at its
 address with the head its personality names, else an NXS Camera's door,
-else a head its identity register names (`pod`). A declared head is judged
+else a head its identity register names (`pod`). Behind a link each is
+read at the link's alias, which its serializer translates once a bring-up
+wrote the pair. On the port's only link that locks it is read where it
+straps too, since no other link answers there, so a first scan finds it
+before any pair is written and seeds it at the link's aliases. Where
+another link locks too and nothing rides the link at its aliases, the
+block holds the other links off (`PortProbe.isolate`) while the rider is
+read where it straps, then gives them back (`isolated`). A link that does
+not lock again after the give-back has its line (`NOT_BACK`). Links a run
+killed inside that hold left held off are given back before any lock is read
+(`_given_back`). A link the block runs off (`PortProbe.off`), as a bring-up
+of the other link alone leaves it, is read the same way: the block holds the
+other links off, which opens it, its serializer is named and its rider read
+where it straps, and the links are given back (`dark`). A port that runs
+(`laws.runs`) and a dry run hold no link off and give none back. A declared head is judged
 by its identity register, or by trial where its pod's door disowns it
 (`head`), and one that answers as another part keeps its type and says so.
 A declared link that does not lock is tried on its own: its declared
@@ -37,9 +51,10 @@ and is laid as that camera's `chromacity` pin."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import operator
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from ruamel.yaml.scalarint import HexInt
 
@@ -50,9 +65,10 @@ from nxs.camera.declared import ALIAS, DOOR
 from nxs.camera.lone import CAMERA_DOOR
 from nxs.camera.laws import served_part
 from nxs.description import DescriptionError
+from nxs.finding import Finding
 from nxs.personality.pins import CHROMACITY
-from nxs.personality.description_pod import ADDRESS, POD_TYPE, serial_at
-from nxs.laws import Found, Mismatch, Swept, Unverified, trying
+from nxs.personality.description_pod import ADDRESS, POD_TYPE, SERIAL, serial_at
+from nxs.laws import Found, Mismatch, Swept, Unverified, runs, trying
 from nxs.owner import Owner
 from nxs.records.fields import PART_PARAM
 from nxs.roots import RootView
@@ -62,20 +78,43 @@ STRAP = int(NxsDevices.RBDevice.NXS)
 #: Why an NXS Pod's camera door disowns its head, by the door's probe verdict (`NxsMap.ProbeVerdict`).
 DISOWNED = {int(NxsMap.ProbeVerdict.MISMATCH): "its probe mismatched",
             int(NxsMap.ProbeVerdict.SILENT): "its probe heard no device"}
+#: The next step of a link where nothing answers, held alone or not: a rig profile declares what rides it.
+PROFILES = "declare what rides it from a rig profile in /opt/aliensense/profiles/, then nxs compose"
+#: The line of a link that locks beside another with nothing found past its serializer, even with the other
+#: links held off (`isolated`).
+UNREAD = ("{}: nothing answers at the link's aliases, nor where a rider straps with the other links held off; "
+          + PROFILES)
+#: The line of such a link whose lock does not return with the other links held off.
+UNLOCKED_ALONE = "{}: the link does not lock with the other links held off; " + PROFILES
+#: The line of such a link on a port that runs: holding a link off would drop the port's streams.
+STREAMS = ("{}: nothing answers at the link's aliases, and no link is held off while the port streams; "
+           "nxs down {}, then nxs generate")
+#: The line of a link that locked before an isolation and does not lock again once the links are given back.
+NOT_BACK = ("{}: the link did not lock again when the scan gave the links back; check its power and cabling, "
+            "then nxs generate")
+#: The line of such a link on a dry run, which changes nothing on the rig.
+DRY = "{}: nothing answers at the link's aliases; a run holds the other links off to read where its rider straps"
+#: The lines of a link the NXS Hub runs off: read with the other links held off, on a port that runs, whose
+#: streams a held link would drop, and on a dry run.
+OFF_READ = "{}: the NXS Hub runs the link off; the scan read it with the other links held off"
+OFF_STREAMS = ("{}: the NXS Hub runs the link off, and no link is held off while the port streams; "
+               "nxs down {}, then nxs generate")
+OFF_DRY = "{}: the NXS Hub runs the link off; a run holds the other links off to read it"
 
 
 class Place(NamedTuple):
     """Where a head rides: the end it joins (an owner's connector or a link's serializer output), the
     suffix its nodes' names take (`cam0-a`), the label of its lines (`cam0/A`), where a pod and an NXS
     Camera's door answer, and where a bare head's identity register answers, None for each personality's
-    own address. `linked` says whether the place lies behind an NXS Hub's link."""
+    own address, each in the order they are read. `linked` says whether the place lies behind an NXS Hub's
+    link, where the first pod and door addresses are the link's aliases."""
 
     end: str
     suffix: str
     label: str
     pods: Tuple[int, ...]
     doors: Tuple[int, ...]
-    head: Optional[int]
+    heads: Tuple[Optional[int], ...]
     linked: bool
 
 
@@ -128,16 +167,90 @@ def links(view: RootView, name: str, hold) -> List[Found]:
     read, each read once on `hold` at its settled address, the line saying nothing is behind a link that
     declares nothing, then what rides each link that locks (`link`) and the declared head of each that
     does not, tried on its own (`relock`). An NXS Hub no lock of which reads does not answer, and its
-    line says so."""
+    line is its block's own (`blocks.unanswered`), headed by the port."""
     node, address = view.node(name), _settled(view, name)
+    _given_back(view, name, hold, address)  # a link that does not lock again reads down in `states`
     states = _probe(view, name).locked(hold, address)
     if states and all(locked is None for locked in states.values()):
-        return [Found(name, node.type, lines=(f"NXS Hub {node.type} @0x{address:02X} does not answer and is not "
-                                              f"written (check its power and cabling, then generate again)",))]
-    lines = tuple(_unlocked(view, name, letter, locked) for letter, locked in states.items() if not locked)
+        said = blocks.unanswered(node.type)
+        line = (str(Finding(view.root.port, said[0], [said[1]])) if said is not None else
+                f"NXS Hub {node.type} @0x{address:02X} does not answer and is not written (check its power and "
+                f"cabling, then generate again)")
+        return [Found(name, node.type, lines=(line,))]
+    off = _off(view, name, hold, address, states)
+    lines = tuple(_unlocked(view, name, letter, locked) for letter, locked in states.items()
+                  if not locked and letter not in off)
     found = [Found(name, node.type, lines=lines)] if lines else []
+    alone = sum(1 for locked in states.values() if locked) == 1 and None not in states.values()
 
-    return found + [one for letter, locked in states.items() for one in _rides(view, name, letter, locked, hold)]
+    return found + [one for letter, locked in states.items()
+                    for one in (dark(view, name, letter, hold) if letter in off
+                                else _rides(view, name, letter, locked, hold, alone))]
+
+
+def _off(view: RootView, name: str, hold, address: int, states: Mapping[str, Optional[bool]]) -> Tuple[str, ...]:
+    """The links of `states` that do not lock and that the NXS Hub `name` at `address` runs off
+    (`PortProbe.off`); none for a block whose probe states none."""
+    off = getattr(_probe(view, name), "off", None)
+    if off is None:
+        return ()
+
+    return tuple(letter for letter in off(hold, address) if states.get(letter) is False)
+
+
+def dark(view: RootView, name: str, letter: str, hold) -> List[Found]:
+    """What rides link `letter` of the NXS Hub `name`, which the block runs off: the block holds every
+    other link off (`PortProbe.isolate`), which opens the link, with the link put to listen at a serializer's
+    strap defaults (`PortProbe.listen`) where the block can, the link is read as the port's only link
+    that locks (`link`), its serializer named where none is declared and its rider read where it straps,
+    then the block gives the links back as it found them, the NXS Hub's line for each link that does not
+    lock again (`NOT_BACK`). The NXS Hub's line where the port runs (`laws.runs`), whose streams a held
+    link would drop, and on a dry run, which holds nothing off. A link that does not lock alone keeps the
+    line of a link that does not lock, a declared one tried on its own (`relock`)."""
+    node, label = view.node(name), f"{view.root.port}/{letter}"
+    if runs(view.root.name):
+        return [Found(name, node.type, lines=(OFF_STREAMS.format(label, view.root.port),))]
+    if not trying():
+        return [Found(name, node.type, lines=(OFF_DRY.format(label),))]
+    address, serializer, probe = _settled(view, name), _behind(view, name, f"gmsl.{letter}"), _probe(view, name)
+    with contextlib.ExitStack() as held:
+        if getattr(probe, "listen", None) is not None:
+            held.enter_context(probe.listen(hold, letter, address))
+        locked = held.enter_context(probe.isolate(hold, letter, address))
+        found = _opened(view, name, letter, hold, serializer) if locked else []
+    down = [Found(name, node.type, lines=(NOT_BACK.format(f"{view.root.port}/{link}"),))
+            for link in _given_back(view, name, hold, address)]
+    if not locked:
+        unlocked = Found(name, node.type, lines=(_unlocked(view, name, letter, False),))
+        return [unlocked, *down, *relock(view, name, letter, hold)]
+
+    return [Found(name, node.type, lines=(OFF_READ.format(label),)), *found, *down]
+
+
+def _opened(view: RootView, name: str, letter: str, hold, serializer: Optional[str]) -> List[Found]:
+    """What rides link `letter` of the NXS Hub `name` while it is the only link that locks (`link`): where
+    no serializer is declared, the serializer it names and the rider read where it straps behind it."""
+    found = link(view, name, letter, hold, True)
+    if serializer is not None:
+        return found
+
+    return found + _ridden(view, hold, _strapped(_place(view, name, letter, found[0].node)), None)
+
+
+def _given_back(view: RootView, name: str, hold, address: int) -> Tuple[str, ...]:
+    """The links of the NXS Hub `name` at `address` that an isolation left held off, given back
+    (`PortProbe.give_back`): before a lock is read, so the scan starts where a clean run would, and after
+    each isolation. The links that locked before the isolation and do not lock now, () for none. A dry run
+    and a port that runs give nothing back, as they hold nothing off, and so does a block whose probe gives
+    nothing back. A transfer that fails ends the give-back alone: the block keeps its record, and the lock
+    read that follows says what answers."""
+    give_back = getattr(_probe(view, name), "give_back", None)
+    if give_back is None or not trying() or runs(view.root.name):
+        return ()
+    try:
+        return tuple(give_back(hold, address) or ())
+    except OSError:
+        return ()
 
 
 def _settled(view: RootView, name: str) -> int:
@@ -147,11 +260,12 @@ def _settled(view: RootView, name: str) -> int:
     return int(node.pins.get(ADDRESS, node.description.identity.address))
 
 
-def _rides(view: RootView, name: str, letter: str, locked: Optional[bool], hold) -> List[Found]:
-    """What link `letter` of the NXS Hub `name` gives the scan: what rides it where it locks (`link`), its
-    declared head tried on its own where it does not (`relock`), nothing where its lock does not read."""
+def _rides(view: RootView, name: str, letter: str, locked: Optional[bool], hold, alone: bool) -> List[Found]:
+    """What link `letter` of the NXS Hub `name` gives the scan: what rides it where it locks (`link`),
+    `alone` where it is the port's only link that locks and every other link's lock reads, its declared
+    head tried on its own where it does not (`relock`), nothing where its lock does not read."""
     if locked:
-        return link(view, name, letter, hold)
+        return link(view, name, letter, hold, alone)
 
     return relock(view, name, letter, hold) if locked is False else []
 
@@ -205,19 +319,107 @@ def _unlocked(view: RootView, name: str, letter: str, locked: Optional[bool]) ->
     return f"{letter}: link not locked{nothing}"
 
 
-def link(view: RootView, name: str, letter: str, hold) -> List[Found]:
+def link(view: RootView, name: str, letter: str, hold, alone: bool) -> List[Found]:
     """What rides link `letter` of the NXS Hub `name`: its serializer where none is declared (`source`),
-    else what rides the serializer's output (`_ridden`)."""
-    laws = view.node(name).description.laws
+    else what rides the serializer's output (`_ridden`). A rider is read at the link's alias. On the
+    port's only link that locks (`alone`) it is read where it straps too, since no other link's rider
+    answers there and a serializer whose power came up holds no pair until a bring-up writes one. Where
+    another link locks too and nothing is found past a declared serializer, it is read where it straps
+    with the other links held off (`isolated`)."""
     serializer = _behind(view, name, f"gmsl.{letter}")
     if serializer is None:
-        return source(name, letter, laws.serializer(), view.root.port)
-    aliases = laws.aliases()[letter]
-    suffix = f"{view.root.port}-{letter.lower()}"
-    place = Place(f"{serializer}.csi", suffix, f"{view.root.port}/{letter}", (int(aliases.pod),),
-                  (int(aliases.door), CAMERA_DOOR), int(aliases.head), True)
+        return source(name, letter, view.node(name).description.laws.serializer(), view.root.port)
+    place = _place(view, name, letter, serializer)
+    rider = _behind(view, serializer, "csi")
+    if alone:
+        return _ridden(view, hold, _strapped(place), rider)
+    found = _ridden(view, hold, place, rider)
+    if found or rider is not None:
+        return found
 
-    return _ridden(view, hold, place, _behind(view, serializer, "csi"))
+    return isolated(view, name, letter, hold, place)
+
+
+def _place(view: RootView, name: str, letter: str, serializer: str) -> Place:
+    """The place behind the serializer `serializer` of link `letter` of the NXS Hub `name`: read at the
+    link's aliases."""
+    aliases = view.node(name).description.laws.aliases()[letter]
+
+    return Place(f"{serializer}.csi", f"{view.root.port}-{letter.lower()}", f"{view.root.port}/{letter}",
+                 (int(aliases.pod),), (int(aliases.door),), (int(aliases.head),), True)
+
+
+def _strapped(place: Place) -> Place:
+    """`place` read where its rider straps too, after the link's aliases."""
+    return place._replace(pods=(*place.pods, STRAP), doors=(*place.doors, CAMERA_DOOR), heads=(*place.heads, None))
+
+
+def isolated(view: RootView, name: str, letter: str, hold, place: Place) -> List[Found]:
+    """What rides link `letter` of the NXS Hub `name`, at `place`, where another link locks too and
+    nothing answers at the link's aliases: the NXS Hub's block holds every other link off
+    (`PortProbe.isolate`), the rider is read at the aliases and where it straps (`_ridden`), then the
+    block gives the links back as it found them, the NXS Hub's line for each link that does not lock again
+    (`NOT_BACK`). The serializer's line where nothing answers, where the link does not lock alone, where
+    the port runs (`laws.runs`), whose streams a held link would drop, and on a dry run, which holds
+    nothing off."""
+    serializer = place.end.split(".")[0]
+    if runs(view.root.name):
+        line = STREAMS.format(place.label, view.root.port)
+    elif not trying():
+        line = DRY.format(place.label)
+    else:
+        address = _settled(view, name)
+        with _probe(view, name).isolate(hold, letter, address) as locked:
+            found = _ridden(view, hold, _strapped(place), None) if locked else []
+        down = [Found(name, view.node(name).type, lines=(NOT_BACK.format(f"{view.root.port}/{link}"),))
+                for link in _given_back(view, name, hold, address)]
+        if found:
+            return found + down
+        line = (UNREAD if locked else UNLOCKED_ALONE).format(place.label)
+        return [Found(serializer, view.node(serializer).type, lines=(line,)), *down]
+
+    return [Found(serializer, view.node(serializer).type, lines=(line,))]
+
+
+def link_of(view: RootView, pod_node: str) -> Optional[str]:
+    """The label of the NXS Hub's link the NXS Pod `pod_node` rides behind its serializer (`cam0/A`), None
+    where it rides none, or the block there states no bus operations at scan time."""
+    serializer = view.tree.get(pod_node, (None, None))[0]
+    name, port = view.tree.get(serializer, (None, None)) if serializer is not None else (None, None)
+    if name is None or not str(port).startswith("gmsl.") or _probe(view, name) is None:
+        return None
+
+    return f"{view.root.port}/{str(port).rpartition('.')[2]}"
+
+
+def strapped(view: RootView, hold, pod_node: str,
+             act: Callable[[int], Any]) -> Optional[Tuple[Any, Tuple[str, ...]]]:
+    """`act(address)` on the declared NXS Pod `pod_node` behind a link of an NXS Hub, at the address every
+    NXS Pod straps, while no other NXS Pod answers there: on the port's only link that locks as it is, else
+    with the other links held off (`PortProbe.isolate`) and then given back as they were. The act's answer,
+    None where it did not run, and the lines of what kept it from running and of each link that does not
+    lock again (`NOT_BACK`). None where the link's lock does not read, as an NXS Hub that does not answer
+    leaves it: nothing there says whether the link locks."""
+    serializer = view.tree[pod_node][0]
+    name, port = view.tree[serializer]
+    letter = str(port).rpartition(".")[2]
+    label, address = link_of(view, pod_node), _settled(view, name)
+    _given_back(view, name, hold, address)
+    states = _probe(view, name).locked(hold, address)
+    if states.get(letter) is None:
+        return None
+    if not states[letter]:
+        return None, (f"{label}: the link does not lock; check its power and cabling",)
+    if sum(1 for locked in states.values() if locked) == 1:
+        return act(STRAP), ()
+    with _probe(view, name).isolate(hold, letter, address) as locked:
+        answer = act(STRAP) if locked else None
+    down = tuple(NOT_BACK.format(f"{view.root.port}/{link}") for link in _given_back(view, name, hold, address))
+    if not locked:
+        return None, (f"{label}: the link does not lock with the other links held off; check its power and "
+                      f"cabling", *down)
+
+    return answer, down
 
 
 def source(nxs_hub_node: str, letter: str, part: str, port: str) -> List[Found]:
@@ -232,7 +434,7 @@ def lone_head(view: RootView, hold, taken: Optional[str]) -> List[Found]:
     """What rides the owner's connector with no NXS Hub on it: the node `taken` there judged, or what
     answers on the connector's own bus where none is (`_ridden`)."""
     port = view.root.port
-    place = Place(f"{view.root.owner}.{port}", port, port, tuple(pod_addresses()), (CAMERA_DOOR,), None,
+    place = Place(f"{view.root.owner}.{port}", port, port, tuple(pod_addresses()), (CAMERA_DOOR,), (None,),
                   False)
 
     return _ridden(view, hold, place, taken)
@@ -246,7 +448,7 @@ def _ridden(view: RootView, hold, place: Place, rider: Optional[str]) -> List[Fo
     if view.node(rider).type == POD_TYPE:
         return head(view, hold, place, rider)
 
-    return _judged(view, rider, place.label, identified(hold, place.head))
+    return _judged(view, rider, place.label, _identified_at(hold, place))
 
 
 def pod(view: RootView, hold, place: Place) -> List[Found]:
@@ -255,22 +457,26 @@ def pod(view: RootView, hold, place: Place) -> List[Found]:
     identity register names."""
     answered = scan_reads.answering_pod(hold, place.pods)
     if answered is None:
-        return _door(view, hold, place) or _camera(place, place.end, identified(hold, place.head))
+        return _door(view, hold, place) or _camera(place, place.end, _identified_at(hold, place))
     name = f"nxs-pod-{place.suffix}"
-    beside = None if place.linked else identified(hold, place.head)
-    found = Found(name, POD_TYPE, _pins(place, answered.address), {f"{name}.ser": (place.end,)},
+    beside = None if place.linked else _identified_at(hold, place)
+    found = Found(name, POD_TYPE, _pins(place, answered), {f"{name}.ser": (place.end,)},
                   tuple(f"{name}: {line}" for line in answered.lines))
 
-    return [found, *discovery.found_click(name, answered.click), *_camera(place, f"{name}.head", beside or answered.camera)]
+    return [found, *discovery.found_click(name, answered.click, answered.click_bus),
+            *_camera(place, f"{name}.head", beside or answered.camera)]
 
 
-def _pins(place: Place, address: int) -> Dict[str, int]:
-    """The pins of an NXS Pod answering at `address` at `place`: behind a link its alias pair, on a
-    connector its address where that is not the strap. Each is written in hex."""
+def _pins(place: Place, answered: scan_reads.Pod) -> Dict[str, Any]:
+    """The pins of the NXS Pod `answered` at `place`: behind a link the link's alias pair, wherever it
+    answered, on a connector its address where that is not the strap, each written in hex; then its
+    serial where it reads one that is not all zeros, as a chip whose serial was never written reads."""
     if place.linked:
-        return {ALIAS: HexInt(address), DOOR: HexInt(address + 1)}
+        pins: Dict[str, Any] = {ALIAS: HexInt(place.pods[0]), DOOR: HexInt(place.doors[0])}
+    else:
+        pins = {ADDRESS: HexInt(answered.address)} if answered.address != STRAP else {}
 
-    return {ADDRESS: HexInt(address)} if address != STRAP else {}
+    return {**pins, SERIAL: answered.serial} if answered.serial.strip("0") else pins
 
 
 def _camera(place: Place, end: str, compatible: Optional[str], lines: Tuple[str, ...] = ()) -> List[Found]:
@@ -318,6 +524,12 @@ def head(view: RootView, hold, place: Place, pod_node: str) -> List[Found]:
     tried = trial.trial(view, hold, camera, trial.candidates(answered.camera, first=declared))
 
     return _tried(view, camera, place.label, tried, (f"{said}; trying the shipped cam personalities", *tried.lines))
+
+
+def _identified_at(hold, place: Place) -> Optional[str]:
+    """The compatible a bare head's identity register names at `place`, at the first of its addresses
+    where one cam personality's reads its id (`identified`); None for none."""
+    return next((named for at in place.heads if (named := identified(hold, at)) is not None), None)
 
 
 def identified(hold, at: Optional[int] = None) -> Optional[str]:

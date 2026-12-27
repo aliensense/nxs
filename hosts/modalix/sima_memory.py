@@ -13,7 +13,7 @@ buffer takes 52.9 MB for a 1080p RAW10 frame, and three channels fill the
 1.8 GB pool. At 32 MiB, still past the longest run measured (12 frames,
 31 MB), four channels and their ISP contexts fit. The drivers are built
 into the kernel, so the guard is a module parameter written at run time:
-the package's udev rule writes it as each capture node appears."""
+this package's udev rule writes it as each capture node appears."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from typing import Optional
 GUARD_PARAMETER = "sys/module/simaai_v4l2_video/parameters/video_guard_mb"
 #: The guard after each channel's scratch buffer, MiB, a parameter of the DMA driver.
 SCRATCH_PARAMETER = "sys/module/dw_axi_dmac_platform/parameters/scratch_guard_mb"
-#: The guard the host runs, MiB, the one the package's udev rule writes.
+#: The guard the host runs, MiB, the one this package's udev rule writes.
 GUARD_MB = 32
 #: The buffers the video driver allocates a channel, its floor.
 CAPTURE_BUFFERS = 8

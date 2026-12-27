@@ -5,7 +5,7 @@
 node routes the port's streams, each stream's node takes its stream's format, and each stream's virtual
 channel takes the format the nodes run on the receiver's pixel interface, the DMA bridge's channel and the
 capture node. The receiver runs in camera mode, its pixel interfaces following each camera's line and frame.
-A stream's format is its place's settled mode as a row of the port's capture table (`HostSolved.mode`)."""
+A stream's format is its place's settled mode as a row of the port's capture table (`HostSolved.moded`)."""
 
 from __future__ import annotations
 
@@ -13,11 +13,12 @@ import glob
 import os
 import re
 import subprocess
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Tuple
 
 from nxs import store
 from nxs.host import record
 from nxs.host.capture_node import MONO, VIDEO4LINUX, format_text, media_code
+from nxs.host.media import MediaTools, Run
 from nxs.host.streams import Form
 
 from . import numbering, sima_frames, sima_memory, sima_tuning
@@ -37,11 +38,6 @@ FOURCC = {("rggb", 8): "RGGB", ("bggr", 8): "BA81", ("gbrg", 8): "GBRG", ("grbg"
           ("rggb", 10): "RG10", ("bggr", 10): "BG10", ("gbrg", 10): "GB10", ("grbg", 10): "BA10",
           ("rggb", 12): "RG12", ("bggr", 12): "BG12", ("gbrg", 12): "GB12", ("grbg", 12): "BA12",
           (MONO, 8): "GREY", (MONO, 10): "Y10 ", (MONO, 12): "Y12 "}
-#: A pad's format as media-ctl prints it: a Bayer code, or a monochrome door's.
-_PAD_FORMAT = re.compile(r"fmt:(?:S([A-Z]{4})|Y)(\d+)_1X\d+/(\d+)x(\d+)")
-
-#: One format a node runs: its Bayer phase (`MONO` for a monochrome door's), its depth, width and height.
-Run = Tuple[str, int, int, int]
 
 
 def apply(package: HostPackage, solved: HostSolved, run=subprocess) -> List[str]:
@@ -50,7 +46,7 @@ def apply(package: HostPackage, solved: HostSolved, run=subprocess) -> List[str]
     RuntimeError names what the pipeline lacks, and SiMa's file the hosted 3A needs where a colour link
     rides, before any command runs."""
     port, csi = solved.port, int(solved.connector.boot["csi"])
-    streams = _moded(solved)
+    streams = solved.moded(routed(solved.port, solved.streams))
     colour = any(not monochrome(stream) for stream, _row in streams.values())
     why = sima_tuning.refusal(str(package.on_machine("/"))) if colour else None
     if why is not None:
@@ -111,11 +107,8 @@ def adapter(package: HostPackage, bus: str) -> int:
     return int(found.group(1)) if found else -1
 
 
-class _Tools:
-    """The V4L2 tools the pipeline runs, through `run`."""
-
-    def __init__(self, run) -> None:
-        self._run = run
+class _Tools(MediaTools):
+    """The V4L2 tools the pipeline runs, through `run`, with the Modalix's own steps over them."""
 
     def media_device(self, package: HostPackage, receiver: str) -> Tuple[str, str]:
         """The media device whose graph holds the receiver, and the receiver's sub-device node."""
@@ -160,54 +153,6 @@ class _Tools:
             self.ctl(media, "-V", f'"{bridge}":{vc}/{vc} {pad_format}')
             self.checked(["v4l2-ctl", "-d", f"/dev/video{ids[vc]}", f"--set-fmt-video=width={width},"
                           f"height={height},pixelformat={FOURCC[runs[name][:2]]}"])
-
-    def pad_format(self, media: str, pad: str) -> Run:
-        """A pad's raw format: its Bayer phase, `MONO` for a monochrome door's, then its depth, width and
-        height."""
-        out = self.ctl(media, "--get-v4l2", pad)
-        match = _PAD_FORMAT.search(out)
-        if not match:
-            raise RuntimeError(f"{pad} reports no raw format: {out.strip() or 'nothing'}")
-        phase = match.group(1).lower() if match.group(1) else MONO
-        return phase, int(match.group(2)), int(match.group(3)), int(match.group(4))
-
-    def entity(self, media: str, name: str) -> Optional[str]:
-        """The device node of an entity of the media graph, None when the graph has no such entity."""
-        lines = self.ctl(media, "-e", name).strip().splitlines()
-        return lines[0] if lines and lines[0].startswith("/dev/") else None
-
-    def ctl(self, media: str, *args: str) -> str:
-        return self.checked(["media-ctl", "-d", media, *args])
-
-    def checked(self, argv: List[str]) -> str:
-        """A V4L2 tool's output; a RuntimeError names its failure."""
-        try:
-            proc = self._run.run(argv, capture_output=True, text=True)
-        except OSError as exc:
-            raise RuntimeError(f"{argv[0]} does not run ({exc.strerror or exc})\n"
-                               f"  - sudo apt install v4l-utils") from exc
-        if proc.returncode != 0:
-            why = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"exit {proc.returncode}"
-            raise RuntimeError(f"{' '.join(argv)}: {why.splitlines()[-1]}")
-        return proc.stdout or ""
-
-
-def _moded(solved: HostSolved) -> Dict[str, Tuple[Stream, object]]:
-    """The streams of the port a camera link rides, by link, each with its mode's row of the port's table;
-    a RuntimeError names a link that runs no mode or a mode without a row."""
-    moded = {}
-    for stream in routed(solved.port, solved.streams):
-        name, placed = solved.links.get(stream.index), solved.placed.get(stream.index, {})
-        if name is None:
-            continue
-        if not placed.get("mode"):
-            raise RuntimeError(f"link {name} runs no mode")
-        found = solved.mode(stream.index)
-        if found is None:
-            raise RuntimeError(f"link {name}: the port's mode table carries no row for {placed['mode']}")
-        moded[name] = (stream, found[1])
-
-    return moded
 
 
 def _client(package: HostPackage, solved: HostSolved, stream: Stream) -> Tuple[str, str]:

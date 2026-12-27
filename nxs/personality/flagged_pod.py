@@ -29,23 +29,26 @@ def with_pod(args: argparse.Namespace, pod: Optional[str], what: str,
              handler: Callable[[object, argparse.Namespace], int], *,
              mutating: bool = False, needs_device: bool = True,
              alone: Optional[Callable[[object, argparse.Namespace], bool]] = None,
-             refusal: Optional[Callable[[object, argparse.Namespace], Optional[str]]] = None) -> int:
+             refusal: Optional[Callable[[object, argparse.Namespace], Optional[str]]] = None,
+             strapped: Optional[Callable[[argparse.Namespace, Callable], Optional[int]]] = None) -> int:
     """Open the pod `pod` names (else the one `args`'s flags address), hold
     it to this tool's contract and firmware unless `what` is exempt, and run
     `handler(client, args)`. A silent pod is refused before `handler` runs
     where it `needs_device`, unless `alone` says the device answers without
     a pod door (an NXS Camera's door). Where `refusal` gives a refusal's
     text, the device that answers in the pod's place refuses the program
-    before a byte reaches it. Any other program that needs no device tries
-    anyway."""
+    before a byte reaches it. Where `strapped` answers a status, the
+    program ran on the silent pod where it straps. Any other program that
+    needs no device tries anyway."""
     args.pod = pod
     t = _opened(args)
     if what not in GATE_EXEMPT:
-        _require_supported_version(t)
+        _require_supported_version(t, args)
         _require_firmware(t, args)
     if pod is None and mutating:
         warn_if_suite_managed(args)
-    if not _answers(t, args, alone) and (silent := _silent(t, args, what, needs_device, refusal)) is not None:
+    if not _answers(t, args, alone) and (silent := _silent(t, args, what, needs_device, refusal,
+                                                         strapped, handler)) is not None:
         return silent
     rc = _handled(t, args, handler)
     if t.link_dropped():
@@ -87,14 +90,19 @@ def _answers(t, args: argparse.Namespace,
 
 
 def _silent(t, args: argparse.Namespace, what: str, needs_device: bool,
-            refusal: Optional[Callable[[object, argparse.Namespace], Optional[str]]]) -> Optional[int]:
-    """A silent pod's end: the process ends in `refusal`'s line or the unanswered link's, 1 where the program
-    `needs_device`, else None once the note that `what` runs anyway is said."""
+            refusal: Optional[Callable[[object, argparse.Namespace], Optional[str]]],
+            strapped: Optional[Callable[[argparse.Namespace, Callable], Optional[int]]] = None,
+            handler: Optional[Callable[[object, argparse.Namespace], int]] = None) -> Optional[int]:
+    """A silent pod's end: the process ends in `refusal`'s line, else the status of `handler` run where the
+    pod straps (`strapped`), else the unanswered link's line; 1 where the program `needs_device`, else None
+    once the note that `what` runs anyway is said."""
     from nxs.personality.pod_cli import _not_found_hint, _probe_detail, _unanswered
 
     refused = refusal(t, args) if refusal is not None else None
     if refused is not None:
         sys.exit(refused)
+    if strapped is not None and (status := strapped(args, handler)) is not None:
+        return status
     unanswered = _unanswered(t, args)
     if unanswered is not None:
         sys.exit(unanswered)
@@ -145,8 +153,16 @@ def warn_if_suite_managed(args):
     """One stderr note when a flag-addressed program or set changes a
     declared pod. Best-effort: a missing or broken declaration never blocks
     the manual path."""
-    from nxs._generated_constants import CyphalDefaults
     from nxs.suite.nodes import suite_managed_note
+
+    pod = _declared_at(args)
+    if pod is not None:
+        print(suite_managed_note(pod), file=sys.stderr)
+
+
+def _declared_at(args) -> Optional[str]:
+    """The declared NXS Pod the route flags of `args` address, None for none."""
+    from nxs._generated_constants import CyphalDefaults
     from nxs.personality import pods
     from nxs.suite.schema import LinkSpec
 
@@ -160,27 +176,28 @@ def warn_if_suite_managed(args):
     else:
         target = LinkSpec(transport='cyphal-serial', port=args.port)
     # The manual path is never blocked: a declaration that fails in a way the
-    # lookup does not name broken still costs only the note.
+    # lookup does not name broken reads as none.
     try:
-        pod = pods.at(target)
+        return pods.at(target)
     except Exception:
-        return
-    if pod is not None:
-        print(suite_managed_note(pod), file=sys.stderr)
+        return None
 
 
-def _require_supported_version(t) -> None:
+def _require_supported_version(t, args) -> None:
     """Exit if the device's register-map contract differs from this tool's:
-    an earlier interface's line ends in `nxs compose`, which upgrades it,
-    another MAJOR's in a matching nxs. I2C serves `RELEASE`; the Cyphal
-    transports have none and are skipped."""
+    an earlier interface's line ends in the step that updates its firmware,
+    `nxs compose` for a declared NXS Pod and `nxs generate`, which declares
+    it, for one no declaration names; another MAJOR's line ends in a
+    matching nxs. I2C serves `RELEASE`; the Cyphal transports have none and
+    are skipped."""
     from nxs.personality.firmware import Skew, contract_verdict
 
     mm = contract_verdict(t)
     if mm is None:
         return
     if mm.skew is Skew.EARLIER:
-        sys.exit(f"nxs: {mm.text} — nxs compose")
+        step = "nxs compose" if getattr(args, "pod", None) or _declared_at(args) else "nxs generate"
+        sys.exit(f"nxs: the NXS Pod runs firmware of an earlier interface — {step}")
     sys.exit(f"nxs: {mm.text} — use a matching nxs (`nxs describe <nxs-pod>` for details).")
 
 

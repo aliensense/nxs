@@ -23,9 +23,11 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 from nxs._generated_constants import NxsDevices, NxsMap
 from nxs.personality import transports
+from nxs.personality.capabilities import stated_bus
 from nxs.description import (REQUIRED, Description, DescriptionError, device_ports, device_values, from_records,
                              of_type, offered)
 from nxs.personality.pins import CHROMACITY, HOST_ADDRESS, is_camera
+from nxs.personality.served_name import Served, TypeUnread, served
 from nxs.device_library import RUNNER_LIBRARY, library_path  # noqa: F401
 from nxs.records.present import RowPresentation
 from nxs.records.identity import IdentityHead
@@ -42,11 +44,15 @@ _MUX_CHILD_NAME = re.compile(r"^i2c-(\d+)-mux\b")
 @dataclass
 class Answer:
     """A pod that answered, with what it reported of itself (blank where a
-    read raised), and the bus and address an I²C sweep found it at."""
+    read raised), and the bus and address an I²C sweep found it at. `click_bus` is the bus its Click runs
+    on where the Click's personality does not start with it (`capabilities.stated_bus`)."""
 
     serial: str = ""
     fw_version: str = ""
     personality: str = ""
+    #: Why the Click it runs has no `personality` here, "" where it has one or runs none.
+    unread: str = ""
+    click_bus: str = ""
     bus: str = ""
     address: Optional[int] = None
 
@@ -67,6 +73,23 @@ def i2c_buses() -> List[str]:
     return [b for b in buses if os.path.basename(os.path.realpath(b)) not in mux_parents]
 
 
+def _reported(transport) -> Answer:
+    """What the pod on the open `transport` reports of itself, up to the first read that raises."""
+    answer = Answer()
+    try:
+        raw = transport.read_serial()
+        answer.serial = raw.hex() if raw else ""
+        answer.fw_version = transport.read_fw_version() or ""
+        answer.personality = answered_type(transport)
+        answer.click_bus = stated_bus(transport)
+    except TypeUnread as unread:
+        answer.unread = str(unread)
+    except Exception:
+        pass
+
+    return answer
+
+
 def inspect(transport, answers: Optional[Callable[[object], bool]] = None) -> Optional[Answer]:
     """What answered on an open transport, `answers(transport)` deciding
     presence (one probe by default); None when nothing did. What the pod
@@ -79,15 +102,7 @@ def inspect(transport, answers: Optional[Callable[[object], bool]] = None) -> Op
             return None
         if not alive:
             return None
-        answer = Answer()
-        try:
-            raw = transport.read_serial()
-            answer.serial = raw.hex() if raw else ""
-            answer.fw_version = transport.read_fw_version() or ""
-            answer.personality = transport.read_personality_name() or ""
-        except Exception:
-            pass
-        return answer
+        return _reported(transport)
     finally:
         try:
             transport.close()
@@ -317,15 +332,54 @@ def port_rows(node_type: str = MODULE_TYPE) -> Tuple[Parameter, ...]:
     return PORT_ROWS.get(POD_TYPES[node_type][1], ())
 
 
+def running_click(client) -> Optional[str]:
+    """The type of the click personality a pod runs, among those this host holds; None for another."""
+    from nxs.discovery import click_personality_for
+
+    return click_personality_for(served(client))
+
+
+def answered_type(client) -> str:
+    """The type a sweep names the click personality a pod runs by: the one this host holds, else the one the
+    image names, else its name; "" where the pod runs none. TypeUnread where the read of its type failed: its 8
+    letters may be another one's."""
+    from nxs.discovery import click_personality_for
+
+    runs = served(client)
+    if runs.unread:
+        raise TypeUnread(runs)
+
+    return (click_personality_for(runs) or runs.type or runs.name) if runs.name else ""
+
+
+def whole_name(client) -> str:
+    """The name of the click personality a pod runs: whole where the pod serves it whole or this host holds
+    the personality, else as its type spells it (`Served.spelled`); "" where it runs none."""
+    runs = served(client)
+
+    return known_name(runs) or runs.spelled()
+
+
+def known_name(runs: Served) -> str:
+    """The whole name of the click personality `runs` where this host knows it: served whole, or carried by the
+    personality of its type this host holds; "" where it does not."""
+    from nxs.discovery import carried_name, click_personality_for
+
+    if not runs.cut:
+        return runs.name
+    held = click_personality_for(runs)
+
+    return (carried_name(held) if held is not None else None) or ""
+
+
 def running_row(client, name: str) -> Optional[Parameter]:
     """The row `name` of the click personality a pod runs, from that
     personality's description; None where no installed personality is the
     one the pod runs, or it has no such row."""
     from nxs.description import UnknownType
-    from nxs.discovery import click_personality_for
 
     try:
-        module = click_personality_for(client.read_personality_name())
+        module = running_click(client)
         return of_type(module).row(name) if module else None
     except (KeyError, UnknownType, DescriptionError):
         return None

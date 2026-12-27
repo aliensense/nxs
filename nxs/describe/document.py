@@ -7,14 +7,16 @@ A root is read from what its holder reads of it (`holder.RootRead`): its
 verdict and each resource's bit from its Context with its link errors'
 total, each node's slice and
 values, and each node's facts from its block's report (`blocks.reported`)
-over what the root saw of it. A type is what a node of it offers a
-declaration, from its description alone. Every object is open: a reader
-ignores a key it does not know."""
+over what the root saw of it, and each CSI output the graph image its root
+runs states a row for, its lanes and lane rate (`csi_outputs`). A type is what
+a node of it offers a declaration, from its description alone. Every
+object is open: a reader ignores a key it does not know."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Collection, Dict, Mapping, Optional, Sequence, Tuple
 
 from nxs import _libnxs_context as context
 from nxs import _libnxs_graph as libgraph
@@ -22,16 +24,16 @@ from nxs import _libnxs_root as libroot
 from nxs import blocks, ports, store
 from nxs import generations as kept
 from nxs._generated_constants import NxsDriverImage, NxsMap
-from nxs.describe.findings import differs
+from nxs.describe.findings import STOPPED_NEXT, differs
 from nxs.describe.findings import findings as rig_findings
-from nxs.describe.findings import unread
+from nxs.describe.findings import not_running, unread
 from nxs.description import (Description, direction_word, display, named_values, number, port_type_word,
                              unit_of)
 from nxs.description import of_type as description_of
 from nxs.description_connectors import members
 from nxs.personality.description_pod import POD_TYPES
 from nxs.finding import Finding, as_data
-from nxs.roots import resources
+from nxs.roots import Root, RootView, resources
 from nxs.roots import resources as resources_of
 from nxs.suite import schema
 from nxs.suite.nodes import end_text
@@ -50,29 +52,38 @@ GRAPH_STATES = {"read": "present", "silent": "absent"}
 #: The root states a root is well in.
 WELL = ("up", "parked")
 #: The keys of a root's node that its own document carries.
-NODE_KEPT = ("resource", "state", "values", "age_ms", "report")
+NODE_KEPT = ("resource", "state", "values", "age_ms", "report", "csi_outputs")
 #: The works of a root's snapshot that are a bring-up in hand.
 BRINGING = (libroot.Work.UP, libroot.Work.BRING, libroot.Work.REJOIN)
-#: The next command a stopped bring-up names.
-STOPPED_NEXT = "nxs compose"
 #: The why of a resource lost under its running root (`holder.RootRead.lost`).
 LOST = "the link went down"
 
 
-def rig(generation: Optional[kept.Generation], reads: Mapping[str, Any], resident: bool, path: str) -> Dict[str, Any]:
+def rig(generation: Optional[kept.Generation], reads: Mapping[str, Any], resident: bool, path: str,
+        live: Optional[Mapping[str, Any]] = None, silent: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """The `rig` document: the declaration at `path` by its hash and whether
     it differs from the one `generation` recorded, whether nxsd holds the
-    roots, each root of `generation` as `reads` read it, without `nxs`, each
+    roots, each root of `generation` as `reads` read it on its `live` root
+    where one is given (`root`), without `nxs`, each
     Cyphal device the declaration declares as it answers now, and every
     finding. A generation an earlier release recorded is its finding
-    alone: none of its roots, nodes or subsystems is read."""
+    alone: none of its roots, nodes or subsystems is read. `silent` is the
+    silence of each root one of whose blocks does not answer, whose finding
+    stands for every node of that root: none behind that block is read."""
     from nxs.schemas import RELEASE
 
     declared = _bytes(path)
     found = rig_findings(generation, path)
     read = generation if generation is not None and unread(generation) is None else None
-    roots = _rig_roots(read, reads, resident)
-    nodes = {node.name: _alone(node, block, resident, found) for node, block in _unreached(read)}
+    silent = silent or {}
+    roots = _rig_roots(read, reads, resident, live or {}, silent)
+    found += [each.finding for each in silent.values()]
+    found += [each for name, entry in roots.items() if name not in silent
+              for each in not_running(read, name, entry, reads[name])]
+    unjudged = {node for name in silent for node in read.root(name).tree}
+    nodes = {node.name: _alone(node, block, resident, found) if node.name not in unjudged else
+             {"type": node.module, "lines": []} for node, block in _read_now(read)}
+    found += _losses(path, read, resident, unjudged)
     devices = _devices(path, found)
     doc = {"nxs": RELEASE, "ok": not found and all(entry["ok"] for entry in roots.values()),
            "declaration": _declaration(generation, path, declared),
@@ -81,11 +92,16 @@ def rig(generation: Optional[kept.Generation], reads: Mapping[str, Any], residen
     return {**doc, **_rig_parts(generation, read, path, roots, nodes, devices)}
 
 
-def _rig_roots(read: Optional[kept.Generation], reads: Mapping[str, Any], resident: bool) -> Dict[str, Any]:
-    """Each root of `read` as `reads` read it, without `nxs`; none where no generation is read."""
-    roots = {name: root(read, name, reads[name], resident) for name in reads} if read else {}
-    for entry in roots.values():
+def _rig_roots(read: Optional[kept.Generation], reads: Mapping[str, Any], resident: bool,
+               live: Mapping[str, Any], silent: Mapping[str, Any]) -> Dict[str, Any]:
+    """Each root of `read` as `reads` read it on its `live` root, without `nxs`; none where no generation is
+    read. The finding of a root's silent block is the rig's, and stands in no root's entry."""
+    roots = {name: _root(read, name, reads[name], resident, live=live.get(name), silent=silent.get(name))
+             for name in reads} if read else {}
+    for name, entry in roots.items():
         del entry["nxs"]
+        if name in silent:
+            entry["findings"] = []
 
     return roots
 
@@ -156,22 +172,50 @@ def box_document(box) -> Dict[str, Any]:
     return {"type": box.type, "nodes": list(box.nodes), "ports": dict(box.ports)}
 
 
-def root(generation: kept.Generation, name: str, read: Any, resident: bool) -> Dict[str, Any]:
+def root(generation: kept.Generation, name: str, read: Any, resident: bool,
+         detailed: Optional[str] = None, live: Any = None, silent: Any = None) -> Dict[str, Any]:
+    """`_root` as a document of its own, where the finding of a port that does not run (`findings.not_running`) is the root's: in
+    the `rig` document it is the rig's. A stopped bring-up the holder tells of stands as `ended`, with its reason and
+    its step, and no finding says it again."""
+    doc = _root(generation, name, read, resident, detailed, live, silent)
+    if silent is None and "ended" not in doc:
+        doc["findings"] = [*doc["findings"], *as_data(not_running(generation, name, doc, read))]
+
+    return doc
+
+
+def _root(generation: kept.Generation, name: str, read: Any, resident: bool,
+          detailed: Optional[str] = None, live: Any = None, silent: Any = None) -> Dict[str, Any]:
     """The `root` document of the root `name` of `generation` as `read`
     (`holder.RootRead`) read it: its owner, its state from its Context's
     verdict, each resource by its bit, and each node below the owner with
-    its block's report. `resident` is whether nxsd holds the root."""
+    its block's report. `resident` is whether nxsd holds the root. `live` is
+    the composed root of the live image the holder runs (`Holder.live`),
+    where it runs one: each node's `csi_outputs` are read from its image,
+    else from the generation's. The node `detailed` alone is read further
+    (`_seen`), on `live`. `silent` is the silence of a block of the root that
+    does not answer: its finding is the root's one finding, since nobody can
+    judge what stands behind it, and its fact the refusal of a bring-up that
+    stopped there. RecordError, naming the root, for a stored image a reader
+    refuses."""
     from nxs.schemas import RELEASE
 
+    _readable(generation, name)
     composed = generation.root(name)
     record = read.record
     resources = _resources(composed, record)
     declaration = schema.load(str(generation.declaration_file()))
     findings: list = []
-    nodes = {node: _node(generation, declaration, composed, node, read, resources, resident, findings)
+    nodes = {node: _node(generation, declaration, composed, node, read, resources, resident, findings,
+                         node == detailed, live)
              for node in composed.tree if node != read.owner}
-    ends = _snapshot(read.snapshot)
+    for node, held in csi_outputs((live or composed).image, name).items():
+        if node in nodes:
+            nodes[node]["csi_outputs"] = held
+    ends = _snapshot(read.snapshot, silent)
+    findings = findings if silent is None else [silent.finding]
     whys = {**_stopped(composed, record, ends), **_whys(generation, declaration, composed, read, resources, resident)}
+    whys = _silenced(whys, resources, silent)
     state = VERDICTS.get(record.verdict, "none") if record is not None else "none"
     doc = {"nxs": RELEASE, "root": name, "owner": read.owner, "here": read.here,
            "ok": state in WELL and not findings, "state": state,
@@ -182,11 +226,35 @@ def root(generation: kept.Generation, name: str, read: Any, resident: bool) -> D
     return {**doc, **ends}
 
 
-def _snapshot(snapshot: Any) -> Dict[str, Any]:
+def _readable(generation: kept.Generation, name: str) -> None:
+    """RecordError, naming the root `name`, for a stored image a reader refuses: read first by the root's
+    name, so the refusal names the root before any other reader meets the image."""
+    from nxs.records import graph as rg
+
+    rg.read_image(generation.root(name).image, name)
+
+
+def csi_outputs(image: bytes, name: Optional[str] = None) -> Dict[str, Dict[str, Dict[str, int]]]:
+    """Each CSI output the graph image `image` states a GRAPH_PORTS row for, by its block's node and its port:
+    its `lanes` and its `rate_mbps`. {} for an image without the record. RecordError, naming the root `name`
+    where one is given, for a row of a block the image has not."""
+    from nxs.records import graph as rg
+
+    found = rg.read_image(image, name)
+    names = {block.block: block.name for block in found.blocks}
+    out: Dict[str, Dict[str, Dict[str, int]]] = {}
+    for port in found.ports:
+        out.setdefault(names[port.block], {})[port.name] = {"lanes": port.lanes, "rate_mbps": port.rate_mbps}
+
+    return out
+
+
+def _snapshot(snapshot: Any, silent: Any = None) -> Dict[str, Any]:
     """What a root's holder holds of its bring-ups (`holder.RootRead.snapshot`): `bringing_up`, the age and the
     step of a bring-up in hand, and `ended`, the age, the errno, the step and the refusal of the last one where
-    it was refused. {} with no snapshot, as a store's look reads none. Its times are on the clock of
-    `context.now_us`, the one the holder steps its roots at."""
+    it was refused: the fact of the block it stopped at where that one is `silent`, else the step's own line.
+    {} with no snapshot, as a store's look reads none. Its times are on the clock of `context.now_us`, the one
+    the holder steps its roots at."""
     if snapshot is None:
         return {}
     now = context.now_us()
@@ -196,25 +264,31 @@ def _snapshot(snapshot: Any) -> Dict[str, Any]:
                               "step": snapshot.step.decode(errors="replace")}
     if snapshot.refused_rc != 0:
         last = libgraph._graph_report(snapshot.last)
+        why = silent.finding.fact if silent is not None and silent.stopped else f"{last}\n  - {STOPPED_NEXT}"
         out["ended"] = {"age_ms": max(0, now - snapshot.ended_us) // 1000, "rc": int(snapshot.refused_rc),
-                        "step": last.what, "refusal": f"{last}\n  - {STOPPED_NEXT}"}
+                        "step": last.what, "refusal": why}
 
     return out
 
 
-def node(generation: Optional[kept.Generation], address: Any, read: Any, resident: bool = False) -> Dict[str, Any]:
+def node(generation: Optional[kept.Generation], address: Any, read: Any, resident: bool = False,
+         live: Any = None) -> Dict[str, Any]:
     """The `node` document of the declared node `address` names: its type,
     the values the declaration states for it and the programs it offers;
     where `read` reads its root, the root, its resource, its state, values
     and its block's report as the root document names them; where no root
     reaches it, its block's report and lines read now (`status`), under nxsd
-    where `resident`."""
-    doc = declared_node(generation, address.node)
+    where `resident`. Its block's sets are judged on `live`, the composed root
+    of the live image the holder runs, where it runs one (`root`). RecordError,
+    naming the root, for a stored image a reader refuses."""
+    if generation is not None and address.root is not None:
+        _readable(generation, address.root)
+    doc = {**declared_node(generation, address.node), "findings": []}
     if address.root is None:
         return {**doc, **_alone_in(generation, address.node, resident)}
     if read is None:
         return doc
-    entry = root(generation, address.root, read, False)
+    entry = root(generation, address.root, read, False, address.node, live)
     doc["root"] = address.root
     doc.update({key: value for key, value in entry["nodes"].get(address.node, {}).items() if key in NODE_KEPT})
     doc["findings"] = entry["findings"]
@@ -253,11 +327,11 @@ def generations() -> Dict[str, Any]:
                      "roots": {name: kept.activation(generation, name).get("verdict", "")
                                for name in generation.roots()},
                      **({"release": record["release"]} if record.get("release") else {}),
-                     **_records(generation)})
+                     **recorded(generation)})
     return {"nxs": RELEASE, "generations": rows}
 
 
-def _records(generation: kept.Generation) -> Dict[str, Any]:
+def recorded(generation: kept.Generation) -> Dict[str, Any]:
     """What `generation` records of its nodes as their blocks state it, through the optional member
     `recorded(node, composed, view)` asked of each node of each root, then of each declared node no root
     reaches with no root (`holder_resident.unreached`): `firmware`, the build each NXS Pod is flashed to by
@@ -281,7 +355,7 @@ def _records(generation: kept.Generation) -> Dict[str, Any]:
 
 
 def _rooted_records(generation: kept.Generation, graph: Any) -> Tuple[Dict[str, str], Dict[str, Any]]:
-    """What `generation` records of the declared nodes its roots reach (`_records`): the firmware by node and
+    """What `generation` records of the declared nodes its roots reach (`recorded`): the firmware by node and
     the rows by root."""
     firmware: Dict[str, str] = {}
     rows: Dict[str, Any] = {}
@@ -307,15 +381,36 @@ def _recorded_of(generation: kept.Generation, composed: Any, node: Any, block: A
     return answer(node, composed, kept.View.of(generation, member, getattr(block, "family", "")))
 
 
-def _unreached(generation: Optional[kept.Generation]) -> Any:
-    """Each declared node of `generation` no root reaches whose block reads it now (`status`), with its block,
-    in the declaration's order; none with no generation."""
+def _read_now(generation: Optional[kept.Generation]) -> Any:
+    """Each declared pod node of `generation` whose block reads it now (`status`), with its block: those no
+    root reaches in the declaration's order, then those a root reaches, whose Clicks no root reads; none with
+    no generation."""
     from nxs import holder_resident
 
     if generation is None:
         return ()
-    return ((node, block) for node, block in holder_resident.unreached(generation)
-            if callable(getattr(block, "status", None)))
+    pods = [*holder_resident.unreached(generation),
+            *((node, block) for node, block, _root in holder_resident.reached(generation))]
+
+    return ((node, block) for node, block in pods if callable(getattr(block, "status", None)))
+
+
+def _losses(path: str, generation: Optional[kept.Generation], resident: bool, unjudged: Collection[str]) -> list:
+    """The finding of each image the next compose takes from an NXS Pod for good, by the declaration at `path` that it
+    reads, the one `generation` recorded or an edited one: the compose stands under the way to keep it. None for a
+    declaration that does not load, for a pod that does not answer, which have findings of their own, and for the
+    nodes `unjudged` behind a silent block."""
+    from nxs.actions import plan
+
+    try:
+        rig = schema.load(path)
+        composed = [generation.root(name) for name in generation.roots()] if generation is not None else []
+        lost = list(plan.losses(rig, composed, resident, silent=False))
+    except (OSError, schema.DeclarationError):
+        return []
+
+    return [Finding(f"nodes.{one.where}", f"nxs compose {one.fact}", [*one.alternatives, "nxs compose"])
+            for one in lost if one.where not in unjudged]
 
 
 def _devices(path: str, findings: list) -> list:
@@ -339,7 +434,7 @@ def _devices(path: str, findings: list) -> list:
 
 
 def _alone(node: Any, block: Any, resident: bool, findings: list) -> Dict[str, Any]:
-    """The node `node` no root reaches as its block `block` reads it now, under nxsd where `resident`: its
+    """The pod node `node` as its block `block` reads it now, under nxsd where `resident`: its
     type, its report's fields and the lines its block says, its findings added to `findings`."""
     said = block.status(node, resident)
     findings.extend(said.findings)
@@ -351,7 +446,7 @@ def _alone_in(generation: Optional[kept.Generation], name: str, resident: bool) 
     """The report and the lines of the node `name` where no root reaches it and its block reads it now, with
     the findings they state; {} for any other node."""
     found: list = []
-    said = next((_alone(node, block, resident, found) for node, block in _unreached(generation) if node.name == name),
+    said = next((_alone(node, block, resident, found) for node, block in _read_now(generation) if node.name == name),
                 {})
     kept_keys = {key: value for key, value in said.items() if key in ("report", "lines")}
 
@@ -381,6 +476,16 @@ def _resources(composed: Any, record: Optional[context.ContextRecord]) -> Dict[s
         state = "parked" if record.parked & bit else ("down" if record.down & bit else "up")
         out[name] = blocks.ResourceSeen(name, "parked" if stopped and state == "up" else state, 0, 0, None)
     return out
+
+
+def _silenced(whys: Mapping[str, str], resources: Mapping[str, blocks.ResourceSeen], silent: Any) -> Dict[str, str]:
+    """`whys` beside the `silent` block of the root, None for a root whose blocks answer: where the last bring-up
+    stopped on the bus, the block's fact for each resource with a why and each one down, since a step behind that
+    block failed with it."""
+    if silent is None or not silent.stopped:
+        return dict(whys)
+
+    return {name: silent.finding.fact for name, seen in resources.items() if name in whys or seen.state == "down"}
 
 
 def _stopped(composed: Any, record: Optional[context.ContextRecord], ends: Mapping[str, Any]) -> Dict[str, str]:
@@ -441,10 +546,13 @@ def _riding(composed: Any, node: str) -> Optional[str]:
 
 
 def _node(generation: kept.Generation, declaration: Any, composed: Any, name: str, read: Any,
-          resources: Mapping[str, blocks.ResourceSeen], resident: bool, findings: list) -> Dict[str, Any]:
+          resources: Mapping[str, blocks.ResourceSeen], resident: bool, findings: list,
+          detailed: bool = False, live: Any = None) -> Dict[str, Any]:
     """The node `name` of the root as `read` read it, its block's report
     given, its findings added to `findings`. Its block reads the files of
-    `generation`, the generation the root was read from."""
+    `generation`, the generation the root was read from, and, where it is
+    `detailed`, its cells, its sets' refusals and its loop (`_seen`), judged as
+    a set is (`_judged`)."""
     declared = declaration.graph.nodes[name]
     held = composed.slices.get(name)
     found = read.record.slice(held) if held is not None and read.record is not None else context.ContextSlice()
@@ -460,6 +568,8 @@ def _node(generation: kept.Generation, declaration: Any, composed: Any, name: st
                        lambda file, crc: _file(generation, file, crc), resident, composed.attributes.get(name, {}),
                        composed.name, lambda: _record(composed, name))
     block = blocks.find(declared.type)
+    if detailed:
+        seen = _seen(seen, block, _judged(composed, declaration, read, live), name, read)
     report = blocks.reported(block, seen, declared.description.rows)
     if report.fields:
         entry["report"] = dict(report.fields)
@@ -470,17 +580,54 @@ def _node(generation: kept.Generation, declaration: Any, composed: Any, name: st
     return entry
 
 
+def _judged(composed: Any, declaration: Any, read: Any, live: Any) -> Any:
+    """The root a set of a row of the node a describe names is judged on: `live`, the root of the live image the
+    holder runs, else `composed`, read back from the generation, with the view a compose of `declaration` starts
+    from, as a set with no live image is judged."""
+    if live is not None:
+        return live
+
+    return dataclasses.replace(composed, view=RootView.of(declaration.graph, Root(read.owner, composed.name)))
+
+
+def _seen(seen: blocks.Seen, block: Any, composed: Any, name: str, read: Any) -> blocks.Seen:
+    """`seen` of the node `name` a command names, read further: the reader of the cells of the rows its block
+    names through the root's (`holder.RootRead.cells`), by row name, the line a set of a row of its block `block` prints now
+    (`actions.values.refusal_now`), and where a loop runs on its resource as a set judges it
+    (`actions.values.loop_at`). A root with no reader reads no cell."""
+    from nxs.actions import values
+
+    reader = getattr(read, "cells", None)
+
+    def cells(rows: Sequence[str], array: int) -> Optional[Dict[str, int]]:
+        words = reader(name, tuple(rows), array) if reader is not None and rows else None
+        return dict(zip(rows, words)) if words is not None else None
+
+    return dataclasses.replace(seen, cells=cells, refusal=lambda row: values.refusal_now(block, composed, name, row),
+                               loop=values.loop_at(block, composed, name), followed=_followed(composed, name))
+
+
+def _followed(composed: Any, name: str) -> Dict[str, Tuple[int, ...]]:
+    """The values each row of the node `name` the root `composed` follows takes in its generation's images, the
+    variants' and the root's own image's, by row in ascending order; empty where it follows none of its rows."""
+    taken: Dict[str, set] = {}
+    for values in (*composed.variants.values(), composed.own_values):
+        for row, value in (values.get(name) or {}).items():
+            taken.setdefault(row, set()).add(int(value))
+
+    return {row: tuple(sorted(found)) for row, found in taken.items()}
+
+
 def _record(composed: Any, node: str) -> Optional[bytes]:
     """The bytes the runner of the node `node`'s block keeps as the block's record this boot, as libnxs
     keeps it for the root's image (`store.block_record`); None for a node the image names no block of."""
     from nxs.image_program import load
     from nxs.records import graph as rg
 
-    image = load(composed.image)
-    rows = rg.read_records({int(t): bytes(p) for t, p in image.trailer}).blocks
+    rows = rg.read_image(composed.image, composed.name).blocks
     block = next((row for row in rows if row.name == node), None)
 
-    return store.block_record(image.name, block.block, block.image_crc) if block is not None else None
+    return store.block_record(load(composed.image).name, block.block, block.image_crc) if block is not None else None
 
 
 def _file(generation: kept.Generation, name: str, crc: Optional[int]) -> Optional[bytes]:

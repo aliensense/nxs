@@ -1,11 +1,14 @@
-"""The NXS image container: the header, the program section as bytes, the trailer records. Layout:
-16-byte header (magic, major, minor, model, flags, name_len, num_params, num_outputs,
+"""The NXS image container: the header, the program section as bytes, the trailer records and the
+body. Layout: 16-byte header (magic, major, minor, model, flags, name_len, num_params, num_outputs,
 probe_len: where configure begins, probe_strength: what a passed probe proves, 2 reserved
 bytes that read 0), name, bytecode section (plain, or nonce + ciphertext when sealed),
-probe block, parameters, output fields, bus_config trailer, descriptor trailer. Integers little-endian."""
+probe block, parameters, output fields, bus_config trailer, descriptor trailer. A function, a neural
+or a calibration image then carries zeros up to the next multiple of `BODY_ALIGN` and its body to the
+file's end, which its `BODY` record measures. Integers little-endian."""
 
 import dataclasses
 import struct
+import zlib
 from typing import Any, List, Optional, Tuple
 
 from nxs._generated_constants import NxsMap, NxsDriverImage
@@ -28,12 +31,26 @@ V1_0_HEADER_SIZE = 9
 
 IMAGE_FLAG_SEALED = NxsDriverImage.IMAGE_FLAG_SEALED
 IMAGE_FLAG_AUTO = NxsDriverImage.IMAGE_FLAG_AUTO
+IMAGE_FLAG_KEY_CHECK = NxsDriverImage.IMAGE_FLAG_KEY_CHECK
+KEY_CHECK_MINOR = NxsDriverImage.KEY_CHECK_MINOR
 SEAL_NONCE_SIZE = NxsDriverImage.SEAL_NONCE_SIZE
+SEAL_CHECK_SIZE = NxsDriverImage.SEAL_CHECK_SIZE
 MAX_TRAILER_SIZE = NxsDriverImage.MAX_TRAILER_SIZE
 _TRAILER_RECORD_HEADER = struct.Struct("<BH")
 
 #: The execution model's name, as the tool prints it.
-MODEL_NAMES = {ExecutionModel.LOOP: 'loop', ExecutionModel.ENTRIES: 'entries', ExecutionModel.SCHEDULE: 'schedule'}
+MODEL_NAMES = {ExecutionModel.LOOP: 'loop', ExecutionModel.ENTRIES: 'entries', ExecutionModel.SCHEDULE: 'schedule',
+               ExecutionModel.FUNCTION: 'function', ExecutionModel.NEURAL: 'neural',
+               ExecutionModel.CALIBRATION: 'calibration'}
+#: The models whose image carries a body after its trailer, and the most bytes each whole image takes.
+BODY_CAPS = {ExecutionModel.FUNCTION: NxsDriverImage.MAX_FUNCTION_IMAGE_SIZE,
+             ExecutionModel.NEURAL: NxsDriverImage.MAX_NEURAL_IMAGE_SIZE,
+             ExecutionModel.CALIBRATION: NxsDriverImage.MAX_CALIBRATION_IMAGE_SIZE}
+BODY_ALIGN = NxsDriverImage.BODY_ALIGN
+#: The `BODY` record: the body's length, then its CRC-32 (`BodyField`).
+_BODY_RECORD = struct.Struct("<II")
+assert _BODY_RECORD.size == NxsMap.BODY_RECORD_SIZE
+CALIBRATION_BODY_SIZE = NxsMap.CALIBRATION_BODY_SIZE
 
 #: The hint every format refusal carries; a caller that knows the personality puts its name in.
 REBUILD_HINT = "rebuild it: nxs <nxs-pod> run upload <name>"
@@ -64,27 +81,123 @@ UNIT_CHARS_MAX = NxsMap.ROW_UNIT_LEN
 PARAM_UNIT_CHARS_MAX = NxsMap.ROW_UNIT_LEN
 
 
-def admit(data: bytes, name: str, schedule: bool = False, detail: str = "") -> bytes:
-    """`data` admitted before any byte is sent, compiled or precompiled: header, metadata,
-    bytecode and trailer within the cap (store slots fill the NVS partition exactly; a schedule's
-    is an NXS Module's slot). A LOOP or an ENTRIES image's cap holds its trailer to
-    `MAX_TRAILER_SIZE`, and a schedule's trailer takes its whole image. CompileError names the cap."""
-    cap = MAX_SCHEDULE_IMAGE_SIZE if schedule else MAX_DRIVER_IMAGE_SIZE
+def image_cap(model: int) -> int:
+    """The most bytes a whole image of `model` takes: a store slot for a LOOP or an ENTRIES image, an
+    NXS Module's slot for a schedule, and its own cap for an image that carries a body."""
+    if model == ExecutionModel.SCHEDULE:
+        return MAX_SCHEDULE_IMAGE_SIZE
+    return BODY_CAPS.get(model, MAX_DRIVER_IMAGE_SIZE)
+
+
+def admit(data: bytes, name: str, model: int = ExecutionModel.LOOP, detail: str = "") -> bytes:
+    """`data` admitted before any byte is sent, compiled or precompiled: the whole image within its
+    model's cap (`image_cap`; store slots fill the NVS partition exactly). A LOOP or an ENTRIES image's
+    cap holds its trailer to `MAX_TRAILER_SIZE`, and a schedule's trailer takes its whole image; a body
+    image's trailer is held to `MAX_TRAILER_SIZE` where it is written. CompileError names the cap."""
+    cap = image_cap(model)
     if len(data) > cap:
         raise CompileError(f"{name}: {len(data)} B image exceeds the {cap} B image limit{detail}")
     return data
 
 
+def body_record(body: bytes) -> bytes:
+    """The payload of the `BODY` record of `body`: its length and its CRC-32."""
+    return _BODY_RECORD.pack(len(body), zlib.crc32(body))
+
+
+def body_offset(end: int) -> int:
+    """Where the body starts in an image whose trailer ends at `end`: the next multiple of `BODY_ALIGN`."""
+    return -(-end // BODY_ALIGN) * BODY_ALIGN
+
+
+def check_body(compiled: CompiledDriver) -> None:
+    """The body rule `dump` holds: CompileError for a body on another model, a body image with a program
+    or sealed, an empty body and a calibration body that is not `CALIBRATION_BODY_SIZE`."""
+    name = MODEL_NAMES[compiled.model]
+    if compiled.model not in BODY_CAPS:
+        if compiled.body:
+            raise CompileError(f"{compiled.name}: a {name} image carries a body, and a body rides a function, a "
+                               f"neural or a calibration image alone")
+        return
+    if compiled.bytecode or compiled.sealed:
+        raise CompileError(f"{compiled.name}: a {name} image carries an empty program and is never sealed")
+    if not compiled.body:
+        raise CompileError(f"{compiled.name}: a {name} image carries a body, and this one is empty")
+    if compiled.model == ExecutionModel.CALIBRATION and len(compiled.body) != CALIBRATION_BODY_SIZE:
+        raise CompileError(f"{compiled.name}: a {len(compiled.body)} B calibration body, and a calibration body is "
+                           f"{CALIBRATION_BODY_SIZE} B")
+
+
+def read_body(data: bytes, start: int, end: int, records) -> bytes:
+    """The body of the image `data` whose trailer runs from `start` to `end` and holds `records`, b""
+    for a model with none. The rules and their order are the device parser's, except that a file cut inside
+    its pad with a pad byte set is refused by that byte, where the parser refuses its length. ValueError
+    names a BODY record on another model, and a body image without exactly one 8-byte BODY record, sealed,
+    with a program or a trailer past `MAX_TRAILER_SIZE`. It names an empty body, a calibration body that is not
+    `CALIBRATION_BODY_SIZE`, an image past its model's cap, a pad byte that is not 0, a body that ends
+    short of the record's length or runs past it, and a CRC-32 that is not the record's."""
+    model, flags = data[6], data[7]
+    held = [bytes(payload) for rec_type, payload in records if int(rec_type) == TrailerRecord.BODY]
+    name = MODEL_NAMES.get(model, f"model {model}")
+    if model not in BODY_CAPS:
+        if held:
+            raise ValueError(f"a {name} image carries a BODY record, and a BODY record rides a function, a "
+                             f"neural or a calibration image alone")
+        return b""
+    if end - start > MAX_TRAILER_SIZE:
+        raise ValueError(f"a {name} image's trailer runs past {MAX_TRAILER_SIZE} B")
+    if len(held) != 1:
+        raise ValueError(f"a {name} image carries {len(held)} BODY records, and it carries one")
+    if len(held[0]) != _BODY_RECORD.size:
+        raise ValueError(f"a {name} image's BODY record holds {len(held[0])} B, and it holds "
+                         f"{_BODY_RECORD.size}")
+    if flags & IMAGE_FLAG_SEALED:
+        raise ValueError(f"a {name} image is sealed, and a body image never is")
+    program = _bytecode_len(data)
+    if program:
+        raise ValueError(f"a {name} image carries a {program} B program, and its program is empty")
+
+    return _body_after(data, end, name, *_BODY_RECORD.unpack(held[0]))
+
+
+def _body_after(data: bytes, end: int, name: str, length: int, crc: int) -> bytes:
+    """The body of the `name` image `data` after its trailer, which ends at `end` and holds a BODY record
+    of `length` and `crc`. ValueError names an empty body, a calibration body that is not
+    `CALIBRATION_BODY_SIZE`, an image past its model's cap, a pad byte that is not 0, a body that ends
+    short of `length` or runs past it, and a CRC-32 that is not `crc`."""
+    model = data[6]
+    if length == 0:
+        raise ValueError(f"a {name} image's BODY record states an empty body")
+    if model == ExecutionModel.CALIBRATION and length != CALIBRATION_BODY_SIZE:
+        raise ValueError(f"a calibration image's BODY record states {length} B, and a calibration body is "
+                         f"{CALIBRATION_BODY_SIZE}")
+    if len(data) > BODY_CAPS[model]:
+        raise ValueError(f"a {len(data)} B {name} image, past the {BODY_CAPS[model]} B a {name} image takes")
+    body_start = body_offset(end)
+    if any(data[end:body_start]):
+        raise ValueError(f"a {name} image sets a pad byte between its trailer and its body; they read 0")
+    if len(data) - body_start != length:
+        raise ValueError(f"a {name} image's BODY record states {length} B, and "
+                         f"{max(len(data) - body_start, 0)} B follow the trailer's pad")
+    body = bytes(data[body_start:])
+    if zlib.crc32(body) != crc:
+        raise ValueError(f"a {name} image's body has CRC-32 0x{zlib.crc32(body):08x}, and its BODY record "
+                         f"states 0x{crc:08x}")
+    return body
+
+
 @dataclasses.dataclass(frozen=True)
 class Image:
     """An image as the container holds it: its `HEADER_SIZE` header bytes, its sections in image
-    order, each bytes to the kernel, and its trailer's `(type, bytes)` records. The layout carries
-    one section, the program section from the name to the bus profiles, and no table of lengths,
-    so the container measures it by its framing."""
+    order, each bytes to the kernel, its trailer's `(type, bytes)` records, and the body a function, a
+    neural or a calibration image carries after them. The layout carries one section, the program
+    section from the name to the bus profiles, and no table of lengths, so the container measures it
+    by its framing."""
 
     header: Any
     sections: Tuple[Any, ...]
     trailer: Tuple[Tuple[int, bytes], ...]
+    body: bytes = b""
 
 
 #: The body bytes of a bus profile after its kind byte and its 4-byte rate, by kind.
@@ -93,10 +206,11 @@ _ENUM, _RANGE = 0, 1
 
 
 def deserialize(data: bytes) -> Image:
-    """The image `data` holds: its header, its program section and its trailer records. Bytes that
-    are no image of this major's layout, an image cut short and a byte past the trailer are a
-    ValueError, so `serialize` writes back every byte read."""
-    major, minor, _model, _flags = peek_format(data)
+    """The image `data` holds: its header, its program section, its trailer records and its body.
+    Bytes that are no image of this major's layout, an image cut short, a body that breaks a rule of
+    `read_body` and a byte past the trailer of an image with no body are a ValueError, so `serialize`
+    writes back every byte read."""
+    major, minor, model, _flags = peek_format(data)
     if major != NXS_MAJOR or minor < NXS_MINOR_FIRST:
         raise ValueError(format_refusal(major, minor))
     try:
@@ -106,21 +220,25 @@ def deserialize(data: bytes) -> Image:
     size = trailer_size(data[end:])
     if size is None or end + size > len(data):
         raise ValueError("descriptor trailer truncated")
-    if end + size < len(data):
+    records = tuple(parse_trailer(data[end:end + size]))
+    body = read_body(data, end, end + size, records)
+    if model not in BODY_CAPS and end + size < len(data):
         raise ValueError(f"{len(data) - end - size} B past the descriptor trailer")
 
-    return Image(bytes(data[:HEADER_SIZE]), (bytes(data[HEADER_SIZE:end]),), tuple(parse_trailer(data[end:])))
+    return Image(bytes(data[:HEADER_SIZE]), (bytes(data[HEADER_SIZE:end]),), records, body)
 
 
 def serialize(image: Image) -> bytes:
-    """The bytes of `image`: its header, its sections, then its trailer. CompileError names the cap
-    of an image past its model's slot or a trailer past its own."""
+    """The bytes of `image`: its header, its sections, its trailer, then a body image's zero pad and
+    body. CompileError names the cap of an image past its model's and a trailer past its own."""
     header = bytes(image.header)
     if len(header) != HEADER_SIZE or header[:4] != NXS_MAGIC:
         raise ValueError(f"Not an NXS image header: {header!r}")
     data = header + b"".join(bytes(section) for section in image.sections) + trailer_bytes(image.trailer)
+    if header[6] in BODY_CAPS:
+        data = data.ljust(body_offset(len(data)), b"\0") + bytes(image.body)
 
-    return admit(data, "image", header[6] == ExecutionModel.SCHEDULE)
+    return admit(data, "image", header[6])
 
 
 def _program_end(data: bytes) -> int:
@@ -140,9 +258,18 @@ def _program_end(data: bytes) -> int:
     return pos
 
 
+def _bytecode_len(data: bytes) -> int:
+    """The program's length, which follows the name and a sealed program's nonce."""
+    flags, name_len = data[7], data[8]
+    pos = HEADER_SIZE + name_len + (SEAL_NONCE_SIZE if flags & IMAGE_FLAG_SEALED else 0)
+
+    return struct.unpack_from("<H", data, pos)[0]
+
+
 def _code_end(data: bytes, pos: int, flags: int) -> int:
-    """Past the program: the nonce of a sealed one, its 16-bit length, its bytes."""
+    """Past the program: the nonce of a sealed one and its key's check value, its 16-bit length, its bytes."""
     pos += SEAL_NONCE_SIZE if flags & IMAGE_FLAG_SEALED else 0
+    pos += SEAL_CHECK_SIZE if flags & IMAGE_FLAG_SEALED and flags & IMAGE_FLAG_KEY_CHECK else 0
 
     return pos + 2 + struct.unpack_from("<H", data, pos)[0]
 
@@ -262,14 +389,16 @@ def trailer_size(data: bytes) -> Optional[int]:
 def parse_trailer(data: bytes) -> List[Tuple[int, bytes]]:
     """The `(type, bytes)` records of a complete descriptor trailer (the form
     `trailer_bytes` writes and the pod serves). Raises ValueError on a
-    truncated trailer."""
+    truncated trailer and on a record of type 0, which names no record."""
     size = trailer_size(data)
     if size is None or size > len(data):
         raise ValueError("descriptor trailer truncated")
     records = []
     pos = 1
-    for _ in range(data[0]):
+    for index in range(data[0]):
         rec_type, length = _TRAILER_RECORD_HEADER.unpack_from(data, pos)
+        if rec_type == 0:
+            raise ValueError(f"descriptor trailer record {index + 1} has type 0, which names no record")
         pos += _TRAILER_RECORD_HEADER.size
         records.append((rec_type, bytes(data[pos:pos + length])))
         pos += length

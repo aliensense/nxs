@@ -19,7 +19,6 @@ mode$index {
 	line_length = "$line_length";
 	inherent_gain = "1";
 	pix_clk_hz = "$pix_clk_hz";
-	serdes_pix_clk_hz = "${serdes_hz?}";
 	gain_factor = "$gain_factor";
 	min_gain_val = "$gain_min";
 	max_gain_val = "$gain_max";

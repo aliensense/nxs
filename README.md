@@ -47,10 +47,11 @@ uv tool install 'aliensense-nxs[cyphal]'      # omit [cyphal] for an I2C-only in
 ```
 
 **pipx**, on a camera host such as a Jetson. `--system-site-packages` keeps
-the system's GStreamer bindings visible to the camera viewer:
+the system's GStreamer bindings visible to the camera viewer, and `--force` with
+`--pip-args=--upgrade` replaces an installed release:
 
 ```
-pipx install --system-site-packages aliensense-nxs
+pipx install --force --system-site-packages --pip-args=--upgrade aliensense-nxs
 ```
 
 The core wheel carries no node: each host package, NXS Hub directory and personality is a
@@ -81,13 +82,13 @@ sources the same file after `autoload -U compinit && compinit`.
 
 ## Deploy to a Jetson
 
-The NVIDIA Jetson deployment guide on the documentation site carries each step
-with its output, the `i2c` group and NVIDIA's camera hotfix among them. On the
-Jetson, install the tool and the release's nodes, then compose the host:
+Sections 1 and 3.2 of the Integration & Operation Manual on the documentation
+site carry each step, the `i2c` group and NVIDIA's camera hotfix among them. On
+the Jetson, install the tool and the release's nodes, then compose the host:
 
 ```
 sudo apt update && sudo apt install -y pipx
-pipx install --system-site-packages aliensense-nxs
+pipx install --force --system-site-packages --pip-args=--upgrade aliensense-nxs
 nxs install
 nxs compose
 ```

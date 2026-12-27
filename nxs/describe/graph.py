@@ -230,14 +230,13 @@ def connections_of(rig, images: Mapping[str, bytes]) -> List[Drawn]:
     nodes its blocks are: the host, the root's NXS Hub, and each link row's
     source, pod and camera nodes. A connection of a block the declaration
     names no node for is left out."""
-    from nxs.image_program import load
-    from nxs.records.graph import read_records
+    from nxs.records.graph import read_image
 
     out: List[Drawn] = []
     for root in _host_roots(rig):
         if root.name not in images:
             continue
-        records = read_records({int(t): bytes(p) for t, p in load(images[root.name]).trailer})
+        records = read_image(images[root.name], root.name)
         # Each block is named by its node in the declaration.
         nodes = {b.block: b.name for b in records.blocks}
         for connection in records.connections:

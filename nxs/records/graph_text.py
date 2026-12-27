@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import List, Mapping, Optional, Sequence, Tuple
 
 from nxs.records import (blocks as records_blocks, programs as records_programs, resources as records_resources,
-                         connections as records_connections)
+                         connections as records_connections, graph_ports as records_graph_ports)
 from nxs.records import schedules as records_schedules
 from nxs.records.graph import (GRAPH_BLOCKS, GRAPH_PROGRAMS, GRAPH_RESOURCES, GRAPH_SCHEDULES, GRAPH_SOURCE, ENTRIES,
                                NONE, TrailerRecord, decode_entries, decode_source)
@@ -64,6 +64,8 @@ def record_lines(rec_type: int, payload: bytes, trailer: Sequence[Tuple[int, byt
         return [f"{entry} {name}" for entry, name in sorted(decode_entries(payload).items())]
     if rec_type == records_connections.GRAPH_CONNECTIONS:
         return records_connections.lines(payload, blocks)
+    if rec_type == records_graph_ports.GRAPH_PORTS:
+        return records_graph_ports.lines(payload, blocks)
     if rec_type == GRAPH_PROGRAMS:
         return records_programs.program_lines(payload, blocks, resources, schedules)
     if rec_type == GRAPH_BLOCKS:

@@ -22,7 +22,7 @@
     },
     "nxs": {
       "type": "string",
-      "const": "1.3",
+      "const": "1.4",
       "description": "The release the NXS Hub directory is built for; the loader refuses any other by name."
     },
     "chips": {

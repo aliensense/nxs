@@ -18,12 +18,14 @@
 // capture file names a restart, and a session that takes frames from its open
 // beside another link's restarts nothing. Where the file names a lone start,
 // the session opens behind the port's gate, its camera parked, and a port
-// another session streams on is refused before any switch. The gate and the
+// another process streams the link on is refused before any switch. A link
+// that starts beside another link's stream has that session rejoin the port, once the pipeline gave
+// back every frame it carries: one that holds a carried frame stays, and the start is refused. The gate and the
 // camera are the test's fake port, which the element's executor calls bind
 // to on Linux, where a bus the file names opens.
 
 #include <assert.h>
-#include <dirent.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,8 +35,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gst/allocators/allocators.h>
@@ -57,6 +61,8 @@ constexpr const char *BUS = "/dev/i2c-nxs-gst-test";
 constexpr uint64_t PERIOD_NS = 20000000ULL;
 constexpr uint32_t FRAMES = 15;
 constexpr uint64_t READOUT_NS = 1000000ULL;
+/// The longest quiet on a pipeline's bus: past a lone start's wait for a link it asked to rejoin (`START_WAIT_NS`).
+constexpr GstClockTime END_WAIT = 20 * GST_SECOND;
 /// The bracket's error and the scheduler's: a PTS within this of the stamp's own reckoning.
 constexpr int64_t SLACK_NS = 200000;
 constexpr int64_t NS_PER_S = 1000000000LL;
@@ -108,6 +114,8 @@ struct Run {
     std::string record;
     std::string record_after;
     std::string record_last;
+    std::string claim;
+    std::string claim_after;
     GstClockTime base;
     int64_t clock_offset_ns;
     GstClockTime latency;
@@ -126,15 +134,22 @@ std::vector<std::string> g_lines;
 std::mutex g_lines_lock;
 /// The session record the probe reads at the first buffer and at the last, none where empty.
 std::string g_watched;
+/// The claim whose holder the probe reads at the first buffer, none where empty.
+std::string g_claimed;
 /// The buffers the probe keeps a reference to, the first `g_keep` it sees, until the element warns.
 guint g_keep = 0;
 std::vector<GstBuffer *> g_kept;
 /// Whether the buffers kept outlive the run, until the next run's first buffer, after its record is read.
 bool g_carry = false;
+/// The buffers a pipeline's second source, `src2`, handed on in its run.
+std::atomic<size_t> g_second{0};
 /// The buffer at which the probe replaces the record `g_retime_path` with `g_retime_text`, by rename; 0 for none.
 size_t g_retime_at = 0;
 std::string g_retime_path;
 std::string g_retime_text;
+/// Whether the probe forks a child that never execs at the run's first buffer, and that child's pid.
+bool g_fork = false;
+pid_t g_forked = 0;
 
 int64_t monotonic_ns() {
     timespec ts{};
@@ -225,6 +240,53 @@ void drop_kept() {
     g_keep = 0;
 }
 
+/// The line of the process that holds the claim `name`, empty where it is free.
+std::string claim_line(const std::string &name) {
+    char holder[NXS_CLAIM_LINE_LEN]{};
+    const int claim = nxs_claim_take(name.c_str(), "probe", holder, sizeof(holder));
+    if (claim >= 0) {
+        assert(nxs_claim_release(claim) == 0);
+        return "";
+    }
+    assert(claim == -EBUSY);
+
+    return holder;
+}
+
+/**
+ * @brief   A process that holds the test port's claim of `link` until the
+ *          test ends it, in the line `<head> (pid N)` of its own pid, as a
+ *          camera node's start takes it.
+ */
+pid_t claimant(const char *const link, const std::string &head) {
+    int ready[2];
+    assert(pipe(ready) == 0);
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        // The claimant holds no output of the test's, so a failed assert's run ends without it.
+        close(STDOUT_FILENO);
+        close(STDERR_FILENO);
+        close(ready[0]);
+        // An empty head writes no line, as a taker does between its truncate and its write.
+        const std::string line = head.empty() ? "" : head + " (pid " + std::to_string(getpid()) + ")";
+        char holder[NXS_CLAIM_LINE_LEN]{};
+        if (nxs_claim_take((std::string(PORT) + "-" + link).c_str(), line.c_str(), holder, sizeof(holder)) < 0
+            || write(ready[1], "1", 1) != 1) {
+            _exit(1);
+        }
+        while (true) {
+            pause();
+        }
+    }
+    close(ready[1]);
+    char taken = 0;
+    assert(read(ready[0], &taken, 1) == 1);
+    close(ready[0]);
+
+    return pid;
+}
+
 /// The session record the probe watches, empty where none stands.
 std::string watched_record() {
     gchar *text = nullptr;
@@ -256,12 +318,29 @@ GstPadProbeReturn on_buffer(GstPad *const pad, GstPadProbeInfo *const info, gpoi
     if (!g_watched.empty()) {
         run.record_last = watched_record();
     }
+    if (run.buffers.size() == 1 && !g_claimed.empty()) {
+        run.claim = claim_line(g_claimed);
+    }
+    if (run.buffers.size() == 1 && g_fork) {
+        g_fork = false;
+        g_forked = fork();
+        assert(g_forked >= 0);
+        if (g_forked == 0) {
+            // The child holds no output of the test's and runs nothing of the pipeline's.
+            close(STDOUT_FILENO);
+            close(STDERR_FILENO);
+            while (true) {
+                pause();
+            }
+        }
+    }
     if (run.buffers.size() == 1 && !g_watched.empty()) {
         run.record = watched_record();
         if (g_carry && g_keep == 0) {
             g_carry = false;
             drop_kept();
             run.record_after = watched_record();
+            run.claim_after = g_claimed.empty() ? "" : claim_line(g_claimed);
         }
     }
     if (GstCaps *const caps = gst_pad_get_current_caps(pad); caps != nullptr) {
@@ -271,6 +350,13 @@ GstPadProbeReturn on_buffer(GstPad *const pad, GstPadProbeInfo *const info, gpoi
         g_free(text);
         gst_caps_unref(caps);
     }
+
+    return GST_PAD_PROBE_OK;
+}
+
+/// One buffer of a pipeline's second source, counted.
+GstPadProbeReturn on_second(GstPad *, GstPadProbeInfo *, gpointer) {
+    g_second++;
 
     return GST_PAD_PROBE_OK;
 }
@@ -311,13 +397,13 @@ std::string said(GstMessage *const message) {
     return line;
 }
 
-/// The pipeline's end, EOS or the error's message, within 10 s, and what it said: a warning drops the kept buffers.
-void wait_end(GstElement *const pipeline, Run &out) {
+/// The pipeline's end, EOS or the error's message, each message within `quiet`, and what it said: a warning drops the kept buffers.
+void wait_end(GstElement *const pipeline, Run &out, const GstClockTime quiet) {
     GstBus *const bus = gst_element_get_bus(pipeline);
     const auto kinds = static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR | GST_MESSAGE_WARNING
                                                    | GST_MESSAGE_INFO);
     GstMessage *message = nullptr;
-    while ((message = gst_bus_timed_pop_filtered(bus, 10 * GST_SECOND, kinds)) != nullptr) {
+    while ((message = gst_bus_timed_pop_filtered(bus, quiet, kinds)) != nullptr) {
         const GstMessageType kind = GST_MESSAGE_TYPE(message);
         if (kind == GST_MESSAGE_EOS) {
             out.eos = true;
@@ -360,11 +446,14 @@ GstClockTime latency_of(GstElement *const src) {
     return latency;
 }
 
-/// Run `launch`, its source named `src`, until EOS, an error or 10 s: with `strides` downstream reads video metas.
-Run run(const std::string &launch, const bool strides = false) {
+/**
+ * @brief   Run `launch`, its source named `src`, until EOS, an error or
+ *          `quiet` with no message: with `strides` downstream reads video metas.
+ */
+Run run(const std::string &launch, const bool strides = false, const GstClockTime quiet = END_WAIT) {
     Run out{.buffers = {}, .caps = "", .caps_last = "", .eos = false, .error = "", .said = {}, .record = "",
-            .record_after = "", .record_last = "", .base = 0, .clock_offset_ns = 0, .latency = GST_CLOCK_TIME_NONE,
-            .latency_at = {}};
+            .record_after = "", .record_last = "", .claim = "", .claim_after = "", .base = 0, .clock_offset_ns = 0,
+            .latency = GST_CLOCK_TIME_NONE, .latency_at = {}};
     GError *error = nullptr;
     GstElement *const pipeline = gst_parse_launch(launch.c_str(), &error);
     assert(pipeline != nullptr && error == nullptr);
@@ -377,12 +466,19 @@ Run run(const std::string &launch, const bool strides = false) {
         assert(gst_pad_add_probe(pad, query, reads_strides, nullptr, nullptr) != 0);
     }
     gst_object_unref(pad);
+    if (GstElement *const second = gst_bin_get_by_name(GST_BIN(pipeline), "src2"); second != nullptr) {
+        g_second = 0;
+        GstPad *const second_pad = gst_element_get_static_pad(second, "src");
+        assert(gst_pad_add_probe(second_pad, GST_PAD_PROBE_TYPE_BUFFER, on_second, nullptr, nullptr) != 0);
+        gst_object_unref(second_pad);
+        gst_object_unref(second);
+    }
     GstBus *const bus = gst_element_get_bus(pipeline);
     gst_bus_set_sync_handler(bus, on_latency, &out, nullptr);
     if (gst_element_set_state(pipeline, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE) {
         read_clock(pipeline, out);
     }
-    wait_end(pipeline, out);
+    wait_end(pipeline, out, quiet);
     out.latency = latency_of(src);
     if (g_carry) {
         g_keep = 0;
@@ -555,6 +651,68 @@ void test_a_sink_that_keeps_its_last_sample_takes_every_frame_of_a_long_stream()
     assert(out.buffers.size() >= LONG - 1);
 }
 
+/// The frames a run lost before its first buffer after a gap, by the buffers' offsets, and in all.
+struct Lost {
+    uint64_t first;
+    uint64_t total;
+};
+
+Lost lost_of(const Run &out) {
+    Lost lost{.first = 0, .total = 0};
+    for (size_t i = 1; i < out.buffers.size(); i++) {
+        const uint64_t gap = out.buffers[i].offset - out.buffers[i - 1].offset - 1;
+        if (lost.first == 0) {
+            lost.first = gap;
+        }
+        lost.total += gap;
+    }
+
+    return lost;
+}
+
+/// The warning at link cam9/A's first gap of `lost` frames, which names both causes of a gap.
+std::string gap_line(const uint64_t lost) {
+    return "cam9/A: a gap of " + std::to_string(lost) + " in the frames' numbers: downstream is slower than the link, "
+           "or the capture did not hand those frames out";
+}
+
+/// The lines of a run that say a gap in the frames' numbers.
+std::vector<std::string> said_gap(const Run &out) {
+    std::vector<std::string> lines;
+    for (const std::string &line: out.said) {
+        if (holds(line, "in the frames' numbers")) {
+            lines.push_back(line);
+        }
+    }
+
+    return lines;
+}
+
+void test_a_sink_slower_than_the_link_loses_frames_said_once_with_the_first_count() {
+    // 10 s at 50 fps from a session that hands the newest frame come, as one that takes its frames on its own thread.
+    constexpr uint32_t TEN_S = 500;
+    record(PORT, "A", false, TEN_S, "newest=1\n");
+    mark(NXS_CONTEXT_UP);
+    // The sink takes six frame periods a buffer at least behind a default queue, which holds a second of frames, as
+    // a CPU compositor does. Over the n frames from the first buffer to the last the element hands on at most n / 6
+    // + 1 plus the queue's 51, whatever the host's speed: more than half are lost once n passes 200, which the
+    // 500-frame stream gives to any start shorter than six of its ten seconds.
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A")
+                        + " ! queue ! identity sleep-time=120000 ! fakesink sync=false", false, 30 * GST_SECOND);
+    assert(out.eos && out.error.empty() && out.buffers.back().offset < TEN_S);
+    // The frames lost are the gaps in the buffers' offsets, the frames' numbers.
+    const Lost lost = lost_of(out);
+    const uint64_t spanned = out.buffers.back().offset - out.buffers.front().offset + 1;
+    assert(spanned > 200 && lost.first != 0 && lost.total > spanned / 2);
+    // One warning, at the first loss, with that loss's count.
+    const std::vector<std::string> warned = said_gap(out);
+    if (warned.size() == 1 && warned[0] != gap_line(lost.first)) {
+        fprintf(stderr, "warned: %s\n", warned[0].c_str());
+    }
+    assert(warned.size() == 1);
+    assert(warned[0] == gap_line(lost.first));
+}
+
 void test_a_link_the_context_holds_down_hands_on_no_frame() {
     record(PORT, "A");
     mark(NXS_CONTEXT_PARKED);
@@ -572,8 +730,7 @@ void test_a_port_no_owner_keeps_a_context_for_streams() {
 
 void test_port_and_link_find_the_capture_file_of_the_generation_the_host_runs() {
     // A provisioned host's generations are its own, never the test's.
-    if (DIR *const provisioned = opendir(nxs::cam::SYSTEM_STORE); provisioned != nullptr) {
-        closedir(provisioned);
+    if (nxs::cam::has_shared_store()) {
         return;
     }
     record(PORT, "A");
@@ -620,9 +777,9 @@ void test_the_refusals_at_start_name_their_reason() {
     record(PORT, "A");
     const Run unnamed = run("nxssrc name=src ! fakesink");
     assert(unnamed.error == "nxssrc takes port and link, or capture");
-    // A link never brought up has no record.
+    // A link never brought up has no record, and the port's bring-up writes one.
     const Run down = run("nxssrc name=src capture=" + capture_file(PORT, "C") + " ! fakesink");
-    assert(down.error == "cam9/C: no capture record: the link is not up");
+    assert(down.error == "cam9/C: no capture record: the link is not up\n  - nxs up cam9");
     // A mosaic is no image a raw video caps carries.
     const Run mosaic = run("nxssrc name=src capture=" + capture_file(PORT, "A", "bayer_rggb8") + " ! fakesink");
     assert(mosaic.error == "cam9/A: nxssrc hands on mono8, rgb8 and nv12, and the link's image is bayer_rggb8");
@@ -706,11 +863,101 @@ void test_the_session_is_on_record_while_the_pipeline_runs() {
     g_events.script(report_of(NXS_EVENTS_NONE), {});
     g_keep = 1;
     g_carry = true;
+    // The two sessions share the link's claim: it stands as the first closes, and frees at the second's close.
+    g_claimed = std::string(PORT) + "-A";
     const Run first = run(held, true);
     const Run second = run(held, true);
     g_watched.clear();
+    g_claimed.clear();
     assert(first.eos && second.eos && !second.record.empty() && second.record_after == second.record);
     assert(second.record != first.record && access(path.c_str(), F_OK) != 0);
+    assert(second.claim_after == "nxssrc (pid " + std::to_string(getpid()) + ")");
+    assert(claim_line(std::string(PORT) + "-A").empty());
+}
+
+void test_a_lone_session_holds_its_links_claim_until_it_closes() {
+    // `nxs up` and a set beside the image processor's loop read the claim: a pipeline that opens the link itself is
+    // named there, in the words of the claim's refusal.
+    record(PORT, "A");
+    mark(NXS_CONTEXT_UP);
+    const std::string claim = std::string(PORT) + "-A";
+    g_claimed = claim;
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    g_claimed.clear();
+    assert(out.eos && out.error.empty() && out.claim == "nxssrc (pid " + std::to_string(getpid()) + ")");
+    assert(claim_line(claim).empty());
+}
+
+void test_a_child_forked_while_the_claim_is_held_leaves_it_free_at_the_pipelines_end() {
+    // A child forked without exec shares the claim's open file, whose lock outlives the parent's close.
+    record(PORT, "A");
+    mark(NXS_CONTEXT_UP);
+    g_fork = true;
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    const std::string line = claim_line(std::string(PORT) + "-A");
+    assert(g_forked > 0 && kill(g_forked, SIGKILL) == 0 && waitpid(g_forked, nullptr, 0) == g_forked);
+    g_forked = 0;
+    assert(out.eos && out.error.empty() && line.empty());
+}
+
+/// The links one process claims at once, as `LinkClaim.cpp` holds them.
+constexpr int CLAIMED_LINKS = 16;
+
+void test_a_link_past_the_ones_a_process_claims_is_refused_in_the_manuals_line() {
+    mark(NXS_CONTEXT_UP);
+    std::vector<GstElement *> open;
+    for (int i = 0; i < CLAIMED_LINKS; i++) {
+        const std::string link = "L" + std::to_string(i);
+        record(PORT, link.c_str());
+        GError *error = nullptr;
+        GstElement *const pipeline = gst_parse_launch(
+                ("nxssrc name=src capture=" + capture_file(PORT, link.c_str()) + " ! fakesink").c_str(), &error);
+        assert(pipeline != nullptr && error == nullptr);
+        assert(gst_element_set_state(pipeline, GST_STATE_PAUSED) != GST_STATE_CHANGE_FAILURE);
+        open.push_back(pipeline);
+    }
+    record(PORT, "A");
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    const std::string first = claim_line(std::string(PORT) + "-L0");
+    for (GstElement *const pipeline: open) {
+        assert(gst_element_set_state(pipeline, GST_STATE_NULL) == GST_STATE_CHANGE_SUCCESS);
+        gst_object_unref(pipeline);
+    }
+    assert(out.error == "cam9/A: the link's claim did not take (No space left on device)");
+    assert(first == "nxssrc (pid " + std::to_string(getpid()) + ")");
+    assert(claim_line(std::string(PORT) + "-L0").empty());
+}
+
+void test_a_lone_open_beside_a_claim_another_process_holds_is_refused_naming_it() {
+    record(PORT, "A");
+    mark(NXS_CONTEXT_UP);
+    char holder[NXS_CLAIM_LINE_LEN]{};
+    const int held = nxs_claim_take((std::string(PORT) + "-A").c_str(), "viewer (pid 77)", holder, sizeof(holder));
+    assert(held >= 0);
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    assert(nxs_claim_release(held) == 0);
+    assert(out.error == "cam9/A is held by viewer (pid 77): stop it, then run this again");
+    assert(out.buffers.empty());
+    // A holder that wrote no line yet is named in the words every reader of a claim says.
+    const pid_t silent = claimant("A", "");
+    const Run unnamed = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    assert(kill(silent, SIGKILL) == 0 && waitpid(silent, nullptr, 0) == silent);
+    assert(unnamed.error == "cam9/A is held by a process that wrote no line: stop it, then run this again");
+}
+
+void test_a_lone_open_where_the_claims_are_another_users_names_who_runs_it() {
+    // The store's claims are the operator's alone: another user's pipeline cannot take a link's claim.
+    if (getuid() == 0) {
+        return;
+    }
+    record(PORT, "A");
+    mark(NXS_CONTEXT_UP);
+    const std::string claims = g_dir + "/state/nxs/run/claims";
+    unlink((claims + "/" + PORT + "-A").c_str());
+    assert(chmod(claims.c_str(), 0500) == 0);
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    assert(chmod(claims.c_str(), 0700) == 0);
+    assert(out.error == "cam9/A: the store's claims are another user's: run the pipeline as the user who runs nxs");
 }
 
 void test_a_silent_first_session_restarts_the_ports_output_once_then_names_the_bring_up() {
@@ -773,8 +1020,8 @@ void test_a_source_that_opens_beside_a_delivering_link_and_takes_frames_rolls_no
 }
 
 /// A capture file's lone start: the port's gate and link A's camera on the fake port, a bus the test's file stands for
-/// at a path as short as a bus's name holds, whose lock file is its own.
-std::string lone_keys() {
+/// at a path as short as a bus's name holds, whose lock file is its own, and the lanes' rest `settle_ms`.
+std::string lone_keys(const char *const settle_ms = "1") {
     write_file(g_dir + "/graph-cam9.nxs", "graph image");
     write_file(g_dir + "/i2c-7", "");
     using nxs_gst::FakePort;
@@ -783,7 +1030,7 @@ std::string lone_keys() {
            + std::to_string(FakePort::GATE_OFF) + "\noutput_on=" + std::to_string(FakePort::GATE_ON)
            + "\nstream_block=" + std::to_string(FakePort::CAMERA) + "\nstream_entry="
            + std::to_string(FakePort::APPLY) + "\nstream_row=" + std::to_string(FakePort::STREAM_ROW)
-           + "\nsettle_ms=1\n";
+           + "\nsettle_ms=" + settle_ms + "\n";
 }
 
 #ifdef __linux__
@@ -794,7 +1041,7 @@ void test_a_lone_session_opens_behind_the_gate_where_the_receiver_wants_the_lane
     record(PORT, "A", true, FRAMES, "port_log=" + g_port.path() + "\n");
     mark(NXS_CONTEXT_UP);
     g_events.script(report_of(NXS_EVENTS_NONE), {report_of(NXS_EVENTS_FOLLOWED)});
-    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A", "mono8", lone_keys()) + " ! fakesink");
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A", "mono8", lone_keys("100")) + " ! fakesink");
     assert(out.error.empty() && out.eos && out.buffers.back().offset == FRAMES - 1);
     assert(out.said.size() == 1 && out.said[0] == "INFO: camera controls: followed");
     assert(g_port.log() == "gate 1\nstream 1\nstream 0\ngate 0\nopen\ngate 1\nstream 1\n");
@@ -805,7 +1052,7 @@ void test_a_refused_lone_open_opens_the_gate_again_and_leaves_the_camera_parked(
     record(PORT, "A", true, FRAMES, "port_log=" + g_port.path() + "\nrefusal=raw-capture: Operation not supported\n");
     mark(NXS_CONTEXT_UP);
     g_events.script(report_of(NXS_EVENTS_NONE), {report_of(NXS_EVENTS_FOLLOWED)});
-    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A", "mono8", lone_keys()) + " ! fakesink");
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A", "mono8", lone_keys("100")) + " ! fakesink");
     assert(out.error == "cam9/A: the session did not open (raw-capture: Operation not supported)");
     assert(g_port.log() == "gate 1\nstream 1\nstream 0\ngate 0\nrefused\ngate 1\n");
 }
@@ -841,22 +1088,114 @@ void test_a_lone_session_parks_every_camera_of_its_port_and_starts_its_own_alone
     assert(g_port.log() == "gate 1\nstream 1\nstream 0\ngate 0\nopen\ngate 1\nstream 1\n");
 }
 
-void test_a_second_lone_source_of_the_same_pipeline_is_refused() {
-    // Each source writes its record before it reads the port's, so of the two the one that reads second finds the
-    // other, this process's own record among the port's.
+void test_two_lone_sources_of_one_pipeline_both_hand_on_their_frames() {
+    // GStreamer starts a pipeline's sources one after the other in one thread. Each opens in its own streaming
+    // thread once the pipeline plays, so both open within the join's wait, ten rests, and share one start.
     g_port.reset(g_dir + "/port-cam9.log");
-    record(PORT, "A", true, FRAMES, "port_log=" + g_port.path() + "\n");
-    record(PORT, "B", true, FRAMES, "port_log=" + g_port.path() + "\n");
+    record(PORT, "A", false, FRAMES, "port_log=" + g_port.path() + "\n");
+    record(PORT, "B", false, FRAMES, "port_log=" + g_port.path() + "\n");
     mark(NXS_CONTEXT_UP);
-    const Run both = run("nxssrc name=src capture=" + capture_file(PORT, "A", "mono8", lone_keys()) + " ! fakesink "
-                         + "nxssrc capture=" + capture_file(PORT, "B", "mono8", lone_keys()) + " ! fakesink");
-    const std::string pid = std::to_string(getpid());
-    const auto refused = [&](const char *const link, const char *const other) {
-        return std::string("cam9/") + link + ": on this host a port's links start together, and the port already "
-               + "streams (cam9/" + other + ", a GStreamer pipeline, pid " + pid + "): run the port's camera nodes "
-               + "under nxsd, or end the other session first";
-    };
-    assert(both.error == refused("A", "B") || both.error == refused("B", "A"));
+    const Run both = run("nxssrc name=src capture=" + capture_file(PORT, "A", "mono8", lone_keys("100"))
+                         + " ! fakesink nxssrc name=src2 capture="
+                         + capture_file(PORT, "B", "mono8", lone_keys("100")) + " ! fakesink");
+    assert(both.error.empty() && both.eos);
+    assert(both.buffers.size() == FRAMES && g_second.load() == FRAMES);
+    assert(std::none_of(both.said.begin(), both.said.end(), [](const std::string &line) {
+        return holds(line, "rejoin");
+    }));
+    const std::string log = g_port.log();
+    assert(log.find("gate 0") == log.rfind("gate 0") && log.find("open\nopen\n") != std::string::npos);
+}
+
+void test_two_pipelines_of_one_port_started_a_second_apart_both_hand_on_their_frames() {
+    // The later pipeline's start has the earlier one's session rejoin the port: it closes, opens again inside one
+    // start of the whole port, and its frames run on from a new session.
+    constexpr uint32_t LONG = 100;
+    g_port.reset(g_dir + "/port-cam9.log");
+    record(PORT, "A", false, LONG, "port_log=" + g_port.path() + "\n");
+    record(PORT, "B", false, FRAMES, "port_log=" + g_port.path() + "\n");
+    mark(NXS_CONTEXT_UP);
+    const std::string a = capture_file(PORT, "A", "mono8", lone_keys());
+    const std::string b = capture_file(PORT, "B", "mono8", lone_keys());
+    Run earlier{};
+    std::thread first([&] { earlier = run("nxssrc name=src capture=" + a + " ! fakesink"); });
+    usleep(1000000);
+    const Run later = run("nxssrc name=src capture=" + b + " ! fakesink");
+    first.join();
+    assert(later.error.empty() && later.eos && later.buffers.size() == FRAMES);
+    assert(earlier.error.empty() && earlier.eos && earlier.buffers.size() > LONG);
+    assert(std::count(earlier.said.begin(), earlier.said.end(),
+                      "INFO: cam9/A: the port's start asks the link to rejoin: the session opens again") == 1);
+}
+
+/// The most test library sessions open at once since the last read (`testframes_most_open`).
+uint32_t most_sessions_open() {
+    void *const library = dlopen(NXS_TESTFRAMES_PATH, RTLD_NOW | RTLD_LOCAL);
+    assert(library != nullptr);
+    using Most = uint32_t (*)();
+    const auto most = reinterpret_cast<Most>(reinterpret_cast<uintptr_t>(dlsym(library, "testframes_most_open")));
+    assert(most != nullptr);
+    const uint32_t count = most();
+    dlclose(library);
+
+    return count;
+}
+
+void test_a_pipeline_that_gives_its_carried_frames_back_rejoins_with_one_session_of_its_link() {
+    // The earlier pipeline carries each frame's own buffer to a sink that keeps none: its session closes once the
+    // frames came back, before the new one opens.
+    constexpr uint32_t LONG = 100;
+    g_port.reset(g_dir + "/port-cam9.log");
+    record(PORT, "A", false, LONG, "port_log=" + g_port.path() + "\n");
+    record(PORT, "B", false, FRAMES, "port_log=" + g_port.path() + "\n");
+    mark(NXS_CONTEXT_UP);
+    const std::string a = capture_file(PORT, "A", "nv12", lone_keys());
+    const std::string b = capture_file(PORT, "B", "mono8", lone_keys());
+    static_cast<void>(most_sessions_open());
+    Run earlier{};
+    std::thread first([&] {
+        earlier = run("nxssrc name=src capture=" + a + only(DMABUF) + " ! fakesink enable-last-sample=false", true);
+    });
+    usleep(1000000);
+    const Run later = run("nxssrc name=src capture=" + b + " ! fakesink");
+    first.join();
+    assert(later.error.empty() && later.eos && later.buffers.size() == FRAMES);
+    assert(earlier.error.empty() && earlier.eos && earlier.buffers.size() > LONG && earlier.buffers[0].dmabuf >= 0);
+    assert(std::count(earlier.said.begin(), earlier.said.end(),
+                      "INFO: cam9/A: the port's start asks the link to rejoin: the session opens again") == 1);
+    // Link A's session and link B's, never two of link A.
+    assert(most_sessions_open() == 2);
+}
+
+void test_a_pipeline_that_holds_a_carried_frame_keeps_its_session_and_the_start_beside_it_is_refused() {
+    // The earlier pipeline's sink keeps its last buffer, the session's own: the session cannot close under it, so
+    // the link never leaves. The later start waits out its 10 s, refuses beside it, and opens no session.
+    constexpr uint32_t LONG = 750;
+    g_port.reset(g_dir + "/port-cam9.log");
+    record(PORT, "A", false, LONG, "port_log=" + g_port.path() + "\n");
+    record(PORT, "B", false, FRAMES, "port_log=" + g_port.path() + "\n");
+    mark(NXS_CONTEXT_UP);
+    const std::string a = capture_file(PORT, "A", "nv12", lone_keys());
+    const std::string b = capture_file(PORT, "B", "mono8", lone_keys());
+    static_cast<void>(most_sessions_open());
+    Run earlier{};
+    std::thread first([&] {
+        earlier = run("nxssrc name=src capture=" + a + only(DMABUF) + " ! fakesink enable-last-sample=true", true);
+    });
+    usleep(1000000);
+    const Run later = run("nxssrc name=src capture=" + b + " ! fakesink");
+    first.join();
+    const uint32_t most = most_sessions_open();
+    if (most != 1) {
+        fprintf(stderr, "%u sessions open at once; the later start: %s\n", most, later.error.c_str());
+    }
+    assert(most == 1);
+    assert(holds(later.error, "cam9/B: on this host a port's links start together, and the port already streams "
+                              "(cam9/A, "));
+    assert(earlier.error.empty() && earlier.eos && earlier.buffers.size() == LONG);
+    assert(std::none_of(earlier.said.begin(), earlier.said.end(), [](const std::string &line) {
+        return holds(line, "rejoin");
+    }));
 }
 
 void test_a_lone_start_whose_switch_fails_ends_in_the_switchs_words() {
@@ -925,16 +1264,22 @@ void test_a_lone_open_beside_a_streaming_link_is_refused_with_no_switch() {
         }
     }
     const std::string pid = std::to_string(other);
-    // The stand-in streams link B through the port's start, and its record names its kind.
+    // The stand-in streams link B through the port's start: a camera node's start holds the link's claim, and a
+    // record names any other holder's kind.
     start_mark_of(other, "B");
-    const std::string node = g_dir + "/state/nxs/cameras/" + PORT + "-B";
-    write_file(node, "state=running\npid=" + pid + "\n");
+    const pid_t start = claimant("B", "the capture session of nxsd's camera node");
     const std::string capture = capture_file(PORT, "A", "mono8", lone_keys());
     const Run noded = run("nxssrc name=src capture=" + capture + " ! fakesink");
     const std::string way_out = ": run the port's camera nodes under nxsd, or end the other session first";
     assert(noded.error == "cam9/A: on this host a port's links start together, and the port already streams (cam9/B, "
                           "nxsd's camera node, pid " + pid + ")" + way_out);
-    assert(unlink(node.c_str()) == 0);
+    assert(kill(start, SIGKILL) == 0 && waitpid(start, nullptr, 0) == start);
+    // A node `nxs-camera` started is named by its starter.
+    const pid_t camera = claimant("B", "the capture session of nxs-camera's camera node");
+    const Run cameraed = run("nxssrc name=src capture=" + capture + " ! fakesink");
+    assert(kill(camera, SIGKILL) == 0 && waitpid(camera, nullptr, 0) == camera);
+    assert(cameraed.error == "cam9/A: on this host a port's links start together, and the port already streams "
+                             "(cam9/B, nxs-camera's camera node, pid " + pid + ")" + way_out);
     const std::string viewer = g_dir + "/state/nxs/viewers/" + PORT + "-B";
     write_file(viewer, "pid=" + pid + "\nkind=gstreamer\nat=1\n");
     const Run piped = run("nxssrc name=src capture=" + capture + " ! fakesink");
@@ -945,16 +1290,14 @@ void test_a_lone_open_beside_a_streaming_link_is_refused_with_no_switch() {
     assert(framed.error == "cam9/A: on this host a port's links start together, and the port already streams (cam9/B, "
                            "a Python frame source, pid " + pid + ")" + way_out);
     assert(g_port.log() == "gate 1\nstream 1\n");
-    // A record of a process that ended holds nothing: a crash's node and viewer records let the lone start run.
+    // A record of a process that ended holds nothing: a crash's viewer record lets the lone start run.
     assert(kill(other, SIGKILL) == 0 && waitpid(other, nullptr, 0) == other);
 #ifdef __linux__
-    write_file(node, "state=running\npid=" + pid + "\n");
     write_file(viewer, "pid=" + pid + "\nkind=gstreamer\nat=1\n");
     g_events.script(report_of(NXS_EVENTS_NONE), {report_of(NXS_EVENTS_FOLLOWED)});
     const Run stale = run("nxssrc name=src capture=" + capture + " ! fakesink");
     assert(stale.error.empty() && stale.eos && stale.buffers.size() == FRAMES);
     assert(g_port.log() == "gate 1\nstream 1\nstream 0\ngate 0\nopen\ngate 1\nstream 1\n");
-    assert(unlink(node.c_str()) == 0);
 #endif
     assert(unlink(viewer.c_str()) == 0);
 }
@@ -965,6 +1308,9 @@ void test_a_link_another_live_process_holds_is_refused_in_one_line_naming_it() {
     const pid_t other = fork();
     assert(other >= 0);
     if (other == 0) {
+        // The stand-in holds no output of the test's, so a failed assert's run ends without it.
+        close(STDOUT_FILENO);
+        close(STDERR_FILENO);
         while (true) {
             pause();
         }
@@ -975,15 +1321,16 @@ void test_a_link_another_live_process_holds_is_refused_in_one_line_naming_it() {
     const Run counted = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
     assert(counted.error == "cam9/A: the tool's capture (pid " + pid + ") holds the link's capture session");
     assert(unlink(viewer.c_str()) == 0);
-    const std::string node = g_dir + "/state/nxs/cameras/" + PORT + "-A";
-    write_file(node, "state=running\npid=" + pid + "\n");
+    // A camera node's start holds the link's claim, whose line names the node.
+    const pid_t start = claimant("A", "the capture session of nxsd's camera node");
     const Run noded = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
-    assert(noded.error == "cam9/A: nxsd's camera node (pid " + pid + ") holds the link's capture session");
-    // A record of a process that ended holds nothing.
+    assert(noded.error == "cam9/A: nxsd's camera node (pid " + std::to_string(start) + ") holds the link's capture "
+                          "session");
+    // A process that ended holds nothing.
+    assert(kill(start, SIGKILL) == 0 && waitpid(start, nullptr, 0) == start);
     assert(kill(other, SIGKILL) == 0 && waitpid(other, nullptr, 0) == other);
     const Run freed = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
     assert(freed.eos && freed.error.empty());
-    assert(unlink(node.c_str()) == 0);
 }
 
 void test_a_downstream_that_takes_any_caps_gets_one_copy() {
@@ -1100,8 +1447,7 @@ using Act = nxs_gst::FakeOwner::Act;
 
 /// The link's owner serves `acts` on link A's frames socket; false on a provisioned host, whose store is its own.
 bool serve(const std::vector<Act> &acts) {
-    if (DIR *const provisioned = opendir(nxs::cam::SYSTEM_STORE); provisioned != nullptr) {
-        closedir(provisioned);
+    if (nxs::cam::has_shared_store()) {
         return false;
     }
     const std::string path = g_dir + "/state/nxs/frames/" + PORT + "-A";
@@ -1139,6 +1485,54 @@ void test_two_sources_attach_to_a_served_link_and_take_its_owners_frames() {
     assert(g_events.opened() == 0);
     // Each source says the owner's end once, and the stream ends.
     assert(both.said.size() == 2 && both.said[0] == "cam9/A: the link's owner ended" && both.said[1] == both.said[0]);
+}
+
+void test_a_source_attached_to_a_served_link_takes_no_claim_and_its_owners_claim_refuses_none() {
+    // The owner's start holds the link's claim: a seat on its frames opens no session, so it takes none.
+    record(PORT, "A");
+    mark(NXS_CONTEXT_UP);
+    if (!serve({{.format = NXS_FRAME_MONO8, .width = 8, .height = 4, .frames = FRAMES, .seats = 1, .gap_ns = 0,
+                 .device_seats = 0}})) {
+        return;
+    }
+    const std::string claim = std::string(PORT) + "-A";
+    const std::string line = "the capture session of nxsd's camera node (pid 2210)";
+    char holder[NXS_CLAIM_LINE_LEN]{};
+    const int held = nxs_claim_take(claim.c_str(), line.c_str(), holder, sizeof(holder));
+    assert(held >= 0);
+    g_claimed = claim;
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    g_claimed.clear();
+    g_owner.stop();
+    assert(nxs_claim_release(held) == 0);
+    assert(out.eos && out.error.empty() && !out.buffers.empty() && owners_frames(out) && out.claim == line);
+}
+
+/// Whether the next claim taken binds the test's owner of link A right after it (`nxs_claim_take` below).
+bool g_bind_at_claim = false;
+
+/// The test's owner of link A bound, as a starter binds between a lone open's claim and its second look.
+void bind_at_claim() {
+    if (g_bind_at_claim) {
+        g_bind_at_claim = false;
+        assert(serve({{.format = NXS_FRAME_MONO8, .width = 8, .height = 4, .frames = FRAMES, .seats = 1,
+                       .gap_ns = 0, .device_seats = 0}}));
+    }
+}
+
+void test_a_lone_open_whose_second_look_finds_an_owner_attaches_and_gives_its_claim_back() {
+    if (nxs::cam::has_shared_store()) {
+        return;
+    }
+    record(PORT, "A");
+    mark(NXS_CONTEXT_UP);
+    g_bind_at_claim = true;
+    g_claimed = std::string(PORT) + "-A";
+    const Run out = run("nxssrc name=src capture=" + capture_file(PORT, "A") + " ! fakesink");
+    g_claimed.clear();
+    g_owner.stop();
+    assert(!g_bind_at_claim && g_owner.attached() == 1);
+    assert(out.eos && out.error.empty() && !out.buffers.empty() && owners_frames(out) && out.claim.empty());
 }
 
 void test_an_attached_source_waits_through_its_owners_restart_and_takes_the_new_size() {
@@ -1239,8 +1633,8 @@ void test_an_attach_beside_a_lone_holder_names_it_and_the_step_that_serves_every
     assert(kill(other, SIGKILL) == 0 && waitpid(other, nullptr, 0) == other);
     assert(unlink(viewer.c_str()) == 0);
     assert(out.error == "cam9/A: a GStreamer pipeline (pid " + pid + ") holds the link's capture session alone\n"
-                        "  - end it: the link's owner then serves every consumer (nxs-camera cam9 A where nxsd is "
-                        "stopped)");
+                        "  - end it: the link's owner, where the declaration draws one, then serves every consumer "
+                        "(nxs-camera cam9 A where nxsd is stopped)");
     assert(g_owner.attached() == 0);
 }
 
@@ -1286,8 +1680,7 @@ constexpr uint64_t OWNER_LATE_NS = 300000000ULL;
 
 void test_a_source_started_beside_its_links_owner_opens_the_link_alone_before_the_owner_binds() {
     // The owner binds once its start is up: a source started in the same instant finds nobody and opens the camera.
-    if (DIR *const provisioned = opendir(nxs::cam::SYSTEM_STORE); provisioned != nullptr) {
-        closedir(provisioned);
+    if (nxs::cam::has_shared_store()) {
         return;
     }
     record(PORT, "A");
@@ -1303,8 +1696,7 @@ void test_a_source_started_beside_its_links_owner_opens_the_link_alone_before_th
 void test_an_owned_source_waits_for_its_links_owner_and_attaches_opening_nothing() {
     // The link has an owner's row: the source says once that it waits, attaches when the socket stands, and opens no
     // session of its own.
-    if (DIR *const provisioned = opendir(nxs::cam::SYSTEM_STORE); provisioned != nullptr) {
-        closedir(provisioned);
+    if (nxs::cam::has_shared_store()) {
         return;
     }
     record(PORT, "A");
@@ -1392,9 +1784,13 @@ void test_a_device_seat_whose_frames_downstream_holds_says_the_seat_holds_two() 
                         + " ! fakesink enable-last-sample=false sync=false", true);
     g_owner.stop();
     assert(out.eos && out.error.empty() && out.buffers.size() > 2);
-    assert(out.said.size() == 2 && out.said[0] == "cam9/A: downstream holds both frames an attached seat may hold");
+    assert(out.said.size() == 3 && out.said[0] == "cam9/A: downstream holds both frames an attached seat may hold");
     // The frames that landed in the wait passed the seat: a second of them at least, at the owner's period.
     assert(out.buffers[2].offset - out.buffers[1].offset >= static_cast<uint64_t>(NS_PER_S) / PERIOD_NS);
+    // They are lost, and said once with their count.
+    const std::vector<std::string> warned = said_gap(out);
+    assert(warned.size() == 1);
+    assert(warned[0] == gap_line(lost_of(out).first));
 }
 
 void test_device_memory_beside_an_owner_with_none_is_a_copy_unless_a_caps_filter_forces_it() {
@@ -1482,6 +1878,18 @@ int nxs_graph_set(nxs_bus *, const uint8_t *, size_t, const nxs_graph_env *, con
                   const uint8_t param, const uint32_t value, nxs_graph_report *const report) {
     return report->rc = g_port.set(block, entry, param, value, *report);
 }
+
+// libnxs's claim take, which binds the test's owner right after it where the test asks (`bind_at_claim`).
+int nxs_claim_take(const char *const name, const char *const line, char *const holder, const size_t holder_len) {
+    using Take = int (*)(const char *, const char *, char *, size_t);
+    static const auto take = reinterpret_cast<Take>(reinterpret_cast<uintptr_t>(dlsym(RTLD_NEXT, "nxs_claim_take")));
+    const int fd = take(name, line, holder, holder_len);
+    if (fd >= 0) {
+        bind_at_claim();
+    }
+
+    return fd;
+}
 #endif
 
 } // extern "C"
@@ -1492,6 +1900,8 @@ int main(int argc, char **argv) {
     g_dir = dir;
     // The link's record and its port's Context in a store of the test's own.
     assert(setenv("XDG_STATE_HOME", (g_dir + "/state").c_str(), 1) == 0);
+    // The tool's holder makes the run directory, the operator's alone, before any claim.
+    assert(g_mkdir_with_parents((g_dir + "/state/nxs/run").c_str(), 0700) == 0);
     gst_init(&argc, &argv);
     g_set_print_handler(collect_line);
 
@@ -1504,6 +1914,7 @@ int main(int argc, char **argv) {
     test_a_sink_that_reads_strides_takes_the_frame_in_the_caps_strides();
     test_rgb_rows_off_the_caps_stride_reach_the_sink_in_it();
     test_a_sink_that_keeps_its_last_sample_takes_every_frame_of_a_long_stream();
+    test_a_sink_slower_than_the_link_loses_frames_said_once_with_the_first_count();
     test_a_link_the_context_holds_down_hands_on_no_frame();
     test_a_port_no_owner_keeps_a_context_for_streams();
     test_port_and_link_find_the_capture_file_of_the_generation_the_host_runs();
@@ -1516,13 +1927,21 @@ int main(int argc, char **argv) {
     test_an_unconfigured_camera_names_the_command_that_configures_it();
     test_a_taker_that_does_not_open_says_why_and_the_frames_stream();
     test_the_session_is_on_record_while_the_pipeline_runs();
+    test_a_lone_session_holds_its_links_claim_until_it_closes();
+    test_a_child_forked_while_the_claim_is_held_leaves_it_free_at_the_pipelines_end();
+    test_a_link_past_the_ones_a_process_claims_is_refused_in_the_manuals_line();
+    test_a_lone_open_beside_a_claim_another_process_holds_is_refused_naming_it();
+    test_a_lone_open_where_the_claims_are_another_users_names_who_runs_it();
     test_a_link_another_live_process_holds_is_refused_in_one_line_naming_it();
 #ifdef __linux__
     test_a_lone_session_opens_behind_the_gate_where_the_receiver_wants_the_lanes_at_rest();
     test_a_refused_lone_open_opens_the_gate_again_and_leaves_the_camera_parked();
     test_a_lone_session_parks_every_camera_of_its_port_and_starts_its_own_alone();
     test_a_lone_start_whose_switch_fails_ends_in_the_switchs_words();
-    test_a_second_lone_source_of_the_same_pipeline_is_refused();
+    test_two_lone_sources_of_one_pipeline_both_hand_on_their_frames();
+    test_two_pipelines_of_one_port_started_a_second_apart_both_hand_on_their_frames();
+    test_a_pipeline_that_gives_its_carried_frames_back_rejoins_with_one_session_of_its_link();
+    test_a_pipeline_that_holds_a_carried_frame_keeps_its_session_and_the_start_beside_it_is_refused();
 #endif
     test_a_lone_open_beside_a_streaming_link_is_refused_with_no_switch();
     test_a_silent_first_session_restarts_the_ports_output_once_then_names_the_bring_up();
@@ -1536,6 +1955,8 @@ int main(int argc, char **argv) {
     test_a_caps_filter_chooses_the_dmabuf_or_a_copy_of_a_frame_whose_memory_is_named();
 #ifdef __linux__
     test_two_sources_attach_to_a_served_link_and_take_its_owners_frames();
+    test_a_source_attached_to_a_served_link_takes_no_claim_and_its_owners_claim_refuses_none();
+    test_a_lone_open_whose_second_look_finds_an_owner_attaches_and_gives_its_claim_back();
     test_an_attached_source_waits_through_its_owners_restart_and_takes_the_new_size();
     test_an_attached_source_follows_a_rate_the_record_takes_mid_stream();
     test_a_new_size_downstream_does_not_take_ends_the_stream_in_one_line();

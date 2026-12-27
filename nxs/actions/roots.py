@@ -5,10 +5,19 @@
 a token addresses, or every root of the current generation, brought up on
 the image the holder handed it or parked. Each root ends in one line and
 one status, and the action in the worst of them (`worst`). A resource in
-the token names what the line reports, and the bring-up is the root's.
+the token names what the line reports. Each root step a call staged is
+taken by the session before the root's line, which asks the reboot once
+each is done (`say_ended`). `nxs up <root>/<resource>` asks the
+join of that resource alone (`Holder.up`): on a root up or degraded on the
+image it holds, in this boot, the kernel runs the resource's join where it
+is down or parked and touches no resource that is up, and on any other
+root it runs the root's whole bring-up. A park is the root's.
 With no nxsd a root's consumer rows do not start, and one line after the
 root's own names them, and a bring-up beside a row's claim that another
-process holds is refused with that holder's line (`claimed`). A degraded
+process holds is refused with that holder's line (`claimed`), as is one
+whose files name a fact of this machine that moved since its compose, a
+frame library the installed host package lays at another path
+(`Holder.outdated`). A degraded
 bring-up says one line for each resource it left down, the fact the blocks
 behind it report of the step that took it down, and one that stopped with
 every resource down says `no link came up` with each fact (`down_lines`).
@@ -21,15 +30,19 @@ import argparse
 import errno
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from nxs import blocks, consumers, generations, holder, owner
+from nxs import blocks, consumers, generations, holder, owner, store
+from nxs.actions import silence
 from nxs.actions.address import NoAddress, resolve, spoken
 from nxs.actions.session import Session
 from nxs.finding import Finding
+from nxs.records.fields import RecordError
 from nxs.roots import resources
 from nxs.suite import schema
 
 #: The exit statuses of an action: done, failed, refused, a boot needed, a root step printed.
 DONE, FAILED, REFUSED, REBOOT, PRINTED = 0, 1, 2, 3, 4
+#: The status of each answer a session gives a root step.
+_STEPPED = {"done": DONE, "printed": PRINTED, "failed": FAILED}
 #: The statuses that outweigh any other, the heaviest first.
 _HEAVIEST = (REBOOT, REFUSED, FAILED)
 #: The line and the status of each verdict a root's call ends in when nothing stopped it.
@@ -44,20 +57,22 @@ NONE_UP = "no link came up"
 #: What follows the consumers a park's wait left running in its line.
 OUTLIVED = "past the stop grace"
 
-#: A call on one root of a holder: the holder and the root's name, to how it ended.
-Call = Callable[[holder.Holder, str], owner.Ended]
+#: A call on one root of a holder: the holder, the root's name and the bit of each resource the token names (0 for
+#: the root), to how it ended.
+Call = Callable[[holder.Holder, str, int], owner.Ended]
 
 
 def up(session: Session, args: argparse.Namespace) -> int:
     """`nxs up [<root>[/<resource>]]`: each addressed root brought up, every root of the current generation
-    where none is named, its consumer rows named where no nxsd starts them."""
-    return _each(session, args.target, "bring-up", lambda held, root: held.up(root), True)
+    where none is named, its consumer rows named where no nxsd starts them. A token that names a resource asks
+    that resource's join alone (`Holder.up`)."""
+    return _each(session, args.target, "bring-up", lambda held, root, resources: held.up(root, resources), True)
 
 
 def down(session: Session, args: argparse.Namespace) -> int:
     """`nxs down [<root>]`: each addressed root parked, every root of the current generation where none is
     named, its line said once its consumers have ended (`Holder.down`)."""
-    return _each(session, args.target, "park", lambda held, root: held.down(root), False)
+    return _each(session, args.target, "park", lambda held, root, _resources: held.down(root), False)
 
 
 def worst(codes: Iterable[int]) -> int:
@@ -175,13 +190,24 @@ def needs_line(root: str, composed) -> Optional[str]:
 
 def claimed(root: str, composed) -> Optional[str]:
     """The refusal of a bring-up of the root `root` (`composed`) while another process holds the claim of one
-    of its consumer rows, its resource named as a line names it; None where nothing holds one."""
+    of its consumer rows, its resource named as a line names it, or of one of its links, which a pipeline that
+    opens the link itself holds (`own_claim`); None where nothing holds one."""
     for row in map(consumers.row_of, composed.consumers):
         resource = spoken(composed, row.resource) if row.resource else None
         if (refused := consumers.claim_refusal(root, resource, row)) is not None:
             return refused
+    owned = ((name, own_claim(composed, name)) for name in resources(composed))
 
-    return None
+    return next((refused for refused in (consumers.link_refusal(f"{root}/{spoken(composed, name)}", claim)
+                                         for name, claim in owned if claim) if refused is not None), None)
+
+
+def own_claim(composed, resource: str) -> Optional[str]:
+    """The claim of the link whose resource `resource` the root `composed` holds, which a pipeline that opens the
+    link itself takes, as the block that owns this machine names it (its `claim`); None where it names none."""
+    named = getattr(blocks.claiming(), "claim", None)
+
+    return named(composed, resource) if callable(named) else None
 
 
 def _each(session: Session, token: Optional[str], what: str, call: Call, needs: bool) -> int:
@@ -189,7 +215,7 @@ def _each(session: Session, token: Optional[str], what: str, call: Call, needs: 
     current or the token addresses no root."""
     generation = generations.current()
     if generation is None:
-        session.say(Finding("", "no generation is current", ["nxs compose"]))
+        session.say(generations.left_behind() or Finding("", "no generation is current", ["nxs compose"]))
         return REFUSED
     try:
         targets = _targets(generation, token)
@@ -201,38 +227,47 @@ def _each(session: Session, token: Optional[str], what: str, call: Call, needs: 
         return REFUSED
     reads = session.holder.read()
 
-    return worst([_one(session, generation, reads.get(root), root, subject, what, call, needs)
-                  for root, subject in targets])
+    return worst([_one(session, generation, reads.get(target[0]), target, what, call, needs) for target in targets])
 
 
-def _targets(generation: generations.Generation, token: Optional[str]) -> List[Tuple[str, str]]:
-    """Each root `token` addresses with the name its line reports: every root of `generation` by its own
-    name for no token, else the token's root, named with its resource where the token names one.
+def _targets(generation: generations.Generation, token: Optional[str]) -> List[Tuple[str, str, int]]:
+    """Each root `token` addresses with the name its line reports and the bit of the resource it names, as the
+    root's image numbers its resource rows: every root of `generation` by its own name and no bit for no
+    token, else the token's root, named with its resource and that resource's bit where the token names one.
     NoAddress for a token nothing answers to, LookupError for a node no root reaches."""
     if token is None:
-        return [(name, name) for name in generation.roots()]
+        return [(name, name, 0) for name in generation.roots()]
     found = resolve(token, generation, schema.load(str(generation.declaration_file())).graph)
     if found.root is None:
         raise LookupError(f"{token}: no root reaches it")
+    if not found.resource:
+        return [(found.root, found.root, 0)]
+    composed = generation.root(found.root)
 
-    return [(found.root, f"{found.root}/{found.resource}" if found.resource else found.root)]
+    return [(found.root, f"{found.root}/{found.resource}",
+             1 << composed.resources[resources(composed)[found.resource]])]
 
 
-def _one(session: Session, generation: generations.Generation, read: Optional[holder.RootRead], root: str,
-         subject: str, what: str, call: Call, needs: bool) -> int:
-    """`call` on the root `root` as the holder `read` it: its line and its status, a refusal where its owner
-    runs on another machine or the holder holds no such root."""
-    if (refused := elsewhere(root, read)) is not None:
-        session.say(refused)
-        return REFUSED
-    if needs and not session.resident and (held_by := claimed(root, generation.root(root))) is not None:
-        session.say(held_by)
-        return REFUSED
+def _one(session: Session, generation: generations.Generation, read: Optional[holder.RootRead],
+         target: Tuple[str, str, int], what: str, call: Call, needs: bool) -> int:
+    """`call` on the root of `target` (its name, the name its line reports and the bits of the resources it
+    names) as the holder `read` it: its line and its status, a refusal where its owner runs on another machine
+    or the holder holds no such root, and for a bring-up where the root's files name a fact of this machine
+    that moved since its compose (`Holder.outdated`)."""
+    root, subject, bits = target
     try:
-        end = call(session.holder, root)
+        if (refused := _refusal(session, generation, read, root, needs)) is not None:
+            session.say(refused)
+            return REFUSED
+        end = call(session.holder, root, bits)
     except LookupError as refused:
         session.say(str(refused))
         return REFUSED
+    except RecordError as refused:
+        # A stored image the reader refuses, read by the root's checks or kept by its load: its line, and the
+        # next root follows.
+        session.say(str(refused))
+        return FAILED
     status = say_ended(session, generation, root, subject, end, what, needs)
     if needs and not session.resident and (named := needs_line(root, generation.root(root))) is not None:
         session.say(named)
@@ -240,12 +275,63 @@ def _one(session: Session, generation: generations.Generation, read: Optional[ho
     return status
 
 
+def _refusal(session: Session, generation: generations.Generation, read: Optional[holder.RootRead], root: str,
+             needs: bool) -> Optional[str]:
+    """The line that refuses a call on the root `root` before it runs, or None: its owner runs on another
+    machine or the holder holds no such root, and for a bring-up (`needs`) its files name a fact of this machine
+    that moved since its compose, or another program holds a resource it needs."""
+    if (refused := elsewhere(root, read)) is not None:
+        return refused
+    if not needs:
+        return None
+    if (moved := session.holder.outdated(root)) is not None:
+        return moved
+
+    return None if session.resident else claimed(root, generation.root(root))
+
+
 def say_ended(session: Session, generation: generations.Generation, root: str, subject: str, end: owner.Ended,
               what: str, downs: bool) -> int:
+    """Take each root step the call `end` staged by the session (`Session.root`), then say how the call (its
+    `what`) of the root `root` ended (`_said`): the worst of its status and the steps' answers. A call that
+    needs a boot says its line once each step is done, else ends on the steps' status with no line, since what
+    the boot would take is not in place."""
+    taken = worst([step_taken(session, step) for step in end.steps])
+    if end.state == "REBOOT" and taken != DONE:
+        return taken
+
+    return worst([_said(session, generation, root, subject, end, what, downs), taken])
+
+
+def step_taken(session: Session, step: owner.RootStep) -> int:
+    """The status of the session's answer to the root step `step` (`Session.root`), each boot file the step
+    lands recorded with the step's own digest as landed in this boot where it is done (`store.boot_file_landed`)."""
+    answer = session.root(step)
+    for path, digest in step.lands if answer == "done" else ():
+        store.boot_file_landed(path, digest)
+
+    return _STEPPED[answer]
+
+
+def _said(session: Session, generation: generations.Generation, root: str, subject: str, end: owner.Ended,
+          what: str, downs: bool) -> int:
     """Say how the call `end` (its `what`) of the root `root` ended, its line about `subject`, then, for a
-    bring-up where `downs`, the lines of each resource it left down (`down_lines`): its status."""
+    bring-up where `downs`, the lines of each resource it left down (`down_lines`): its status. Those lines
+    name each resource from the root's own stored image: where the reader refuses it, the call's line and the
+    refusal are said, and the status is failed. A bring-up that stopped while a block of the root does not answer
+    ends in what that block says of it (`silence.stopped`), and the holder tells the step's own line
+    (`Holder.tell`)."""
     line, status = ended(subject, end, generation.id, what)
-    said = down_lines(session, generation, root, subject, end) if downs else []
+    try:
+        if downs and (silent := silence.stopped(session.holder, generation, root, end)) is not None:
+            session.holder.tell(f"{root}: {end.report}")
+            session.say(silent)
+            return status
+        said = down_lines(session, generation, root, subject, end) if downs else []
+    except RecordError as refused:
+        session.say(line)
+        session.say(str(refused))
+        return worst([status, FAILED])
     # A bring-up that stopped with every resource down says `no link came up` in place of its report.
     for one in said if said and end.rc != 0 else [line, *said]:
         session.say(one)
@@ -254,4 +340,4 @@ def say_ended(session: Session, generation: generations.Generation, root: str, s
 
 
 __all__ = ["DONE", "FAILED", "OUTLIVED", "PRINTED", "REBOOT", "REFUSED", "WITHOUT", "claimed", "down", "down_lines",
-           "elsewhere", "ended", "needs_line", "say_ended", "up", "worst"]
+           "elsewhere", "ended", "needs_line", "own_claim", "say_ended", "step_taken", "up", "worst"]

@@ -6,7 +6,10 @@ directory installer: a personality located on disk, read, checked and copied fla
 `<store>/<name>/`, with the law family that sits beside a cam personality. A click personality is `<name>.py`
 beside `<name>.yaml`; a cam personality is `<name>.yaml`, `<name>.py` and its `blobs/`. A cam personality's
 install is refused where another store directory holds its sensor (`holder`) or its name hides a shipped
-personality (`hiding`)."""
+personality (`hiding`). `nxs install <file>.nxs` lands a Click's or a camera head's image alone in a
+directory of its own, `<store>/<type>/<type>.nxs` (`install_image`), and a camera head's image is refused
+alike. The store holds one thing a type, and it may be the only copy: an install replaces the form it lands
+and is refused where a folder of the store holds the other one (`_refuse_held`)."""
 
 from __future__ import annotations
 
@@ -19,12 +22,14 @@ import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import yaml
+from nxs.store import load_yaml
 
 from nxs import discovery
-from nxs.discovery import CAM, CLICK, load_source
+from nxs.discovery import CAM, CLICK, IMAGE_SUFFIX, PACKED_SUFFIXES, SOURCE_SUFFIXES, load_source
+from nxs.image import MODEL_NAMES, ExecutionModel, format_refusal, peek_format
 
 
 @dataclass
@@ -48,8 +53,9 @@ def _refusing(command):
     def run(*args):
         try:
             return command(*args)
-        except PersonalityError as e:
-            print(f"nxs personality: {e}", file=sys.stderr)
+        except (PersonalityError, PermissionError) as e:
+            said = e if isinstance(e, PersonalityError) else f"{e.filename}: {e.strerror}"
+            print(f"nxs personality: {said}", file=sys.stderr)
             return 1
     run.__name__ = command.__name__
     run.__doc__ = command.__doc__
@@ -63,13 +69,13 @@ def locate(path: str) -> Personality:
     tarball holding one directory."""
     if not os.path.exists(path):
         raise PersonalityError(f"{path}: no such file or directory")
-    if os.path.isfile(path) and (path.endswith(".tar.gz") or path.endswith(".tgz")):
+    if os.path.isfile(path) and path.endswith(PACKED_SUFFIXES):
         return _locate_tarball(path)
     if os.path.isdir(path):
         yaml_path = _yaml_in(path)
         return _read(yaml_path, root=path)
     stem, ext = os.path.splitext(path)
-    if ext not in (".py", ".yaml"):
+    if ext not in SOURCE_SUFFIXES:
         raise PersonalityError(f"{path}: a personality is a directory, a .py or .yaml of "
                          f"a pair, or a .tar.gz")
     return _read(stem + ".yaml", root=None)
@@ -137,17 +143,7 @@ _CAMERA_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 def _read(yaml_path: str, root: Optional[str]) -> Personality:
-    if not os.path.exists(yaml_path):
-        raise PersonalityError(f"{yaml_path}: missing (a personality is a .py beside its .yaml)")
-    try:
-        with open(yaml_path, encoding="utf-8") as fh:
-            doc = yaml.safe_load(fh) or {}
-    except yaml.YAMLError as e:
-        raise PersonalityError(f"{yaml_path}: not valid YAML: {e}") from None
-    except OSError as e:
-        raise PersonalityError(f"{yaml_path}: {e.strerror}") from None
-    if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
-        raise PersonalityError(f"{yaml_path}: expected a mapping with a meta: block")
+    doc = _facts_doc(yaml_path)
     name = os.path.splitext(os.path.basename(yaml_path))[0]
     kind = kind_of(doc, yaml_path)
     pattern = _POD_NAME if kind == CLICK else _CAMERA_NAME
@@ -158,6 +154,24 @@ def _read(yaml_path: str, root: Optional[str]) -> Personality:
     return Personality(name=name, kind=kind, yaml_path=yaml_path,
                  py_path=py_path if os.path.exists(py_path) else None,
                  root=root, doc=doc)
+
+
+def _facts_doc(yaml_path: str) -> dict:
+    """The facts file at `yaml_path` as a mapping with a `meta:` block; refused where it is missing, does not
+    read or parse, or holds another shape."""
+    if not os.path.exists(yaml_path):
+        raise PersonalityError(f"{yaml_path}: missing (a personality is a .py beside its .yaml)")
+    try:
+        with open(yaml_path, encoding="utf-8") as fh:
+            doc = load_yaml(fh) or {}
+    except yaml.YAMLError as e:
+        raise PersonalityError(f"{yaml_path}: not valid YAML: {e}") from None
+    except OSError as e:
+        raise PersonalityError(f"{yaml_path}: {e.strerror}") from None
+    if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
+        raise PersonalityError(f"{yaml_path}: expected a mapping with a meta: block")
+
+    return doc
 
 
 def kind_of(doc: dict, where: str) -> str:
@@ -238,10 +252,10 @@ def _compile_findings(personality: Personality, cls) -> List[str]:
 
 def _compile_finding(personality: Personality, cls, config: dict) -> Optional[str]:
     """The finding of `config` where the class does not compile with it, None where it does."""
-    from nxs.personality.dsl.errors import CompileError
+    from nxs.personality.dsl.fields import CompileError, whole_vectors
 
     try:
-        cls().compile(dict(config))
+        whole_vectors(cls().compile(dict(config)))
     except CompileError as e:
         return (f"{personality.py_path}: {config or 'default'} does not "
                 f"compile: {e}")
@@ -282,38 +296,54 @@ def _camera_findings(personality: Personality) -> List[str]:
     if meta.get("role") != "SEN":
         problems.append(f"{personality.yaml_path}: a cam personality is a sensor "
                         f"(meta.role: SEN), got {meta.get('role')!r}")
-    if personality.py_path is None:
-        problems.append(f"{personality.name}.py: missing beside {personality.yaml_path} "
-                        f"(the behaviour the NXS Pod runs)")
-    else:
-        # The behaviour compiles inside the NXS Hub's context at upload; here the
-        # file is checked to be a Python module before it is installed.
-        try:
-            compile(open(personality.py_path, encoding="utf-8").read(), personality.py_path, "exec")
-        except (SyntaxError, OSError, ValueError) as e:
-            problems.append(f"{personality.py_path}: does not compile: {e}")
+    problems.extend(_module_findings(personality))
+    problems.extend(_table_findings(personality))
     here = os.path.dirname(personality.yaml_path)
-    for mode, table in sorted(_mode_tables(personality.doc).items()):
-        if not os.path.exists(os.path.join(here, table)):
-            problems.append(f"{table}: the table of mode {mode}, missing beside "
-                            f"{personality.yaml_path}")
-    blob_dir = os.path.join(here, "blobs")
     for name in sorted(_referenced_blobs(personality.doc)):
-        blob_path = os.path.join(blob_dir, f"{name}.blob.yaml")
-        if not os.path.exists(blob_path):
-            problems.append(f"blobs/{name}.blob.yaml: referenced by a mode, missing")
-            continue
-        try:
-            with open(blob_path, encoding="utf-8") as fh:
-                blob = yaml.safe_load(fh)
-        except (yaml.YAMLError, OSError) as e:
-            problems.append(f"blobs/{name}.blob.yaml: {e}")
-            continue
-        problems.extend(schemas.findings(blob, schemas.BLOB,
-                                         where=f"blobs/{name}.blob.yaml"))
+        problems.extend(_blob_findings(os.path.join(here, "blobs"), name))
     if not problems and personality.py_path is not None:
         problems.extend(_behaviour_findings(personality))
     return problems
+
+
+def _module_findings(personality: Personality) -> List[str]:
+    """The finding of a cam personality's behaviour file that is missing or is not a Python module."""
+    if personality.py_path is None:
+        return [f"{personality.name}.py: missing beside {personality.yaml_path} "
+                f"(the behaviour the NXS Pod runs)"]
+    # The behaviour compiles inside the NXS Hub's context at upload; here the
+    # file is checked to be a Python module before it is installed.
+    try:
+        compile(open(personality.py_path, encoding="utf-8").read(), personality.py_path, "exec")
+    except (SyntaxError, OSError, ValueError) as e:
+        return [f"{personality.py_path}: does not compile: {e}"]
+
+    return []
+
+
+def _table_findings(personality: Personality) -> List[str]:
+    """The finding of each mode's register table that is missing beside the facts file, in the modes' order."""
+    here = os.path.dirname(personality.yaml_path)
+
+    return [f"{table}: the table of mode {mode}, missing beside {personality.yaml_path}"
+            for mode, table in sorted(_mode_tables(personality.doc).items())
+            if not os.path.exists(os.path.join(here, table))]
+
+
+def _blob_findings(blob_dir: str, name: str) -> List[str]:
+    """The findings of the blob `name` a mode references in `blob_dir`: missing, not read, or off its schema."""
+    from nxs import schemas
+
+    blob_path = os.path.join(blob_dir, f"{name}.blob.yaml")
+    if not os.path.exists(blob_path):
+        return [f"blobs/{name}.blob.yaml: referenced by a mode, missing"]
+    try:
+        with open(blob_path, encoding="utf-8") as fh:
+            blob = load_yaml(fh)
+    except (yaml.YAMLError, OSError) as e:
+        return [f"blobs/{name}.blob.yaml: {e}"]
+
+    return schemas.findings(blob, schemas.BLOB, where=f"blobs/{name}.blob.yaml")
 
 
 def _behaviour_findings(personality: Personality) -> List[str]:
@@ -349,7 +379,8 @@ def _mode_tables(doc: dict) -> Dict[str, str]:
 
 def _bench(personality: Personality) -> str:
     """The bring-up of a cam personality: a camera node of its type, the
-    compose and the port's verified rate."""
+    compose, which says the rate its count verified, and the port's
+    describe."""
     meta = personality.doc.get("meta") or {}
     return (f"a camera node of type {meta.get('compatible') or personality.name}, then nxs compose "
             f"and nxs describe <port>")
@@ -388,8 +419,11 @@ def describe(personality: Personality) -> str:
 @_refusing
 def install(path: str) -> int:
     """`nxs install <directory>`: check the personality at `path` and copy it
-    into the store, with the law family that sits beside a cam personality.
+    into the store, with the law family that sits beside a cam personality;
+    `nxs install <file>.nxs` lands the image at `path` (`install_image`).
     0 when installed, 1 with the findings or the refusal said."""
+    if path.endswith(IMAGE_SUFFIX) and os.path.isfile(path):
+        return install_image(path)
     personality = locate(path)
     try:
         return _install(personality)
@@ -397,22 +431,138 @@ def install(path: str) -> int:
         discard(personality)
 
 
+#: The models of an image `nxs install` lands alone: a Click's program and a camera head's.
+INSTALLED_MODELS = (ExecutionModel.LOOP, ExecutionModel.ENTRIES)
+#: A type a store directory takes: the compatible an image's IDENTITY names.
+_TYPE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_,.+-]*$")
+
+
+def install_image(path: str) -> int:
+    """`nxs install <file>.nxs`: the image at `path`, judged by its head's model (`INSTALLED_MODELS`), landed
+    in a directory of its own, `<store>/<type>/<type>.nxs`, its type the compatible its IDENTITY record names.
+    It replaces the image the store held there. 0 when installed; PersonalityError names an image that does
+    not read, one of another model, one whose name the store answers for another type (`_refuse_namesake`), a
+    camera head's clash (`_head_clash`) and the type's source in the store (`_refuse_held`)."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    model, compatible = _judged(path, data)
+    store = discovery.PERSONALITY_DIR
+    _refuse_namesake(store, compatible, model == ExecutionModel.ENTRIES)
+    escalate = _escalates(store)
+    source = _head_clash(store, data, compatible) if model == ExecutionModel.ENTRIES else None
+    own, *flat = discovery.forms(store, compatible)
+    _refuse_held([own, *([source] if source is not None else [])], f"{compatible}{IMAGE_SUFFIX}", flat)
+    dest = _place(store, compatible, escalate,
+                  lambda stage: shutil.copyfile(path, os.path.join(stage, f"{compatible}{IMAGE_SUFFIX}")))
+    print(f"installed {compatible} ({MODEL_NAMES[model]}) into {dest}; next: nxs compose")
+    return 0
+
+
+def _judged(path: str, data: bytes):
+    """`(model, type)` of the image `data` read from `path`: its head's model and the compatible its
+    IDENTITY record names. PersonalityError for bytes that are no image of this tool's format, an image of a
+    model `nxs install` does not land, one whose program or records do not read, and a compatible no store
+    directory takes."""
+    from nxs.image_program import load
+    from nxs.records.identity import own_identity
+
+    try:
+        major, minor, model, _flags = peek_format(data)
+    except ValueError as e:
+        raise PersonalityError(f"{path}: {e}") from None
+    refusal = format_refusal(major, minor)
+    if refusal is not None:
+        raise PersonalityError(f"{path}: {refusal}")
+    if model not in INSTALLED_MODELS:
+        raise PersonalityError(f"{path}: a {MODEL_NAMES.get(model, f'model {model}')} image, and nxs install takes "
+                               f"the image of a Click (loop) or a camera head (entries)")
+    try:
+        compatible = own_identity(load(data).trailer).compatible
+    except ValueError as e:
+        raise PersonalityError(f"{path}: {e}") from None
+    if not _TYPE_NAME.fullmatch(compatible):
+        raise PersonalityError(f"{path}: its IDENTITY names the compatible {compatible!r}, which no store "
+                               f"directory takes ({_TYPE_NAME.pattern})")
+    return model, compatible
+
+
+def _refuse_namesake(store: str, block_type: str, head: bool) -> None:
+    """PersonalityError where an entry of the store answers the name of the block of type `block_type` for
+    another type: one name reaches one block, so the line names both types. A camera head's image answers its
+    personality's name (`discovery.installed_head`) against a Click and a head alike. Against a camera head
+    (`head`), the Click of that name answers it too, as its image or its source (`_click_held`)."""
+    from nxs.records.identity import IdentityHead
+
+    name = IdentityHead(compatible=block_type).name
+    image = discovery.installed_head(name, store)
+    held = [*([image.parent] if image is not None else []),
+            *([Path(store, name)] if head and _click_held(store, name) else [])]
+    if (other := next((entry for entry in held if entry.name != block_type), None)) is not None:
+        from nxs.discovery import source
+        raise PersonalityError(f"{other} answers the name {name} for {other.name}, and {block_type} answers it "
+                               f"too: move it aside with {source.aside(other)}")
+
+
+def _click_held(store: str, name: str) -> bool:
+    """Whether the store holds the Click `name` in its directory `<store>/<name>/`, as its image alone
+    (`discovery.installed_click`) or as its source package."""
+    return discovery.installed_click(name, store) is not None or discovery._click_name(store, name, False) == name
+
+
+def _head_clash(store: str, data: bytes, compatible: str) -> Optional[str]:
+    """The store's source directory of the type of a camera head's image `data`: the one of its personality's
+    name that describes its sensor, None for none, and for an image whose trailer states no camera's facts,
+    which no camera node finds (`source.sealed_facts`). PersonalityError for the clash a source install of
+    that personality is refused for (`_refuse_clash`)."""
+    from nxs.camera import trailer as cam_trailer
+    from nxs.image import trailer_bytes
+    from nxs.image_program import load
+    from nxs.personality import records
+
+    try:
+        name = cam_trailer.facts_from_trailer(trailer_bytes(load(data).trailer)).name
+    except (ValueError, records.RecordError):
+        return None
+    _refuse_clash(store, name, compatible, made=compatible)
+    held = Path(store, name)
+
+    return str(held) if any(d.resolve() == held.resolve() for d in _sources_of(compatible)) else None
+
+
 def holder(name: str, compatible: Optional[str]) -> Optional[Path]:
     """The store directory on the search path (`discovery.cam_roots`) that describes `compatible` for a
     personality other than `name`: on a host a compatible names one personality, so a second would never
     run. None where none does, or the search path does not read."""
+    return next((d for d in _sources_of(compatible) if d.name != name), None)
+
+
+def _sources_of(compatible: Optional[str]) -> List[Path]:
+    """The store directories on the search path (`discovery.cam_roots`) that describe `compatible`; none
+    where the search path does not read."""
     from nxs.discovery import source
 
     found = _searched() if compatible else None
-    return next((d for d in found or () if d.name != name and source.in_store(d)
-                 and source._sensor(d) == compatible), None)
+    return [d for d in found or () if source.in_store(d) and source._sensor(d) == compatible]
 
 
-def hiding(store: str, name: str, compatible: Optional[str]) -> Optional[str]:
+def hiding(store: str, name: str, compatible: Optional[str], made: Optional[str] = None) -> Optional[str]:
     """The fact a store directory `name` describing `compatible` would state, the refusal of an install
-    that makes it: the shipped personality of that name it hides, the first directory of the name outside
-    the store, else the sealed image of the name, where it describes another compatible. None where it
-    hides nothing, or the search path does not read."""
+    that makes it, or makes the directory `made` of a personality of that name: the shipped personality of
+    that name it hides, the first directory of the name outside the store, else the sealed image of the
+    name (`_hidden_by`), where it describes another compatible. None where it hides nothing, or the search
+    path does not read."""
+    hidden = _hidden_by(name, compatible)
+    if hidden is None or hidden.compatible == compatible:
+        return None
+
+    return (f"{Path(store) / (made or name)} describes {compatible} and hides the shipped {hidden.name} "
+            f"for {hidden.compatible} by name")
+
+
+def _hidden_by(name: str, compatible: Optional[str]):
+    """The facts of the shipped personality `name`, the one a store personality of that name would hide
+    (`hiding`): the first directory of the name outside the store, else the sealed image of the name. None
+    for none, for facts that do not read, and where `compatible` is none or the search path does not read."""
     from nxs.discovery import source
 
     found = _searched() if compatible else None
@@ -423,10 +573,8 @@ def hiding(store: str, name: str, compatible: Optional[str]) -> Optional[str]:
         hidden = source.cam_facts(shipped) if shipped is not None else _sealed_named(name)
     except Exception:        # noqa: BLE001 (another release's store, facts that do not parse)
         return None
-    if hidden is None or hidden.compatible == compatible:
-        return None
-    return (f"{Path(store) / name} describes {compatible} and hides the shipped {hidden.name} "
-            f"for {hidden.compatible} by name")
+
+    return hidden
 
 
 def _searched() -> Optional[List[Path]]:
@@ -437,7 +585,7 @@ def _searched() -> Optional[List[Path]]:
 
     def role(path: Path) -> Optional[str]:
         try:
-            doc = yaml.safe_load(path.read_text())
+            doc = load_yaml(path.read_text())
         except (OSError, yaml.YAMLError):
             return None
         meta = doc.get("meta") if isinstance(doc, dict) else None
@@ -468,12 +616,18 @@ def _install(personality: Personality) -> int:
             print(f"  {problem}")
         return 1
     store = discovery.PERSONALITY_DIR
+    compatible = (personality.doc.get("meta") or {}).get("compatible")
+    if compatible is None:
+        # A Click states no compatible: its type is its name, which a head's image may answer too.
+        _refuse_namesake(store, personality.name, head=False)
     escalate = _escalates(store)
-    _refuse_clash(store, personality)
+    _refuse_clash(store, personality.name, compatible)
     nxt = (f"nxs <nxs-pod> run upload {personality.name}" if personality.kind == CLICK
            else _bench(personality))
     # The law family a cam personality names rides along from beside it.
     family = _family_beside(personality)
+    _refuse_held([os.path.join(store, name) for name in dict.fromkeys(
+        (personality.name, str(compatible or personality.name), *([family.name] if family is not None else [])))])
     if family is not None:
         _place(store, family.name, escalate, lambda stage: shutil.copytree(
             family, stage, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")))
@@ -493,18 +647,50 @@ def _escalates(store: str) -> bool:
     return escalate
 
 
-def _refuse_clash(store: str, personality: Personality) -> None:
-    """PersonalityError where another store directory describes the personality's compatible, or the
-    install would hide a shipped personality of its name (`hiding`)."""
-    compatible = (personality.doc.get("meta") or {}).get("compatible")
-    held = holder(personality.name, compatible)
+def _refuse_clash(store: str, name: str, compatible: Optional[str], made: Optional[str] = None) -> None:
+    """PersonalityError where another store directory describes `compatible`, the sensor of the personality
+    `name` (`holder`), or the install would hide a shipped personality of that name (`hiding`), the
+    directory it makes `made` where that is not `name`. A source and a camera head's image are judged alike."""
+    from nxs.discovery import source
+    held = holder(name, compatible)
     if held is not None:
-        raise PersonalityError(f"{held} describes {compatible}, and {personality.name} describes it too: "
-                               f"remove {held}, or give {personality.name} a compatible of its own "
-                               f"(meta.compatible in {personality.name}.yaml)")
-    hides = hiding(store, personality.name, compatible)
+        # The holder of a camera head's image alone holds no facts file to give a compatible of its own.
+        own = f", or give {name} a compatible of its own (meta.compatible in {name}.yaml)" if made is None else ""
+        raise PersonalityError(f"{held} describes {compatible}, and {name} describes it too: move it "
+                               f"aside with {source.aside(held)}{own}")
+    hides = hiding(store, name, compatible, made)
     if hides is not None:
         raise PersonalityError(f"{hides}: rename it before you install it")
+
+
+def _held(folder: Path, image: str) -> List[Path]:
+    """The personality files under the store's `folder`, at any depth, that an install would delete or hide, the
+    nearest first: each source, packed or not, and image but `image`, the one an image's install lands. A source's
+    install, with no `image`, replaces a source's own folder whole. PermissionError for a folder this user may not
+    list, which would read as an empty one."""
+    def unread(refused: OSError) -> None:
+        if isinstance(refused, PermissionError):
+            raise refused
+
+    files = [Path(at, name) for at, _folders, names in os.walk(folder, onerror=unread) for name in names
+             if name.endswith((*SOURCE_SUFFIXES, *PACKED_SUFFIXES, IMAGE_SUFFIX))]
+    if not image and any(path.parent == folder and path.suffix in SOURCE_SUFFIXES for path in files):
+        return []
+
+    return sorted((path for path in files if path != folder / image), key=lambda path: (len(path.parts), path))
+
+
+def _refuse_held(folders: Sequence[str], image: str = "", flat: Sequence[str] = ()) -> None:
+    """PersonalityError for the first of the store's `folders`, then the `flat` source pair, that holds a form the
+    install does not land (`_held`). It may be the only copy: the line names it and the command that moves it."""
+    from nxs.discovery import source
+    pair = [path for path in flat if os.path.lexists(path)]
+    for moved, held in [*(([folder], _held(Path(folder), image)) for folder in folders), (pair, list(map(Path, pair)))]:
+        if held:
+            named = next((path for path in held if path.stem == Path(moved[0]).name), held[0])
+            form = IMAGE_SUFFIX if named.suffix == IMAGE_SUFFIX else "source"
+            raise PersonalityError(f"{moved[0]} holds the {form} of {named.stem.removesuffix('.tar')}: move it "
+                                   f"aside with {' && '.join(source.aside(entry) for entry in moved)}")
 
 
 def _place(store: str, name: str, escalate: bool, fill) -> str:
@@ -577,28 +763,38 @@ def _place_as_root(stage: str, store: str, dest: str) -> None:
 def _copy_files(personality: Personality, dest: str) -> None:
     os.makedirs(dest, exist_ok=True)
     if personality.root:
-        for entry in os.listdir(personality.root):
-            if entry in ("__pycache__", "nxs-hub.yaml") or entry.endswith(".pyc"):
-                continue
-            src = os.path.join(personality.root, entry)
-            target = os.path.join(dest, entry)
-            if os.path.isdir(src):
-                shutil.copytree(src, target, dirs_exist_ok=True,
-                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            else:
-                shutil.copy2(src, target)
+        _copy_directory(personality.root, dest)
     else:
-        shutil.copy2(personality.yaml_path, dest)
-        shutil.copy2(personality.py_path, dest)
-        if personality.kind == CAM:
-            # The pair's tables and blobs beside it: `<name>_*.yaml` by the
-            # naming convention, and the blobs directory when there is one.
-            here = os.path.dirname(personality.yaml_path)
-            for entry in sorted(os.listdir(here)):
-                src = os.path.join(here, entry)
-                if (entry.startswith(f"{personality.name}_") and os.path.isfile(src)
-                        and entry.endswith((".yaml", ".yml", ".csv"))):
-                    shutil.copy2(src, dest)
-                elif entry == "blobs" and os.path.isdir(src):
-                    shutil.copytree(src, os.path.join(dest, entry), dirs_exist_ok=True,
-                                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        _copy_pair(personality, dest)
+
+
+def _copy_directory(root: str, dest: str) -> None:
+    """Copy a source directory's entries into `dest`, each file at the time of the copy."""
+    for entry in os.listdir(root):
+        if entry in ("__pycache__", "nxs-hub.yaml") or entry.endswith(".pyc"):
+            continue
+        src = os.path.join(root, entry)
+        target = os.path.join(dest, entry)
+        if os.path.isdir(src):
+            shutil.copytree(src, target, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
+            shutil.copyfile(src, target)
+
+
+def _copy_pair(personality: Personality, dest: str) -> None:
+    """Copy a flat source pair into `dest`, with a camera's tables and blobs beside it."""
+    shutil.copy2(personality.yaml_path, dest)
+    shutil.copy2(personality.py_path, dest)
+    if personality.kind == CAM:
+        # The pair's tables and blobs beside it: `<name>_*.yaml` by the
+        # naming convention, and the blobs directory when there is one.
+        here = os.path.dirname(personality.yaml_path)
+        for entry in sorted(os.listdir(here)):
+            src = os.path.join(here, entry)
+            if (entry.startswith(f"{personality.name}_") and os.path.isfile(src)
+                    and entry.endswith((".yaml", ".yml", ".csv"))):
+                shutil.copy2(src, dest)
+            elif entry == "blobs" and os.path.isdir(src):
+                shutil.copytree(src, os.path.join(dest, entry), dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))

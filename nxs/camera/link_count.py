@@ -41,7 +41,7 @@ WAIT_NS = 2_000_000_000
 FIRST_WAITS = 3
 #: The exit of a link the count could not open or read.
 REFUSED = 2
-#: The format a capture file that names none opens in, the plain owner's (`link_owner.FORMAT`).
+#: The format a capture file that names none opens in.
 FORMAT = "rgb8"
 #: The word a parent whose thread holds the link's bus passes after the counts.
 HELD = "held"

@@ -179,7 +179,10 @@ void CameraTopics::diagnose(const Health &period) {
     diagnostic_msgs::msg::KeyValue recoveries;
     recoveries.key = "recoveries";
     recoveries.value = std::to_string(health.recoveries);
-    status.values = {delivered, recoveries};
+    diagnostic_msgs::msg::KeyValue lost;
+    lost.key = "lost";
+    lost.value = std::to_string(health.lost);
+    status.values = {delivered, recoveries, lost};
     if (!health.controls.empty()) {
         diagnostic_msgs::msg::KeyValue controls;
         controls.key = "controls";

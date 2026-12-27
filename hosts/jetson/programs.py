@@ -7,31 +7,41 @@ and the installed one is not the port's table's (`tuning`): a build session open
 so it runs before each link's configure and timing settle the head. `up` runs after the links: once
 nvargus-daemon serves, the port's graph image and each stream's link's capture record at the id the running
 service numbers it (`numbering`, `number`), with the service's run, and the delivery check holds each
-stream's link to the rate the root settled for it. `recover` restarts the capture service on a consumer's
+stream's link the bring-up reached to the rate the root settled for it (`roles.reached_rates`). A run of `up`
+for one link keeps that link as reached (`roles.reach`). `recover` restarts the capture service on a consumer's
 error, and does nothing where a run newer than the one `up` read already serves: one service serves both
-ports' roots. Each is bound to the package, the port and `say` (`roles.programs`). `report` names the port's
-capture numbering and tuning for the host block's report."""
+ports' roots. Each is bound to the package, the port and `say` (`roles.programs`). `setup`'s build and `up`
+wait for a settled run of the service before they touch it, as the boot starts it beside nxsd. `ready`
+answers whether one serves, as a status pass asks a port the host's own step refused, and answers no once
+to a port refused for no run. `report` names the port's capture numbering and tuning for the host block's
+report."""
 
 from __future__ import annotations
 
 import errno
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, Collection, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 from nxs.camera import delivery
 from nxs.finding import Finding
 from nxs.host import record, roles
 from nxs.host.capture_node import VIDEO4LINUX
+from nxs.install.refusal import InstallError
 
-from . import argus, tree, tuning
+from . import argus, jetson_frames, tree, tuning
 
 if TYPE_CHECKING:
     from nxs.host.package import HostPackage
     from nxs.host.solved import HostSolved
     from nxs.owner import Run
 
+#: Argus's locked request holds the exposure window and the gain the link's capture record states, 0 dB where
+#: it states none, so a hold of the loop writes the values in effect into the record (`HostBlock.holds_record`).
+LOCK_HOLDS_RECORD = True
 #: The service's run each port's `up` last read, by port, in the process that runs the roots.
 SERVED: Dict[str, str] = {}
+#: The ports refused for a service that serves no run, each until its next readiness answer.
+UNSERVED: Set[str] = set()
 #: The sentences of a numbering nobody can name.
 NO_COUNT = "the capture daemon names no count of its cameras, so it numbers no camera the tool can name"
 NO_JOURNAL = ("the capture service's journal did not read, so the configurations it refused are unknown and "
@@ -47,17 +57,45 @@ def setup(run: Run, package: HostPackage, solved: HostSolved, say) -> int:
 
 
 def up(run: Run, package: HostPackage, solved: HostSolved, say) -> int:
-    """Lay the port's graph image, write each stream's link's capture record and hold the link to its rate once
-    nvargus-daemon serves: 0 or a refusal."""
-    served = argus.invocation(package)
+    """Lay the port's graph image, write each stream's link's capture record and hold each link the bring-up
+    reached to its rate once nvargus-daemon serves a settled run (`argus.awaited`): 0 or a refusal. A run for one
+    link keeps it as reached: 0."""
+    if roles.reach(run, solved):
+        return 0
+    rates = roles.reached_rates(solved)
+    served = argus.awaited(package)
     if served is None:
-        say(Finding(solved.port, "nvargus-daemon serves no run", [" ".join(argus.RESET)]))
-        return -errno.EIO
+        return _unserved(solved, say)
     SERVED[solved.port] = served
+    UNSERVED.discard(solved.port)
     record.lay(solved)
     rc = _recorded(package, solved, argus.Reading(served), say)
 
-    return rc if rc != 0 else delivery.deliver(solved.port, solved.rates(), say)
+    return rc if rc != 0 else delivery.deliver(solved.port, rates, say)
+
+
+def ready(package: HostPackage, solved: HostSolved) -> int:
+    """Whether the capture service serves a settled run (`argus.serving`), as a status pass asks the readiness
+    of a port refused at the host's own step: 0, or `-EAGAIN` where it serves none yet. The first answer to a
+    port refused for no run is `-EAGAIN` whatever serves by then, so a run that settles before the first pass
+    still reads as a no and then a yes."""
+    if solved.port in UNSERVED:
+        UNSERVED.discard(solved.port)
+        return -errno.EAGAIN
+
+    return 0 if argus.serving(package) is not None else -errno.EAGAIN
+
+
+def install(run: Run, package: HostPackage, say, source: Optional[str] = None) -> int:
+    """`nxs install`'s program: lay the frame library of the release the machine runs (`jetson_frames.place`),
+    then install the system package and the system files (`roles.install`). A release with no frame library
+    is refused once the shared install answered, so the kernel package's refusal of a release comes first."""
+    refused = jetson_frames.place(package)
+    rc = roles.install(run, package, say, source)
+    if refused is not None:
+        raise InstallError(refused.fact, *refused.alternatives)
+
+    return rc
 
 
 def numbering(package: HostPackage, reading) -> Tuple[Optional[List[str]], Optional[str]]:
@@ -116,11 +154,24 @@ def recover(run: Run, package: HostPackage, solved: HostSolved, say) -> int:
 
 def _tuned(package: HostPackage, solved: HostSolved, say) -> int:
     """The port's tuning built where the release reads one and the installed one is not current, in `setup`
-    before the links, since each session opens a mode on the camera node: 0 or the build's refusal."""
-    if not tuning.required(package) or tuning.current(package, solved):
+    before the links, since each session opens a mode on the camera node: 0 or the build's refusal. A port that
+    carries no stream has no such node and builds none. The build stops and starts the capture service, so it
+    waits for a run that serves first (`argus.awaited`)."""
+    if not solved.streams or not tuning.required(package) or tuning.current(package, solved):
         return 0
+    if argus.awaited(package) is None:
+        return _unserved(solved, say)
 
     return tuning.build(package, solved, say, sensor_id=_sensor_id(package, solved))
+
+
+def _unserved(solved: HostSolved, say) -> int:
+    """Refuse the port for a capture service that serves no run, with its reset, and hold the port's next
+    readiness answer at no (`ready`): `-EIO`."""
+    say(Finding(solved.port, "nvargus-daemon serves no run", [" ".join(argus.RESET)]))
+    UNSERVED.add(solved.port)
+
+    return -errno.EIO
 
 
 def _sensor_id(package: HostPackage, solved: HostSolved) -> int:

@@ -10,6 +10,7 @@ them. It names the paths it laid, which the next boot takes away."""
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -17,7 +18,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from conformance.tests import booted as view
 from conformance.tests.booted import DT_BASE, DT_PREFIX, Node
 from conformance.tests.machine import script
-from hosts.jetson import boot, tree
+from hosts.jetson import boot, tree, tuning
 
 #: The capture service's run, as systemd keeps it on a Jetson, and the invocation it names.
 INVOCATION = Path("run") / "systemd" / "units" / "invocation:nvargus-daemon.service"
@@ -38,18 +39,41 @@ _MODULE_LABEL = re.compile(r"&sensor_module(\d+)")
 _MODULE_NODE = re.compile(r"module(\d+)")
 
 
+def stands_in() -> tuple:
+    """The tool's functions `stand_in` replaces, each a module and a name: the fetch of a vendor's override and the
+    run of the capture daemon that writes a tuning."""
+    return (tuning, "fetch"), (tuning, "_stopped")
+
+
+def stand_in(root: Path) -> None:
+    """The two in this process: a run fetches nothing, and has no daemon to write a mode's set. The rest of a port's
+    tuning is the tool's: which table it is built for, where it lies and when it is current."""
+    tuning.fetch = lambda url, sha256, say: root / f"{sha256}.isp"
+    tuning._stopped = lambda *args: b"nito"
+
+
 def lay(root: Path, package, tools: Path) -> None:
     """The board's release file at the package's first release, the capture stack's answer to a capture of no
-    camera in `tools`, and the capture service's run."""
+    camera in `tools`, the capture service's run, laid long enough ago that it serves settled, with a journal that
+    names no refused file, and the settings directory, which the install makes and a port's tuning goes into."""
     release = sorted(package.system_package().releases)[0]
     major, revision = release.split(".", 1)
     laid = package.on_machine(package.spec.release["file"])
     laid.parent.mkdir(parents=True, exist_ok=True)
     laid.write_text(f"# R{major} (release), REVISION: {revision}, GCID: 0, BOARD: generic, EABI: aarch64, DATE: 0\n")
     script(tools / "gst-launch-1.0", f"#!/bin/sh\necho '{NO_CAMERA}' >&2\nexit 1\n")
+    script(tools / "journalctl", "#!/bin/sh\nexit 0\n")
+    package.on_machine(tuning.SETTINGS).mkdir(parents=True, exist_ok=True)
     link = root / INVOCATION
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(INVOCATION_ID)
+    os.utime(link, (0, 0), follow_symlinks=False)
+
+
+def pinned_ns(keys: Dict[str, str]) -> Optional[int]:
+    """The frame duration a session on the record of `keys` pins, its `frame_ns` (`pinned_frame` in
+    `CaptureRequest.cpp`), which the capture stack writes into the head."""
+    return int(keys["frame_ns"]) if "frame_ns" in keys else None
 
 
 def lay_boot(root: Path, package, tools: Path) -> None:
@@ -91,7 +115,9 @@ def booted(root: Path, package, solved, sources: Dict[str, bytes]) -> List[Path]
     if of_node is not None:
         laid += _laid_bus(root, package, solved, on_bus, of_node)
     view.subdevices(root, registered)
-    _count(root / "bin", len(view.entries(root, "v4l-subdev")))
+    named = {(entry / "name").read_text().strip() for entry in view.entries(root, "v4l-subdev")}
+    _count(root / "bin", package.on_machine(tuning.SETTINGS),
+           [badge for _path, devname, badge in tree.platform_modules(str(laid_modules)) if devname in named])
     return laid
 
 
@@ -155,11 +181,13 @@ def _merge(modules: Dict[int, Node], number: int, body: Node) -> None:
     held.children += [child for child in body.children if held.child(child.name) is None]
 
 
-def _count(tools: Path, cameras: int) -> None:
-    """The capture service's count of its cameras, as the Argus source's refusal of an index past its last
-    names it."""
-    script(tools / "gst-launch-1.0", f"#!/bin/sh\necho 'Invalid camera device specified 255 specified, "
-                                     f"{cameras - 1} max index' >&2\nexit 1\n")
+def _count(tools: Path, settings: Path, badges: List[str]) -> None:
+    """The capture service's count of its cameras, as the Argus source's refusal of an index past its last names it:
+    one for each registered module, by its badge, whose tuning lies in `settings` when it is asked. The service adds
+    no source for a module without one."""
+    tuned = "".join(f"ls '{settings}/{badge}.'* > /dev/null 2>&1 && last=$((last + 1))\n" for badge in badges)
+    script(tools / "gst-launch-1.0", f"#!/bin/sh\nlast=-1\n{tuned}echo \"Invalid camera device specified 255 "
+                                     f"specified, $last max index\" >&2\nexit 1\n")
 
 
 def _file(path: Path, data: bytes) -> None:

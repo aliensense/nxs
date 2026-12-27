@@ -5,6 +5,8 @@
 
 #include <chrono>
 
+#include "LinkClaim.h"
+
 namespace nxs_gst {
 
 namespace {
@@ -18,8 +20,9 @@ struct Carried {
 } // namespace
 
 SessionShare::SessionShare(nxs_frames *const session, const char *const port, const char *const link,
-                           const char *const at)
-    : _session(session) {
+                           const char *const at, const bool claimed)
+    : _session(session)
+      , _claimed(claimed) {
     g_strlcpy(_port, port, sizeof(_port));
     g_strlcpy(_link, link, sizeof(_link));
     g_strlcpy(_at, at, sizeof(_at));
@@ -29,6 +32,10 @@ SessionShare::~SessionShare() {
     nxs_frames_close(_session);
     // The record names the session until it closed, unless a later session wrote its own since.
     nxs::cam::remove_session_record(_port, _link, _at);
+    // The claim names the session's holder until it closed.
+    if (const int rc = _claimed ? release_link_claim(_port, _link) : 0; rc != 0) {
+        GST_WARNING("%s/%s: the link's claim did not release (%s)", _port, _link, g_strerror(-rc));
+    }
 }
 
 void SessionShare::give_back(const gpointer token) {
@@ -76,6 +83,13 @@ void SessionShare::wait_back(const uint64_t ns) {
     if (!_back.wait_for(lock, std::chrono::nanoseconds(ns), [this] { return !_returned.empty(); })) {
         GST_LOG("no frame came back within %" G_GUINT64_FORMAT " ns", ns);
     }
+}
+
+bool SessionShare::carries() {
+    const std::lock_guard<std::mutex> lock(_lock);
+
+    // The element's own hold is the one left once every carried frame came back.
+    return _holds > 1;
 }
 
 bool SessionShare::take_back(const nxs_frame &frame) {

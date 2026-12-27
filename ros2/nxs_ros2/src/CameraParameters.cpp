@@ -300,24 +300,14 @@ int SystemTool::run(const std::vector<std::string> &argv, const int64_t bound_ns
 }
 
 int SystemTool::open_log(std::string &path) const {
-    const char *const xdg = getenv("XDG_STATE_HOME");
-    const char *const home = getenv("HOME");
-    int last = -ENOENT;
-    for (const std::string &dir: capture_dirs(xdg != nullptr ? xdg : "", home != nullptr ? home : "")) {
-        const std::string sets = dir.substr(0, dir.rfind('/')) + "/sets";
-        if (mkdir(sets.c_str(), 0755) != 0 && errno != EEXIST) {
-            last = -errno;
-            continue;
-        }
-        path = sets + "/" + _log_name;
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd >= 0) {
-            return fd;
-        }
-        last = -errno;
+    const std::string sets = store_folder("sets");
+    if (mkdir(sets.c_str(), 0755) != 0 && errno != EEXIST) {
+        return -errno;
     }
+    path = sets + "/" + _log_name;
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
-    return last;
+    return fd >= 0 ? fd : -errno;
 }
 
 int SystemTool::run_detached(const std::vector<std::string> &argv, const int64_t bound_ns,
@@ -572,12 +562,8 @@ void CameraParameters::watch_record() {
             + "); a record change declares nothing again");
         return;
     }
-    const char *const xdg = getenv("XDG_STATE_HOME");
-    const char *const home = getenv("HOME");
-    for (const std::string &dir: capture_dirs(xdg != nullptr ? xdg : "", home != nullptr ? home : "")) {
-        // The tool writes a record whole, in place or by a rename into the directory.
-        (void) inotify_add_watch(_inotify, dir.c_str(), IN_CLOSE_WRITE | IN_MOVED_TO);
-    }
+    // The tool writes a record whole, in place or by a rename into the directory.
+    (void) inotify_add_watch(_inotify, store_folder("capture").c_str(), IN_CLOSE_WRITE | IN_MOVED_TO);
 }
 
 bool CameraParameters::record_written() {

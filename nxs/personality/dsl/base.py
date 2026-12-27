@@ -213,7 +213,9 @@ class ClickPersonality(_CompilePhase):
         declares nothing."""
 
     def _validate_class(self) -> None:
-        """Kind-specific class checks before tracing; a personality has none."""
+        """Class checks before tracing: a personality the pod binds at an I²C address declares one
+        (`_refuse_no_i2c_addrs`)."""
+        self._refuse_no_i2c_addrs()
 
     def _validate_model(self) -> None:
         """Refuse a model asset named other than by a name and a SHA-256, and

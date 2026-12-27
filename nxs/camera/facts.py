@@ -11,8 +11,7 @@ import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
-import yaml
+from nxs.store import load_yaml
 
 from nxs.records.fields import FREERUN, ContractError, to_int
 
@@ -305,7 +304,7 @@ class Facts:
         # personality never compiles from a view.
         self._plain: Optional["Facts"] = None
         path = root / f"{root.name}.yaml"
-        data = yaml.safe_load(path.read_text())
+        data = load_yaml(path.read_text())
         # The yaml carries transcription; a bench-measured key in it would
         # ship a measurement as the part.
         _refuse_experimental_keys(data, path)
@@ -546,7 +545,7 @@ class Facts:
                 f"({name!r}); its programs run on the NXS Pod")
         if name not in self._blob_cache:
             path = self._root / "blobs" / f"{name}.blob.yaml"
-            raw = yaml.safe_load(path.read_text())
+            raw = load_yaml(path.read_text())
             # The blob schema is the loader's contract too: an unknown step key
             # (a misspelt sleep_ms) would otherwise silently change a sequence.
             from nxs import schemas

@@ -17,11 +17,11 @@ from hosts.jetson.tests.qb_bench import (CSI_ROWS, KEPT, LOG_PORT, NODE_ID, PORT
                                          bench, machine, said, usb_video_rows)
 
 #: A declaration with an NXS Hub on each camera connector.
-BOTH = {"nxs": "1.3", "nodes": {"host": {"type": "jetson"}, "nxs-hub-cam0": {"type": "maxim,max96792a"},
+BOTH = {"nxs": "1.4", "nodes": {"host": {"type": "jetson"}, "nxs-hub-cam0": {"type": "maxim,max96792a"},
                                 "nxs-hub-cam1": {"type": "maxim,max96792a"}},
         "connections": {"nxs-hub-cam0.csi": ["host.cam0"], "nxs-hub-cam1.csi": ["host.cam1"]}}
 #: A declaration with an NXS Hub on cam1 alone.
-ON_CAM1 = {"nxs": "1.3", "nodes": {"host": {"type": "jetson"}, "nxs-hub-cam1": {"type": "maxim,max96792a"}},
+ON_CAM1 = {"nxs": "1.4", "nodes": {"host": {"type": "jetson"}, "nxs-hub-cam1": {"type": "maxim,max96792a"}},
            "connections": {"nxs-hub-cam1.csi": ["host.cam1"]}}
 
 

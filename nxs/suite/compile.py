@@ -17,8 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import yaml
 
 from nxs import blocks, roots
-from nxs.image_program import load
-from nxs.records.graph import read_records
+from nxs.records.graph import read_image
 from nxs.roots import Composed
 
 #: The index's file name in an export's directory.
@@ -124,7 +123,7 @@ def entry(name: str, image: bytes, files: List[Tuple[str, int]]) -> Dict[str, An
     """The index's entry of the root `name` whose graph image is `image` and whose plan files are
     `files` by name and CRC-32: its file, size and CRC-32, its files, and its schedules and blocks
     by name, each at the index `nxs_graph_run` and `nxs_graph_set` take."""
-    records = read_records({int(t): bytes(p) for t, p in load(image).trailer})
+    records = read_image(image, name)
     return {"file": f"{name}.nxs", "size": len(image), "crc32": zlib.crc32(image),
             "files": [{"name": file, "crc32": int(crc), "file": _file_name(file, crc)} for file, crc in files],
             "schedules": {s.name: i for i, s in enumerate(records.schedules)},

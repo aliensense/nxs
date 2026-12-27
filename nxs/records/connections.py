@@ -15,7 +15,7 @@ import struct
 from typing import Dict, List, Optional, Sequence
 
 from nxs._generated_constants import NxsDriverImage, NxsMap
-from nxs.records.fields import RecordError
+from nxs.records.fields import RecordError, _check_graph_count, _field_name
 
 GRAPH_CONNECTIONS = NxsDriverImage.TrailerRecord.GRAPH_CONNECTIONS
 ConnectionKind = NxsMap.ConnectionKind
@@ -51,9 +51,7 @@ def into(connections: Sequence[Connection], consumer: int, port: str) -> Optiona
 def encode_connections(connections: Sequence[Connection], what: str = "graph") -> bytes:
     """The GRAPH_CONNECTIONS payload, `GRAPH_CONNECTIONS_MAX` rows at most, each
     connection once and each value input fed once."""
-    if len(connections) > NxsMap.GRAPH_CONNECTIONS_MAX:
-        raise RecordError(f"{what}: {len(connections)} connections, a graph carries "
-                          f"{NxsMap.GRAPH_CONNECTIONS_MAX} at most")
+    _check_graph_count(len(connections), NxsMap.GRAPH_CONNECTIONS_MAX, "connections", what)
     if len(set(connections)) != len(connections):
         twice = next(r for r in connections if connections.count(r) > 1)
         raise RecordError(f"{what}: the connection {_text(twice)} comes twice")
@@ -76,10 +74,7 @@ def decode_connections(payload: bytes) -> List[Connection]:
     out = []
     for pos in range(0, len(payload), _ROW.size):
         producer, out_port, consumer, in_port, kind = _ROW.unpack_from(payload, pos)
-        try:
-            names = [p.rstrip(b"\0").decode("ascii") for p in (out_port, in_port)]
-        except UnicodeDecodeError:
-            raise RecordError("GRAPH_CONNECTIONS row carries a byte past ASCII") from None
+        names = [_field_name(p, "GRAPH_CONNECTIONS row") for p in (out_port, in_port)]
         out.append(Connection(producer, names[0], consumer, names[1], kind))
     return out
 
@@ -99,10 +94,16 @@ def _text(connection: Connection, blocks: Sequence[str] = ()) -> str:
             f"{name(connection.consumer)} {connection.consumer_port} ({kind})")
 
 
+def _check_kind(kind: int, where: str) -> None:
+    """Refuse a kind no `ConnectionKind` names, on write and in the graph records' reader (`nxs.records.graph`),
+    as the kernel's parse does."""
+    if kind not in ConnectionKind._NAMES:
+        raise RecordError(f"{where}: kind {kind} is no ConnectionKind")
+
+
 def _encode_row(connection: Connection, what: str) -> bytes:
     where = f"{what} connection {connection.producer_port} -> {connection.consumer_port}"
-    if connection.kind not in ConnectionKind._NAMES:
-        raise RecordError(f"{where}: kind {connection.kind} is no ConnectionKind")
+    _check_kind(connection.kind, where)
     names = []
     for block, port in ((connection.producer, connection.producer_port), (connection.consumer, connection.consumer_port)):
         if not 0 <= int(block) < NxsMap.CONTEXT_SLICES_MAX:

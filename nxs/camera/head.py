@@ -14,7 +14,6 @@ from nxs.blocks import Refused
 from nxs.camera import laws as camera_laws
 from nxs.camera.laws import CameraLaws
 from nxs.camera.personalities import Personality
-from nxs.camera.trailer import apply_gap
 from nxs.description import Description
 from nxs.finding import InfeasibleConfig
 from nxs.personality import records
@@ -39,9 +38,7 @@ class Head:
     not declare), the mode's value, its free-run and fast trigger values,
     each row its camera map serves as `(index, kind)` by `ParamId`, each
     row's name and unit by its index, the span of its gain row in mdB,
-    whether its family serves its own camera door (`native`), and what it
-    declares too little of for a camera map where its image carries none
-    (`trailer.apply_gap`)."""
+    and whether its family serves its own camera door (`native`)."""
 
     name: str
     crc: int
@@ -54,7 +51,6 @@ class Head:
     names: Mapping[int, Tuple[str, str]] = dataclasses.field(default_factory=dict)
     gains: Optional[Span] = None
     native: bool = False
-    gap: Optional[Tuple[str, str, str]] = None
 
     def index(self, param: str) -> Optional[int]:
         """The index of run parameter `param` in the image, None where it declares none."""
@@ -76,16 +72,15 @@ def head(personality: Personality, mode: str) -> Head:
     declared = [param.name for param in compiled.params]
     rows, labels, gains = _map_rows(info)
     triggers = dict(staged.triggers)
-    facts = _facts(personality.laws)
+    facts = bound_facts(personality.laws)
     return Head(name=name, crc=int(personality.crc), image=bytes(personality.image),
                 params=tuple(declared.index(p) if p in declared else None for p in RUN_PARAMS),
                 mode=int(staged.modes[mode]), trigger_free=int(triggers.get(FREERUN, 0)),
                 trigger_fast=triggers.get(FAST), rows=rows, names=labels, gains=gains,
-                native=facts is not None and camera_laws.serves_camera_door(camera_laws.family_for(facts)),
-                gap=apply_gap(facts, declared) if info is None and facts is not None else None)
+                native=facts is not None and camera_laws.serves_camera_door(camera_laws.family_for(facts)))
 
 
-def _facts(found: Optional[CameraLaws]):
+def bound_facts(found: Optional[CameraLaws]):
     """The facts a personality's laws bind, None for laws that bind none."""
     try:
         return found.facts() if found is not None else None

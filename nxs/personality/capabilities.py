@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 from nxs._generated_constants import Calibration as CalConstants
 from nxs._generated_constants import FieldSemantics
+from nxs._generated_constants import NxsDriverImage
 from nxs._generated_constants import NxsRegisters
 from nxs._generated_constants import Personality
 from nxs.personality.click_facts import IDENTITY_M
@@ -49,6 +50,11 @@ class SupportsIdentify(ABC):
     @abstractmethod
     def identify(self):
         """Light the status LED solid (10 s), overriding the ambient pattern."""
+
+# Socket sentinel meaning "the running sampling personality" rather than a
+# store socket, as `GetDriverInfo` takes it.
+RUNNING_SOCKET = 0xFF
+
 
 class SupportsSocketPeek(ABC):
     """Transports that can read what a store socket holds without loading
@@ -449,3 +455,12 @@ def _every_for_hz(t, hz: int) -> int:
               f"actual output={actual:.1f} Hz "
               f"(decimation can only deliver acq_rate / integer)")
     return every
+
+
+def stated_bus(transport) -> str:
+    """The bus the running click personality takes its part on, as a declaration states it, where it is not
+    the one the personality starts with; "" for that one and for a part on one bus."""
+    for param in (transport.read_capabilities() or []):
+        if param.get("name") == "bus" and param.get("current") != param.get("default"):
+            return "spi" if param["current"] == NxsDriverImage.BusKind.SPI else "i2c"
+    return ""

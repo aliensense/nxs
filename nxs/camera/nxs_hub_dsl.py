@@ -5,8 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
-
-import yaml
+from nxs.store import load_yaml
 
 from nxs._generated_constants import NxsMap
 from nxs.opcodes import Op
@@ -36,7 +35,7 @@ class _Manifest(NamedTuple):
 def pack_manifest(path: Path) -> _Manifest:
     """The product and the deserializers the NXS Hub pack's manifest at `path` names. CompileError where its
     `nxs` key names no release, or another release than this tool's: a pack is built for one release."""
-    raw = yaml.safe_load(path.read_text()) or {}
+    raw = load_yaml(path.read_text()) or {}
     stated = raw.get("nxs")
     if stated is None:
         raise CompileError(f"{path}: states no nxs release")

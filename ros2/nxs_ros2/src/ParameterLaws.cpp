@@ -19,7 +19,6 @@ namespace nxs_ros2 {
 namespace {
 
 constexpr int64_t NS_PER_S = 1000000000LL;
-constexpr const char *HOST_STATE = "/var/lib/aliensense/cam";
 /// The unit a link's rate row reads in: the port's laws judge its range, which the row's ends do not hold.
 constexpr const char *RATE_UNIT = "fps";
 
@@ -452,15 +451,10 @@ std::string record_name(const std::string &port, const std::string &link) {
     return port + "-" + link;
 }
 
-std::vector<std::string> capture_dirs(const std::string &xdg_state_home, const std::string &home) {
-    std::vector<std::string> dirs = {std::string(HOST_STATE) + "/capture"};
-    if (!xdg_state_home.empty()) {
-        dirs.push_back(xdg_state_home + "/nxs/capture");
-    } else if (!home.empty()) {
-        dirs.push_back(home + "/.local/state/nxs/capture");
-    }
+std::string store_folder(const std::string &name, const char *const system) {
+    char store[nxs::cam::PATH_LEN]{};
 
-    return dirs;
+    return nxs::cam::state_store_dir(store, sizeof(store), system) == 0 ? std::string(store) + "/" + name : "";
 }
 
 std::vector<std::string> tool_lines(const std::string_view output) {

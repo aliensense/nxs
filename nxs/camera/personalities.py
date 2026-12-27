@@ -13,7 +13,7 @@ import hashlib
 import math
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from nxs.camera.laws import SYNC_PACED, SYNC_ROW, CameraLaws
 from nxs.description import (Description, DescriptionError, ExecutionModel, PortDirection, PortType, TrailerRecord,
@@ -43,7 +43,7 @@ class Personality:
     parameters: Mapping[str, Any]
 
 
-#: Each personality's current build, by its directory: the digest of its files (`_key`) and
+#: Each personality's current build, by its directory: the digest of the files its rank reads (`_key`) and
 #: the build. A new digest replaces the entry, so a long-lived nxsd holds one value a personality.
 _HELD: Dict[Path, Tuple[str, Optional[Personality]]] = {}
 
@@ -74,21 +74,39 @@ def held(node_type: str) -> Optional[Personality]:
 
 
 def _key(facts) -> Optional[Tuple[Path, str]]:
-    """The key a personality is held under: its directory and the SHA-256 of every file in it
-    and of the store's image of its name, so an edit or an install builds it again. None for
-    facts no directory holds."""
+    """The key a personality is held under: its directory and the SHA-256 of every file the rank reads for its
+    type (`source.rank`).
+
+    @details Those are each file in its directory, the store's sealed image of
+             its name, and each entry the store an install writes holds for
+             its name or its sensor (`discovery.forms`): a source's directory,
+             a flat source pair, or the image `<type>/<type>.nxs`. An edit, or
+             an install of either form, therefore builds it again. None for
+             facts no directory holds.
+    """
     from nxs import discovery
 
     if facts.source is None:
         return None
     directory = Path(facts.source).parent
-    stored = Path(discovery.store_dir()) / f"{facts.name.lower()}{discovery.IMAGE_SUFFIX}"
+    entries = [directory, Path(discovery.store_dir()) / f"{facts.name.lower()}{discovery.IMAGE_SUFFIX}",
+               *(Path(entry) for key in (facts.name, facts.compatible)
+                 for entry in discovery.forms(discovery.PERSONALITY_DIR, key))]
     digest = hashlib.sha256()
-    for path in [*sorted(p for p in directory.rglob("*") if p.is_file()), *([stored] if stored.is_file() else [])]:
+    for path in (path for entry in entries for path in _files(entry)):
         digest.update(str(path).encode())
         digest.update(path.read_bytes())
 
     return directory, digest.hexdigest()
+
+
+def _files(entry: Path) -> List[Path]:
+    """`entry` where it is a file, each file under it in name order where it is a directory; none where
+    nothing stands there."""
+    if entry.is_dir():
+        return sorted(path for path in entry.rglob("*") if path.is_file())
+
+    return [entry] if entry.is_file() else []
 
 
 def _build(node_type: str, facts) -> Optional[Personality]:
@@ -139,17 +157,6 @@ def install_hint(node_type: str) -> str:
     return packages.install_alternative(sealed.name if sealed is not None else node_type)
 
 
-def converge_held(node: Any, view: Any, say: Callable[[str], None], dry: bool,
-                  seen: Optional[Dict[str, str]] = None) -> int:
-    """The device `node`, a declared node no root reaches, brought to the generation `view` shows of it
-    (`nxs.personality.converge_device`), judged by the cam personalities this host holds (`names`). Its
-    report is said through `say`, and `seen` holds the serial each earlier device of the run answered
-    with. 0, or a negative errno."""
-    from nxs import personality
-
-    return personality.converge_device(node, view, say, dry, names, seen)
-
-
 def names() -> List[str]:
     """Every cam personality this host holds, each once by the key that reaches it.
 
@@ -195,13 +202,17 @@ def _sealed_key(facts, first: Mapping[str, Path], compatibles: Mapping[str, Path
 
 def facts_of(node_type: str):
     """The facts of the cam personality `node_type` names, by its name or its sensor's compatible: its
-    directory's, else a sealed image's; None for a type no cam personality is. DescriptionError names a
-    directory whose facts do not read."""
+    directory's, else a sealed image's; None for a type no cam personality is. A camera head's image the
+    store holds alone (`_alone`) comes before a directory of the store's earlier location, an installed node
+    package or the tree, as a directory installed into the store does, and after a directory of a root
+    `$NXS_CAM_PERSONALITIES` names: the rank the program is resolved by (`source.rank`). DescriptionError
+    names a directory whose facts do not read."""
     from nxs.discovery import source
 
     directory = source.cam_directory(node_type)
-    if directory is None:
-        return _sealed(node_type)
+    alone = _alone(node_type) if directory is None or source.rank(directory) == source.LATER else None
+    if alone is not None or directory is None:
+        return alone or _sealed(node_type)
     try:
         return source.cam_facts(directory)
     except Exception as exc:        # noqa: BLE001 (facts that do not read: the claim of the type's directory)
@@ -214,6 +225,18 @@ def shipped(facts) -> bool:
     from nxs.discovery import source
 
     return facts.source is None or not source.in_store(facts.source.parent)
+
+def _alone(node_type: str):
+    """The facts of the camera head's image `nxs install <file>.nxs` landed in the store whose name or sensor
+    `node_type` is, by its sensor's compatible (`discovery.installed_image`), else by its personality's name
+    (`discovery.installed_head`). None for none."""
+    from nxs import discovery
+    from nxs.discovery import source
+
+    path = discovery.installed_image(node_type) or discovery.installed_head(node_type)
+
+    return source.image_facts(path) if path is not None else None
+
 
 def _sealed(node_type: str):
     """The facts of the sealed image whose name or sensor `node_type` is, None for none."""
@@ -265,19 +288,16 @@ def _unread(facts) -> Optional[Unread]:
 
 
 def _unread_image(image: bytes, facts) -> Optional[Unread]:
-    """The fact of the store's image `image` of the facts' name where it does not read as a camera's of
-    their sensor: one cut short, another kind's, one whose records do not read, or another sensor's.
-    None for one that reads."""
+    """The fact of the store's image `image` of the facts' name, which loads, where it does not read as a
+    camera's of their sensor: another kind's, one whose records do not read, or another sensor's. None for
+    one that reads."""
     from nxs.camera import trailer as cam_trailer
     from nxs.image import MODEL_NAMES
     from nxs.personality import records
     from nxs.image_program import load
 
     name = facts.name
-    try:
-        compiled = load(bytes(image))
-    except ValueError as exc:
-        return Unread(f"{name}: {exc}", install=False)
+    compiled = load(bytes(image))
     if int(compiled.model) != ExecutionModel.ENTRIES:
         return Unread(f"{name} is a {MODEL_NAMES[compiled.model]} image, not a cam personality", install=True)
     try:

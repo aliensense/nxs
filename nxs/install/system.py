@@ -4,15 +4,22 @@
 """A system package installed from a named release page.
 
 The package is a Debian package built per machine release and per release of nxs. Its file is the spec's
-`file` with `${release}` and `${arch}` (dpkg's architecture) filled, on the release page `<release>` of the
-spec's `owner/repository`. A bundle directory that holds the file serves it, and a fetched one stays in the
-kept downloads. Its version is `<release>+nxs<M.N.P>`, with an optional Debian revision `-<n>` that numbers
-the package's builds, and dpkg orders two builds of one release by it, none before 1.
+`file` with `${release}` and `${arch}` (dpkg's architecture) filled, on the release page
+`<release>+nxs<version>` of the spec's `owner/repository`, the tool's version verbatim. A bundle directory
+that holds the file serves it, and a fetched one stays in the kept downloads in a folder named after the
+page, so a copy kept from one page is never served for another. Its version is `<release>+nxs<M.N.P>`, with
+an optional Debian revision `-<n>` that numbers the package's builds, and dpkg orders two builds of one
+release by it, none before 1.
 
-Over a package installed at that release, the file at hand installs where it is newer and is refused where
-it is older. An equal one stays, unless it carries other files than are installed, by dpkg's MD5 record or,
-where it recorded none, by the files themselves. Where the running kernel holds a module the package leaves
-installed with another ELF build id, the install asks for the restart.
+With no bundle file and no kept copy, the page's file is fetched, also over a package installed at that
+release. A bundle's file is kept as a fetched one is where the bundle states the tool's version, so the copy
+is the page's own, and a file of any other bundle is kept nowhere. A copy kept from any other page gives way
+only to a kept copy of the tool's page, once its version passed. A page out of reach leaves an installed
+package of that release as it is. Over a package installed at that release, the file at hand installs where
+it is newer. An older one leaves the installed package where it is the page's own and is refused where a
+bundle hands it over. An equal one stays, unless it carries other files than are installed, by dpkg's MD5
+record or, where it recorded none, by the files themselves. Where the running kernel holds a module the
+package leaves installed with another ELF build id, the install asks for the restart.
 
 `install` writes nothing: the apt step is the act it answers, which the caller applies with the other acts
 of the install (`nxs.install.privileged`)."""
@@ -25,6 +32,7 @@ import hashlib
 import io
 import lzma
 import re
+import shlex
 import string
 import struct
 import subprocess
@@ -35,13 +43,18 @@ from typing import Any, Optional
 from nxs.install import downloads
 from nxs.install.privileged import Act
 from nxs.install.refusal import InstallError
+from nxs.install.release import states
 from nxs.store import file_bytes
 
 #: A package's file on its release page, and the page of its releases.
-RELEASE_URL = "https://github.com/{repository}/releases/download/{release}/{file}"
+RELEASE_URL = "https://github.com/{repository}/releases/download/{tag}/{file}"
 RELEASES_URL = "https://github.com/{repository}/releases"
 #: The install that serves a file the release page does not.
 OFFLINE = "nxs install --from <the release's offline bundle directory>"
+#: What apt hands dpkg for a conffile the host holds already: the host's stays, and dpkg asks nothing. An act
+#: writes its files before its commands, so a package's first install meets the host package's system files,
+#: and with no terminal dpkg's question ends the install.
+KEEP_CONFFILES = ("-o", "Dpkg::Options::=--force-confold")
 #: The status dpkg gives an installed package.
 INSTALLED = "install ok installed"
 #: Where the files of an installed package lie, by the paths dpkg records.
@@ -83,34 +96,99 @@ def install(spec: SystemPackage, release: str, version: str, source: str | None,
     """Install the system package `spec` at `version` for the machine release `release`, from `source` where
     given, else from its release page.
 
-    `version` is this tool's release, `M.N.P` or its candidate `M.N.PrcN`. Each judgement is said as it is made. Where the installed
-    package stays, its line is said too and no act is made. Where the file installs, the act holds the apt
-    step, and the caller says the line once the act applied. The line ends with the restart's fact and its
-    `sudo reboot` where a loaded module differs from the file the install leaves. InstallError names what
-    refuses: a release the package is not built for, no dpkg, a file of another version, an older build, a
-    page that does not fetch."""
+    `version` is this tool's release, `M.N.P` or its candidate `M.N.PrcN`. With no file at hand the page's
+    file is fetched even over a package of the tool's release, so a build a candidate's page serves reaches a
+    host that installed an earlier candidate's. Where that page is not reached the installed package stays,
+    said in one line. The page's file is kept under its page, and a bundle's where the bundle states
+    `version`, so the next run fetches nothing.
+
+    Each judgement is said as it is made. Where the installed package stays, its line is said too and no act
+    is made. Where the file installs, the act holds the apt step, and the caller says the line once the act
+    applied. The line ends with the restart's fact and its `sudo reboot` where a loaded module differs from
+    the file the install leaves. InstallError names what refuses: a release the package is not built for, no
+    dpkg, a file of another version, an older build a bundle hands over, a page that does not fetch over no
+    package of the tool's release."""
     name = spec.repository.split("/", 1)[1]
     want = _wanted(release, version)
     file = _file(spec, name, release)
+    tag = _tag(release, version)
+    kept = _kept_as(file, tag)
     have = dpkg_status(name)
-    at_hand = _at_hand(file, want, source)
-    line = _stays(name, have, want, at_hand, say) if _revision(have, want) is not None else None
+    ours = _revision(have, want) is not None
+    handed = _at_hand(_beside(source, file), want)
+    deb = handed or _at_hand(downloads.kept(kept), want)
+    landed = _download(spec.repository, tag, file, ours, say) if deb is None else None
+    deb = deb or landed
+    carried = _check_version(deb, file, kept, want) if deb is not None else have
+    if landed is not None:
+        # Only a copy of the tool's release replaces the copies of other pages, an earlier release's among them.
+        downloads.keep(landed, kept, _replaces(name))
+    line = _stays(name, have, want, deb, handed is not None, say) if ours else None
+    _keep_bundled(handed, source, version, kept, _replaces(name))
     if line is not None:
-        took = _closing(name, None, line, None)
-        for said in took.line.splitlines():
-            say(said)
-        return took
-    deb = at_hand or _download(spec.repository, release, file, want, say)
-    carried = _check_version(deb, file, want)
+        return _stayed(name, line, say)
     again = ("--reinstall",) if carried == have else ()
-    act = Act(name=name, files={}, modes={}, commands=(("apt-get", "install", "-y", *again, str(deb)),))
+    act = Act(name=name, files={}, modes={},
+              commands=(("apt-get", "install", "-y", *KEEP_CONFFILES, *again, str(deb)),))
     return _closing(name, deb, f"installed {name} {carried}", act)
+
+
+def _stayed(name: str, line: str, say) -> Took:
+    """What the install took where the installed package stays: `line` and the restart's lines, said, and no
+    act."""
+    took = _closing(name, None, line, None)
+    for said in took.line.splitlines():
+        say(said)
+    return took
 
 
 def current(spec: SystemPackage, release: str, version: str) -> bool:
     """Whether dpkg holds the system package `spec` as this tool's `version` builds it for the machine release
-    `release`, at any Debian revision."""
-    return _revision(dpkg_status(spec.repository.split("/", 1)[1]), _wanted(release, version)) is not None
+    `release`, at any Debian revision, and the next install leaves it: no newer build kept from the tool's
+    release page waits to replace it (`waiting`). Without the network the page's own file is unknown until it
+    is kept."""
+    name = spec.repository.split("/", 1)[1]
+    installed = _revision(dpkg_status(name), _wanted(release, version)) is not None
+
+    return installed and waiting(spec, release, version) is None
+
+
+def waiting(spec: SystemPackage, release: str, version: str) -> Optional[str]:
+    """The line `install` says where a newer build kept from the release page of this tool at `version` waits
+    to replace the installed package of its release, the installed build, the file and the build it carries;
+    None where none waits or the downloads do not read."""
+    name = spec.repository.split("/", 1)[1]
+    want = _wanted(release, version)
+    have = dpkg_status(name)
+    deb = _kept_page_file(spec, name, release, version) if _revision(have, want) is not None else None
+    carried = _version(deb) if deb is not None else None
+    kept = _revision(carried, want)
+    return _newer(name, have, deb.name, carried) if kept is not None and kept > _revision(have, want) else None
+
+
+def _kept_page_file(spec: SystemPackage, name: str, release: str, version: str) -> Optional[Path]:
+    """The package file kept from the release page of this tool at `version`; None where none is kept or the
+    downloads do not read."""
+    try:
+        return downloads.kept(_kept_as(_file(spec, name, release), _tag(release, version)))
+    except (InstallError, OSError):
+        return None
+
+
+def _newer(name: str, have: str, file: str, carried: str) -> str:
+    """The line of the package installed at `have` where the file `file` carries the newer build `carried`."""
+    return f"{name} {have} is installed, and {file} carries the newer {carried}"
+
+
+def _tag(release: str, version: str) -> str:
+    """The release page of the package for the machine release `release` that this tool at `version` takes.
+    Each release of nxs and each of its candidates has its own page, so a page never changes."""
+    return f"{release}+nxs{version}"
+
+
+def _kept_as(file: str, tag: str) -> str:
+    """Where the package file `file` fetched from the release page `tag` is kept, under the kept downloads."""
+    return f"{tag}/{file}"
 
 
 def _wanted(release: str, version: str) -> str:
@@ -196,12 +274,27 @@ def _query(argv: list[str]) -> Optional[str]:
     return out if done.returncode == 0 and out else None
 
 
+def machine_release(host: str, spec: SystemPackage, release: str | None) -> str:
+    """The release of the machine's system, which `spec` is built per, as the host package `host` read it.
+    InstallError where it did not read."""
+    if release is None:
+        raise InstallError(f"{host}: its release does not read, and {spec.repository.split('/', 1)[1]} is built per "
+                           f"release", RELEASES_URL.format(repository=spec.repository))
+
+    return release
+
+
+def refuse_release(spec: SystemPackage, release: str, alternative: str) -> None:
+    """InstallError for a machine release `spec` is not built for, with `alternative` under its line."""
+    if release not in spec.releases:
+        raise InstallError(f"{spec.repository.split('/', 1)[1]} is built for {', '.join(sorted(spec.releases))}, "
+                           f"and this machine runs {release}", alternative)
+
+
 def _file(spec: SystemPackage, name: str, release: str) -> str:
     """The package file's name for `release` and dpkg's architecture. InstallError for a release the package
     is not built for, no dpkg, or a name that holds another placeholder."""
-    if release not in spec.releases:
-        raise InstallError(f"{name} is built for {', '.join(sorted(spec.releases))}, and this machine runs "
-                           f"{release}", RELEASES_URL.format(repository=spec.repository))
+    refuse_release(spec, release, RELEASES_URL.format(repository=spec.repository))
     arch = _query(["dpkg", "--print-architecture"])
     if arch is None:
         raise InstallError(f"dpkg does not run here, and {name} is a Debian package")
@@ -256,17 +349,17 @@ def _control_lines(package: str, member: str) -> list[str]:
         return []
 
 
-def _stays(name: str, have: str, want: str, at_hand: Optional[Path], say) -> Optional[str]:
+def _stays(name: str, have: str, want: str, at_hand: Optional[Path], handed: bool, say) -> Optional[str]:
     """The line of the package installed at version `have` of the release `want` where it stays: none is at
-    hand to compare, or the file at hand is the same build and carries its files. None where the file at hand
-    installs, said. InstallError where the file at hand is an older build."""
+    hand to compare, the file at hand is an older build of the tool's own page, or the same build and carries
+    its files. None where the file at hand installs, said. InstallError where a bundle hands over (`handed`)
+    an older build (`_older`)."""
     carried = _version(at_hand) if at_hand is not None else have
     order = _revision(carried, want) - _revision(have, want)
     if order < 0:
-        raise InstallError(f"{name} {have} is installed, and {at_hand.name} carries the older {carried}",
-                           f"rm {at_hand}", f"sudo apt-get install --allow-downgrades {at_hand}")
+        return _older(name, have, at_hand, carried, handed)
     if order > 0:
-        say(f"{name} {have} is installed, and {at_hand.name} carries the newer {carried}")
+        say(_newer(name, have, at_hand.name, carried))
         return None
     same = same_modules(name, at_hand) if at_hand is not None else None
     if same is False:
@@ -274,6 +367,19 @@ def _stays(name: str, have: str, want: str, at_hand: Optional[Path], say) -> Opt
         return None
 
     return f"{name} {have} is installed" + (f" with the files {at_hand.name} carries" if same else "")
+
+
+def _older(name: str, have: str, at_hand: Path, carried: str, handed: bool) -> str:
+    """The line of the package installed at version `have` where the file `at_hand` carries the older build
+    `carried`: a newer installed build stays over the file of the tool's own page. InstallError where a bundle
+    hands the file over (`handed`), with the two commands that end the refusal, each run as printed: the
+    file's removal, or its install on purpose."""
+    if handed:
+        path = shlex.quote(str(at_hand))
+        raise InstallError(f"{name} {have} is installed, and {at_hand.name} carries the older {carried}",
+                           f"rm {path}", f"sudo apt-get install --allow-downgrades {path}")
+
+    return f"{name} {have} is installed"
 
 
 def _beside(source: Optional[str], file: str) -> Optional[Path]:
@@ -287,34 +393,48 @@ def _beside(source: Optional[str], file: str) -> Optional[Path]:
     return found if found.is_file() else None
 
 
-def _at_hand(file: str, want: str, source: Optional[str]) -> Optional[Path]:
-    """The package file of the release `want` the bundle `source` holds, else the kept download; None where
-    neither is at hand."""
-    deb = _beside(source, file) or downloads.kept(file)
+def _at_hand(deb: Optional[Path], want: str) -> Optional[Path]:
+    """The package file `deb`, a bundle's or the kept download, where it is of the release `want`; None
+    otherwise. With neither at hand the install fetches the page's file."""
     return deb if deb is not None and _revision(_version(deb), want) is not None else None
 
 
-def _download(repository: str, release: str, file: str, want: str, say) -> Path:
-    """The package file `file` from its release page, kept once fetched. InstallError where it does not
-    fetch."""
-    kept = downloads.kept(file)
-    if kept is not None and _revision(_version(kept), want) is None:
-        # The file's name carries no release of nxs: a copy an earlier release's install kept gives way.
-        downloads.forget(file)
-    url = RELEASE_URL.format(repository=repository, release=release, file=file)
+def _keep_bundled(handed: Optional[Path], source: Optional[str], version: str, kept: str, replaces: str) -> None:
+    """Keep the file `handed` of the bundle `source` as `kept`, in place of the copies the glob `replaces`
+    matches, where the bundle states the tool's `version` (`release.states`): its file is then the tool's
+    page's own. A file of any other bundle is installed as given and kept nowhere."""
+    if handed is not None and states(source, version):
+        downloads.keep(handed, kept, replaces)
+
+
+def _download(repository: str, tag: str, file: str, ours: bool, say) -> Optional[Path]:
+    """The package file `file` from the release page `tag`, kept once fetched beside the copies other pages
+    served, which give way once it passes the version check (`install`). Where it does not fetch: None, said
+    in one line, where the installed package is of the tool's release (`ours`), so a host with no network
+    keeps it; InstallError otherwise."""
+    name = repository.split("/", 1)[1]
+    url = RELEASE_URL.format(repository=repository, tag=tag, file=file)
     try:
-        return downloads.fetch(url, file, f"{repository.split('/', 1)[1]}_*.deb", say)
+        return downloads.fetch(url, _kept_as(file, tag), "", say)
     except OSError as exc:
-        raise InstallError(f"{file} does not fetch: {exc}", OFFLINE) from exc
+        if not ours:
+            raise InstallError(f"{file} does not fetch: {exc}", OFFLINE) from exc
+        say(f"{name}: the release page {tag} is not reached: {exc}")
+        return None
 
 
-def _check_version(deb: Path, file: str, want: str) -> str:
-    """The version of the package file `deb`. InstallError where it is not of the release `want`; a kept
-    download of another release is forgotten."""
+def _replaces(name: str) -> str:
+    """The glob of the kept copies of the package `name`, from any page, that a newly kept copy replaces."""
+    return f"**/{name}_*.deb"
+
+
+def _check_version(deb: Path, file: str, kept: str, want: str) -> str:
+    """The version of the package file `deb`. InstallError where it is not of the release `want`; the
+    download kept as `kept` is then forgotten."""
     have = _version(deb)
     if _revision(have, want) is None:
-        if deb == downloads.kept(file):
-            downloads.forget(file)
+        if deb == downloads.kept(kept):
+            downloads.forget(kept)
         raise InstallError(f"{file} is {have or 'no Debian package'}, and this nxs takes {want}", OFFLINE)
     return have
 

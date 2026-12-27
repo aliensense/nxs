@@ -5,7 +5,8 @@
 and reads them: the compiled program, its parameter descriptors with their
 patch sites, the output field types and their widths, and the refusal the
 codec raises. The DSL builds these rows and hands them over, and the codec
-reads nothing of the DSL."""
+reads nothing of the DSL. What a compiled image is, by its model and its
+records, is `kind`, and what of it no reader of this tool takes is `unread`."""
 
 from __future__ import annotations
 
@@ -15,6 +16,19 @@ from typing import Any, Dict, List, Optional, Tuple
 from nxs._generated_constants import NxsDriverImage, NxsMap
 
 ExecutionModel = NxsDriverImage.ExecutionModel
+_TrailerRecord = NxsDriverImage.TrailerRecord
+
+#: What an image is (`kind`): a Click's program, a camera head's program, a subsystem's drawing, the
+#: solver's output, a bus owner's register program, a device's own description with its built-in blocks,
+#: and the three images whose body rides after their records.
+CLICK_PROGRAM, CAMERA_HEAD, SUBSYSTEM = "click program", "camera head", "subsystem"
+SOLVER_OUTPUT, REGISTER_PROGRAM, DEVICE = "solver output", "register program", "device description"
+FUNCTION_BLOCK, NEURAL_BLOCK, CALIBRATION_TABLE = "function block", "neural block", "calibration table"
+#: The kinds a device's socket runs: a personality's.
+PERSONALITY_KINDS = frozenset({CLICK_PROGRAM, CAMERA_HEAD, REGISTER_PROGRAM})
+#: The kind of an image whose model carries a body.
+BODY_KINDS = {ExecutionModel.FUNCTION: FUNCTION_BLOCK, ExecutionModel.NEURAL: NEURAL_BLOCK,
+              ExecutionModel.CALIBRATION: CALIBRATION_TABLE}
 
 
 class CompileError(Exception):
@@ -140,9 +154,11 @@ class CompiledDriver:
     # commit, a SCHEDULE image runs once on an owner) and the header flag byte.
     model: int = ExecutionModel.LOOP
     flags: int = 0
-    # A sealed section reads back opaque: the CTR nonce and the ciphertext in `bytecode`.
+    # A sealed section reads back opaque: the CTR nonce and the ciphertext in `bytecode`, and the
+    # check value of its key where the flags carry `IMAGE_FLAG_KEY_CHECK`.
     # `required_minor` is the minor an image read back carries; a fresh compile stamps this wheel's.
     seal_nonce: bytes = b""
+    seal_check: bytes = b""
     required_minor: Optional[int] = None
     # Descriptor trailer records as `(type, bytes)`, supplied by the caller
     # (the datasheet YAML's modes, controls, laws, capture facts).
@@ -163,6 +179,9 @@ class CompiledDriver:
     # Each commit kind's bound in ms, `ParamKind` order, as the CAMERA_MAP
     # record's tail carries it. Zeros for a loop.
     run_bound_ms: Tuple[int, int, int] = (0, 0, 0)
+    # The body a FUNCTION, a NEURAL or a CALIBRATION image carries after its
+    # trailer; empty for every other model. `dump` writes its BODY record.
+    body: bytes = b""
 
     @property
     def sealed(self) -> bool:
@@ -174,3 +193,42 @@ class CompiledDriver:
             self.flags |= NxsDriverImage.IMAGE_FLAG_SEALED
         else:
             self.flags &= ~NxsDriverImage.IMAGE_FLAG_SEALED & 0xFF
+
+
+def kind(image: CompiledDriver) -> str:
+    """What the image `image` is, by its model and its records: a LOOP image a Click's program, an
+    ENTRIES image a camera head's, a FUNCTION, a NEURAL or a CALIBRATION image the block or the table
+    its body is, and a SCHEDULE image a subsystem's drawing where it carries `DRAWING`, a device's own
+    description where it carries `BUILT_IN`, the solver's output where it carries a graph record, a bus
+    owner's register program else."""
+    from nxs.records.graph import GRAPH_RECORDS
+
+    if image.model == ExecutionModel.LOOP:
+        return CLICK_PROGRAM
+    if image.model == ExecutionModel.ENTRIES:
+        return CAMERA_HEAD
+    if image.model in BODY_KINDS:
+        return BODY_KINDS[image.model]
+    records = {int(rec_type) for rec_type, _payload in image.trailer}
+    if _TrailerRecord.DRAWING in records:
+        return SUBSYSTEM
+    if _TrailerRecord.BUILT_IN in records:
+        return DEVICE
+
+    return SOLVER_OUTPUT if records & set(GRAPH_RECORDS) else REGISTER_PROGRAM
+
+
+def unread(image: CompiledDriver) -> str:
+    """What `image` holds that no reader of this tool takes, in words a refusal names: a function
+    block, a neural block or a calibration table, a device's own description with its built-in blocks,
+    or a `LAWS` record of the processing family; empty for an image a reader takes."""
+    held = kind(image)
+    if held in BODY_KINDS.values():
+        return f"a {held}"
+    if held == DEVICE:
+        return "a device's own description with its built-in blocks"
+    if any(int(t) == _TrailerRecord.LAWS and payload[:1] == bytes([NxsMap.LawFamily.PROCESSING])
+           for t, payload in image.trailer):
+        return "a block's processing record"
+
+    return ""

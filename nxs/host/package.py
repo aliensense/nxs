@@ -9,15 +9,17 @@ from __future__ import annotations
 import importlib
 import os
 import platform
-import re
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Mapping
 
 import yaml
+from nxs.store import load_yaml
 
 from nxs._generated_constants import Personality
+from nxs.host import machine as machines
 from nxs.host.connectors import Connector, discovered
+from nxs.host.machine import COMPATIBLE, MANIFEST  # noqa: F401 (a host package's modules import both from here)
 
 if TYPE_CHECKING:
     from nxs.compose import Program
@@ -28,8 +30,6 @@ if TYPE_CHECKING:
     from nxs.install.system import SystemPackage
     from nxs.roots import Composed
 
-#: A host package's file of facts.
-MANIFEST = "host.yaml"
 #: The frame sources the camera family's own library serves: plain V4L2 capture, and the same with the
 #: host's ISP stage.
 V4L2_SOURCES = ("v4l2-raw", "v4l2-isp")
@@ -37,8 +37,6 @@ V4L2_SOURCES = ("v4l2-raw", "v4l2-isp")
 V4L2_LIBRARY = "libnxs-v4l2.so"
 #: The format a part is handed out in where the package names none, by the part's word.
 ENCODINGS = {"color": ("rgb8",), "mono": ("mono8",)}
-#: The device-tree file whose NUL-separated entries a `claim.compatible` entry is one of.
-COMPATIBLE = Path("proc") / "device-tree" / "compatible"
 
 
 class HostPackageError(Exception):
@@ -62,7 +60,7 @@ class HostPackage:
 
         path = Path(directory) / MANIFEST
         try:
-            raw = yaml.safe_load(path.read_text())
+            raw = load_yaml(path.read_text())
         except (OSError, yaml.YAMLError) as exc:
             raise HostPackageError(f"{path}: {exc}") from None
         return cls(Path(directory), schema.check(path, raw), Path(machine), python)
@@ -81,10 +79,7 @@ class HostPackage:
         claim = self.spec.claim
         if claim is None:
             return self.fallback
-        compatible = claim.get("compatible")
-        if compatible and not set(compatible) & set(self._read(COMPATIBLE).split("\x00")):
-            return False
-        return "file" not in claim or self.on_machine(claim["file"]).exists()
+        return machines.claims(claim, self._machine)
 
     def serial(self) -> str | None:
         """The machine's serial number, None where the package names no file for it or none stands."""
@@ -93,10 +88,7 @@ class HostPackage:
     def release(self) -> str | None:
         """The machine's release, by the package's `release` file and pattern; None where none matches.
         Two groups or more are joined with dots."""
-        if self.spec.release is None:
-            return None
-        found = re.search(self.spec.release["pattern"], self._read(self.spec.release["file"]), re.MULTILINE)
-        return ".".join(found.groups()) if found else None
+        return machines.release(self.spec.release, self._machine)
 
     def stack(self) -> str | None:
         """The word the host's stack is named by before its release (`l4t`), None where the package states
@@ -160,7 +152,7 @@ class HostPackage:
         from nxs.host import roles
         from nxs.host.solved import HostSolved
 
-        return roles.programs(self, HostSolved.of(composed, composed.name, self, view), None, print)
+        return roles.programs(self, HostSolved.of(composed, composed.name, self, view), None)
 
     def hold(self, composed: Composed) -> Any:
         """The camera bus of the root `composed`'s port, open, closed by the caller. InfeasibleConfig where
@@ -201,7 +193,7 @@ class HostPackage:
 
     def on_machine(self, path) -> Path:
         """The machine's file `path`, under the machine's root."""
-        return self._machine / str(path).lstrip("/")
+        return machines.on(self._machine, path)
 
     def bus(self, connector: str) -> str | None:
         """The device a consumer's restart opens for `connector`, None for none."""
@@ -242,7 +234,8 @@ class HostPackage:
         return tuple((self._frames.get("encoding") or ENCODINGS)[word])
 
     def encoders(self) -> tuple[EncoderRow, ...]:
-        """The encoder rows the host states, the key `encoders`, in its order; none for no key."""
+        """The encoder rows the host composes with: the key `encoders` in its order, then the software rows
+        (`nxs.host.encoders.rows`)."""
         return self.spec.encoders
 
     def encodings(self) -> tuple[str, ...]:
@@ -265,10 +258,6 @@ class HostPackage:
     def gate_settle_ms(self) -> int | None:
         """The lanes' rest after the gate switches, in ms, on a host that starts a port together."""
         return self._frames.get("gate_settle_ms")
-
-    def link_owner_depth(self) -> int | None:
-        """The depth a link owner opens its capture session at, None for the frame library's own."""
-        return self._frames.get("link_owner_depth")
 
     def record(self) -> Mapping[str, Any]:
         """The lines the host states in each link's capture record, by key in the file's order, and under
@@ -302,17 +291,15 @@ class HostPackage:
 
     def _read(self, path: Any) -> str:
         """The text of the machine's file `path`, "" where none can be read."""
-        try:
-            return self.on_machine(path).read_bytes().decode(errors="replace")
-        except OSError:
-            return ""
+        return machines.read(self._machine, path)
 
 
-def frame_place(name: str, machine: str) -> Path:
+def frame_place(name: str, machine: str, release: str | None = None) -> Path:
     """Where a host package's directory holds the build of the frame library `name` for `machine` (`aarch64`,
     `x86_64`): the host's wheel lays each build there (`scripts/wheels/nodes.py`), and the tool loads this
-    machine's from there (`HostPackage.frames`)."""
-    return Path(machine) / name
+    machine's from there (`HostPackage.frames`). A build for one `release` of the host's system lies in that
+    release's directory beside it, and the package's install lays the running release's at the loaded path."""
+    return Path(machine, *((release,) if release else ()), name)
 
 
 def library_path(name: str, beside: Path) -> str:

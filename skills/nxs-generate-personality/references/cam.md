@@ -550,6 +550,6 @@ nxs personality: <name> — cam
 
 `nxs install ./<name>` copies the directory into the host's store, `/opt/aliensense/personalities/<name>/`. Every camera port offers it there, behind an NXS Hub or on the connector. `<fps>` is `timing.fps` for a table-only part and the `sony:` row's `max_fps` for a `sony_imx` one, or `inck_hz / (timing.hmax × timing.min_frame_length)` for a `sony_imx` mode without a row.
 
-The last two lines are the bench. The declaration names a camera node of the personality's type and its mode, and `nxs compose` brings it up. The bring-up counts two seconds of frames and refuses a rate the rig does not deliver, naming the rate delivered. So the verified rate that `nxs describe <port>` prints after it proves the mode on this rig. The YAML carries no proof.
+The last two lines are the bench. The declaration names a camera node of the personality's type and its mode, and `nxs compose` brings it up. The bring-up counts two seconds of frames and refuses a rate the rig does not deliver, naming the rate delivered. A rate it holds prints `<port>: verified <rate> fps (A <rate>)` once, and that line proves the mode on this rig. `nxs describe <port>` reads each link's rate as the root reads it, and no record keeps the count. The YAML carries no proof.
 
 When the part is not expressible, print the NOT EXPRESSIBLE card of `SKILL.md` instead, write no file, and end the run.

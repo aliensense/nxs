@@ -19,7 +19,7 @@ import tarfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from nxs.discovery import PERSONALITY_DIR
+from nxs.discovery import CLICK, EARLIER_PERSONALITY_DIR, PERSONALITY_DIR
 from nxs.install.privileged import Act
 from nxs.install.release import WHEELS_MEMBER, Release
 
@@ -32,6 +32,8 @@ FIRMWARE_SUBDIR = "firmware"
 PROFILES_SUBDIR = "profiles"
 #: The store's directory under ROOT, and its manifest.
 STORE_SUBDIR = "personalities"
+#: The directory under ROOT an earlier tool installed personalities in, which the store's readers still read.
+EARLIER_STORE_SUBDIR = os.path.basename(EARLIER_PERSONALITY_DIR)
 MANIFEST = f"{STORE_SUBDIR}/manifest.yaml"
 #: The file under ROOT that records the license accepted.
 LICENSE_MARKER = ".license-accepted"
@@ -52,9 +54,14 @@ def land(found: Release, say) -> Act:
     files = _typed_profiles(profiles)
     if found.license:
         files[os.path.join(ROOT, LICENSE_MARKER)] = f"accepted for {found.version}\n".encode()
-    stale = _differing(carried, [*_earlier_files(), *_shadowing_images()])
+    earlier = _earlier_files()
+    stale = _differing(carried, [*earlier, *_shadowing_images()])
     if stale:
         say(f"replaced in the store: {', '.join(os.path.basename(f) for f in stale)}")
+    for entry in _unread_sources(earlier):
+        name = os.path.basename(entry)
+        say(f"{entry}: its facts do not read; nxs personality check {entry} names why, nxs install ./{name} "
+            f"replaces it")
     return Act(name=NAME, files=files, modes={},
                commands=(_forget(), *_commands(found, stale, firmware), _record(found)))
 
@@ -143,10 +150,11 @@ def _owner() -> Tuple[Optional[str], Set[str]]:
 def _store_manifest() -> Optional[dict]:
     """The store's manifest, None where it does not read as a mapping."""
     import yaml
+    from nxs.store import load_yaml
 
     try:
         with open(os.path.join(ROOT, MANIFEST), encoding="utf-8") as fh:
-            doc = yaml.safe_load(fh)
+            doc = load_yaml(fh)
     except (OSError, yaml.YAMLError):
         return None
     return doc if isinstance(doc, dict) else None
@@ -157,8 +165,17 @@ def holds(found: Release) -> bool:
     doc = _store_manifest()
     if doc is None:
         return False
-    version = str(doc.get("release") or doc.get("version") or "").lstrip("v")
-    return version == found.version and (str(doc["build"]) if doc.get("build") else None) == found.build
+    return _stated(doc) == found.version and (str(doc["build"]) if doc.get("build") else None) == found.build
+
+
+def stored_release() -> str:
+    """The release whose assets the store holds, by its manifest; "" where it names none or does not read."""
+    return _stated(_store_manifest() or {})
+
+
+def _stated(doc: dict) -> str:
+    """The release the manifest `doc` names, "" for none."""
+    return str(doc.get("release") or doc.get("version") or "").lstrip("v")
 
 
 def _earlier_files() -> List[str]:
@@ -171,6 +188,39 @@ def _earlier_files() -> List[str]:
     named += sorted({e.get("family") for e in doc.get("laws") or () if isinstance(e, dict)})
     return [os.path.join(ROOT, STORE_SUBDIR, str(n)) for n in named
             if n and "/" not in str(n) and str(n) not in (".", "..")]
+
+
+def _unread_sources(earlier: Sequence[str]) -> List[str]:
+    """The personality sources an operator installed in either store, the store and the one an earlier tool
+    wrote, whose facts this release does not read (`_facts_read`), each a store entry's directory. The
+    entries another release's manifest names (`earlier`) are the landing's to replace."""
+    found = []
+    for store in (os.path.join(ROOT, STORE_SUBDIR), os.path.join(ROOT, EARLIER_STORE_SUBDIR)):
+        try:
+            names = sorted(os.listdir(store))
+        except OSError:
+            continue
+        entries = [os.path.join(store, n) for n in names if os.path.isfile(os.path.join(store, n, f"{n}.yaml"))]
+        found += [entry for entry in entries if entry not in earlier and not _facts_read(entry)]
+    return found
+
+
+def _facts_read(entry: str) -> bool:
+    """Whether the facts of the store entry `entry` read in this release: its kind, its name and its
+    kind's schema. No module of the entry is loaded."""
+    from nxs import schemas
+    from nxs.personality.dsl.facts import load_facts_file
+    from nxs.personality.store import PersonalityError, locate
+
+    try:
+        personality = locate(entry)
+        if personality.kind == CLICK:
+            load_facts_file(personality.yaml_path)
+            return True
+    except (PersonalityError, ValueError, OSError):
+        return False
+
+    return not schemas.findings(personality.doc, schemas.CAM_PERSONALITY, personality.yaml_path)
 
 
 def _shadowing_images() -> List[str]:

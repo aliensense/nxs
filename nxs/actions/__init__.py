@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Callable, Mapping, Optional
+from typing import Callable, List, Mapping, Optional
 
 from nxs import generations, requests
 from nxs.actions import generation, programs, readings, roots, values
 from nxs.actions.session import Session, root_step
+from nxs.finding import Finding
 from nxs.holder import Holder, HolderBusy
 
 #: The six actions, by the name a command and a request state.
@@ -52,9 +53,10 @@ def route(action: str, args: argparse.Namespace) -> int:
     (`generation.unbooted`). A compose records its generation in the tool
     first and hands on its number. A compose of a declaration the host
     does not keep as its own records none (`_aside`)."""
-    if (refused := _refused(action, args)) is not None:
+    alone = _asked_once(action, args)
+    if (refused := _refused(action, args, alone)) is not None:
         return refused
-    if _ALONE.get(action, lambda _args: False)(args):
+    if alone():
         return ACTIONS[action](_session(None, args), args)
     if action == "compose" and args.rollback is None and args.out is None:
         return _recorded_compose(args)
@@ -62,15 +64,29 @@ def route(action: str, args: argparse.Namespace) -> int:
     return _sent(action, args)
 
 
-def _refused(action: str, args: argparse.Namespace) -> Optional[int]:
+def _asked_once(action: str, args: argparse.Namespace) -> Callable[[], bool]:
+    """Whether `action` with `args` reads no root (`_ALONE`), asked the first time a route reads it and held
+    for that route: a describe's answer costs a load of the declaration."""
+    answers: List[bool] = []
+
+    def alone() -> bool:
+        if not answers:
+            answers.append(bool(_ALONE.get(action, lambda _args: False)(args)))
+
+        return answers[0]
+
+    return alone
+
+
+def _refused(action: str, args: argparse.Namespace, alone: Callable[[], bool]) -> Optional[int]:
     """The status of the refusal `route` says before `action` starts (`_stray`, `_acting`, `current_refusal`),
-    None where none refuses it."""
-    if (stray := _stray(action, args)) is not None:
+    None where none refuses it. `alone` answers whether the action reads no root."""
+    if (stray := _stray(action, args, alone)) is not None:
         from nxs import term
 
         term.refusal_text(stray)
         return roots.FAILED
-    if (refused := _acting(action, args)) is not None:
+    if (refused := _acting(action, args, alone)) is not None:
         _say(str(refused))
         return roots.FAILED
     if _reads_current(action, args) and (refused := current_refusal()) is not None:
@@ -91,10 +107,8 @@ def _recorded_compose(args: argparse.Namespace) -> int:
     if recorded is None:
         return roots.FAILED
     args = argparse.Namespace(**{**vars(args), "config": None, "generation": recorded.id})
-    try:
+    with generation.settling(recorded, getattr(args, "fdt", None)):
         return _sent("compose", args)
-    finally:
-        generation.settle(recorded)
 
 
 def _sent(action: str, args: argparse.Namespace) -> int:
@@ -105,25 +119,25 @@ def _sent(action: str, args: argparse.Namespace) -> int:
         return _held(action, args)
 
 
-def _acting(action: str, args: argparse.Namespace):
+def _acting(action: str, args: argparse.Namespace, alone: Callable[[], bool]):
     """The refusal of the declaration `args` names, else the platform's, for `action`, where its host node is
     another host's package: for `up`, `compose`, and `describe` of anything but a type or a drawing. None
     otherwise."""
     from nxs.suite import default_config_path, schema
 
-    if action not in _ACTING or (action == "describe" and readings.alone(args)):
+    if action not in _ACTING or (action == "describe" and alone()):
         return None
 
     return schema.acting_refusal(getattr(args, "config", None) or default_config_path())
 
 
-def _stray(action: str, args: argparse.Namespace) -> Optional[str]:
+def _stray(action: str, args: argparse.Namespace, alone: Callable[[], bool]) -> Optional[str]:
     """The refusal of a per-user declaration that a camera host does not read, with its move, for `compose`
     and for `describe` of anything but a type or a drawing, where the platform's declaration is the one read;
     None otherwise."""
     from nxs.suite import default_config_path, stray_declaration
 
-    if action not in _ACTING[1:] or (action == "describe" and readings.alone(args)):
+    if action not in _ACTING[1:] or (action == "describe" and alone()):
         return None
 
     return stray_declaration(getattr(args, "config", None) or default_config_path())
@@ -195,25 +209,42 @@ def _starting(busy: HolderBusy) -> str:
     """The line of the holder `busy` names, met once no nxsd answered on the socket: an nxsd's, which binds its
     socket right after it takes the roots, is one that is starting, so the command runs again; any other
     holder's own line."""
+    pid = _nxsd_pid(busy)
+
+    return str(busy) if pid is None else f"nxsd (pid {pid}) is starting: run this again"
+
+
+def _nxsd_pid(busy: HolderBusy) -> Optional[str]:
+    """The pid of the nxsd that holds the roots, None for another holder."""
     command, _, pid = busy.holder.rpartition(" (pid ")
-    if command.split(" ", 1)[0] != "nxsd" or not pid:
+
+    return pid.rstrip(")") if command.split(" ", 1)[0] == "nxsd" and pid else None
+
+
+def _in_the_way(busy: HolderBusy) -> str:
+    """The line of the holder `busy` names to a compose that nxsd does not run (`_aside`). nxsd holds the roots for
+    as long as it runs, so the ways past it stand under its line; a command ends by itself."""
+    from nxs.suite import host_config_path
+
+    if _nxsd_pid(busy) is None:
         return str(busy)
 
-    return f"nxsd (pid {pid} is starting: run this again"
+    return str(Finding("", str(busy), ["sudo systemctl stop nxsd, then this command again",
+                                       f"its text in {host_config_path()}, then nxs compose"]))
 
 
 def _aside(args: argparse.Namespace) -> int:
     """`compose -c FILE` of a declaration the host does not keep as its own (`generation.keeps`): realized in a
     holder this process takes, from a generation staged in a store of its own that goes with the run, so the
     machine's store records none and nxsd never runs the file. Beside nxsd, which holds the roots, the holder
-    refuses with its line."""
+    refuses with its line and the ways past it (`_in_the_way`)."""
     import tempfile
     from pathlib import Path
 
     try:
         held = Holder.take(_say)
     except HolderBusy as busy:
-        _say(str(busy))
+        _say(_in_the_way(busy))
         return roots.REFUSED
     try:
         with tempfile.TemporaryDirectory(prefix="nxs-compose-") as aside:

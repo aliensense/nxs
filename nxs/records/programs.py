@@ -18,7 +18,7 @@ import struct
 from typing import List, Optional, Sequence
 
 from nxs._generated_constants import NxsDriverImage, NxsMap
-from nxs.records.fields import RecordError, _row_name, _u, _u_none
+from nxs.records.fields import RecordError, _field_name, _row_name, _u, _u_none
 
 GRAPH_PROGRAMS = NxsDriverImage.TrailerRecord.GRAPH_PROGRAMS
 Event = NxsMap.Event
@@ -84,7 +84,8 @@ def encode_programs(programs: Sequence[GraphProgram], what: str = "graph") -> by
 
 
 def _check_fit(programs: Sequence[GraphProgram], what: str) -> None:
-    """Refuse more programs than a graph carries, or more under an event than a port Context follows."""
+    """Refuse more programs than a graph carries, or more under an event than a port Context follows, on write
+    and in the graph records' reader (`nxs.records.graph`), as the kernel's parse does."""
     if len(programs) > NxsMap.GRAPH_PROGRAMS_MAX:
         raise RecordError(f"{what}: {len(programs)} programs, a graph carries "
                           f"{NxsMap.GRAPH_PROGRAMS_MAX} at most")
@@ -97,7 +98,20 @@ def _check_fit(programs: Sequence[GraphProgram], what: str) -> None:
 
 
 def _check_runs(p: GraphProgram, where: str) -> None:
-    """Refuse a row whose run, event, edge or watched value it cannot hold."""
+    """Refuse a row whose run, event, edge or watched value it cannot hold (`_check_row`). The writer alone
+    refuses a watched value of no block and a witness of no debounce and no limit, which the kernel's parse
+    takes."""
+    _check_row(p, where)
+    if p.watch_block is None and p.watch_value is not None:
+        raise RecordError(f"{where}: a watched value names its block and its value")
+    if int(p.event) == Event.WITNESS and p.debounce_ms == 0 and p.limit == 0:
+        raise RecordError(f"{where}: an edge's program with no debounce and no limit runs "
+                          f"on every tick")
+
+
+def _check_row(p: GraphProgram, where: str) -> None:
+    """Refuse a row of a schedule and an entry, an event or an edge no kind names, and a watched block of no
+    value, on write and in the graph records' reader (`nxs.records.graph`), as the kernel's parse does."""
     if p.schedule is not None and p.entry is not None:
         raise RecordError(f"{where}: a program runs a schedule or one entry of its block, "
                           f"not both")
@@ -105,15 +119,13 @@ def _check_runs(p: GraphProgram, where: str) -> None:
         raise RecordError(f"{where}: event {p.event!r} is not an Event")
     if int(p.edge) not in Edge._NAMES:
         raise RecordError(f"{where}: edge {p.edge!r} is not a ProgramEdge")
-    if (p.watch_block is None) != (p.watch_value is None):
+    if p.watch_block is not None and p.watch_value is None:
         raise RecordError(f"{where}: a watched value names its block and its value")
-    if int(p.event) == Event.WITNESS and p.debounce_ms == 0 and p.limit == 0:
-        raise RecordError(f"{where}: an edge's program with no debounce and no limit runs "
-                          f"on every tick")
 
 
 def _check_escalation(p: GraphProgram, index: int, count: int, where: str) -> None:
-    """Refuse an escalation of row `index` to a row past the `count` programs, or to its own row."""
+    """Refuse an escalation of row `index` to a row past the `count` programs, or to its own row, on write and
+    in the graph records' reader (`nxs.records.graph`), as the kernel's parse does."""
     if p.escalate is not None and not 0 <= int(p.escalate) < count:
         raise RecordError(f"{where}: escalates to row {p.escalate}, past the {count} "
                           f"programs")
@@ -143,11 +155,7 @@ def decode_programs(payload: bytes) -> List[GraphProgram]:
     for pos in range(0, len(payload), _PROGRAM.size):
         (block, name, schedule, event, watch_block, watch_value, edge, debounce, limit, touches,
          entry, resource, escalate, fails) = _PROGRAM.unpack_from(payload, pos)
-        try:
-            text = name.rstrip(b"\0").decode("ascii")
-        except UnicodeDecodeError:
-            raise RecordError("GRAPH_PROGRAMS name carries a byte past ASCII") from None
-        out.append(GraphProgram(block=block, name=text, schedule=_back(schedule), entry=_back(entry),
+        out.append(GraphProgram(block=block, name=_field_name(name, "GRAPH_PROGRAMS name"), schedule=_back(schedule), entry=_back(entry),
                                 event=event, watch_block=_back(watch_block),
                                 watch_value=_back(watch_value), edge=edge, debounce_ms=debounce,
                                 limit=limit, touches=touches, resource=_back(resource),

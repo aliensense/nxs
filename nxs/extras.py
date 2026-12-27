@@ -34,13 +34,26 @@ def reinstall_step(why: str, pipx: bool = False) -> str:
     installer the tool runs under: pipx where the interpreter runs from an
     environment pipx made (`pipx_venv`), or with `pipx` where that
     environment has no pip to name. pipx's line carries `--force`, without
-    which pipx reads the tool as installed and installs nothing, and
+    which pipx reads the tool as installed and installs nothing, pip's
+    `--upgrade`, without which pipx 1.0 keeps the installed release, and
     `--system-site-packages`, without which the viewer finds no GStreamer
     binding. Elsewhere the pip of that prefix, as a Modalix's virtual
     environment. `why` names what the wheel carries."""
     if pipx or pipx_venv():
-        return f"pipx install --force --system-site-packages aliensense-nxs ({why})"
+        return f"pipx install --force --system-site-packages --pip-args=--upgrade aliensense-nxs ({why})"
     return f"{os.path.join(sys.prefix, 'bin', 'pip')} install --force-reinstall aliensense-nxs ({why})"
+
+
+def release_step(version: str) -> str:
+    """The command that installs the release `version` of the tool over this one, under the installer the tool
+    runs under: pipx (`pipx_venv`), the environment's own pip, or uv where the environment carries none. The node
+    packages beside the tool stay as they are."""
+    if pipx_venv():
+        return f"pipx install --force --system-site-packages aliensense-nxs=={version}"
+    pip = os.path.join(sys.prefix, "bin", "pip")
+    if not os.path.isfile(pip):
+        return f"uv pip install --python {sys.executable} aliensense-nxs=={version}"
+    return f"{pip} install aliensense-nxs=={version}"
 
 
 def pipx_venv() -> bool:

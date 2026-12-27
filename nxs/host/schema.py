@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from nxs.host import encoders
+from nxs.host import connectors, encoders
 from nxs.host.package import HostPackageError
 from nxs.version import RELEASE
 
@@ -24,7 +24,7 @@ from nxs.version import RELEASE
 ROLES = ("setup", "boot", "up", "recover", "view", "install")
 #: The suffixes of a connector's rows, each `<connector>_<suffix>` in the description.
 ROWS = ("lanes", "rate", "vcs", "clock", "embedded", "pclk", "frame_gap", "formats", "isp_sizes", "data_type",
-        "table_formats", "phases", "driver")
+        "table_formats", "phases", "exposure_loops", "driver")
 
 #: Each section's allowed keys, by the section's name: `host.yaml` for the file's top level, a dotted name
 #: for a section inside another. `rows`, a connector's `boot`, `boot.templates` and `boot.shared` take free keys.
@@ -41,10 +41,10 @@ KEYS: Mapping[str, tuple[str, ...]] = {
     "discover": ("pattern", "rows"),
     "boot": ("loader", "templates", "name", "base", "shared"),
     "system_package": ("repository", "file", "releases"),
-    "system_package.release": ("python", "ros2"),
+    "system_package.release": ("python", "ros2", "name"),
     "system": ("files", "modes", "commands"),
     "frames": ("source", "data", "depth", "sink", "restart_ms", "encoding", "starts_port_together",
-               "gate_settle_ms", "link_owner_depth", "stand_in", "record", "pair", "head_image"),
+               "gate_settle_ms", "stand_in", "record", "pair", "head_image"),
     "frames.encoding": ("color", "mono"),
     "nodes": ("trigger",),
     "nodes.trigger": ("type",),
@@ -114,6 +114,7 @@ def check(path: Path, raw: Mapping) -> HostSpec:
         raise read.refuse("names its camera connectors in connectors or the pattern that finds them in "
                           "discover, one of the two")
     top = _section(read, "host.yaml", raw)
+    _rows_formed(read, top)
     _modes_named(read, top.get("system"))
     return HostSpec(**{name: top.get(name) for name in KEYS["host.yaml"]} | {
         "fallback": top.get("fallback", False), "programs": tuple(top["programs"]),
@@ -121,7 +122,8 @@ def check(path: Path, raw: Mapping) -> HostSpec:
 
 
 def _encoders_read(read: _File, raw: Any) -> tuple[encoders.EncoderRow, ...]:
-    """The encoder rows of the key `encoders` in their order (`nxs.host.encoders.rows`), none for no key.
+    """The encoder rows of the key `encoders` in their order, then the software rows
+    (`nxs.host.encoders.rows`).
     A row that does not read is refused, naming the file."""
     try:
         return encoders.rows(raw)
@@ -163,6 +165,44 @@ def _value(read: _File, name: str, key: str, value: Any) -> Any:
         return {str(entry): _section(read, SECTIONS[f"{name}.{key}.*"], each[entry]) for entry in each}
     kind, what = VALUES.get(name, {}).get(key, (_any, ""))
     return _held(read, f"{name}.{key}" if name != "host.yaml" else key, value, kind, what)
+
+
+def _rows_formed(read: _File, top: Mapping) -> None:
+    """Refuse a connector's row whose value has none of a row's forms (`nxs.host.connectors`)."""
+    stated = [connector.get("rows") for connector in (top.get("connectors") or {}).values()]
+    for rows in (*stated, (top.get("discover") or {}).get("rows")):
+        for suffix, value in (rows or {}).items():
+            _held(read, f"connector.rows.{suffix}", value, *_row_form(suffix))
+
+
+def _row_form(suffix: str) -> tuple[Callable[[Any], bool], str]:
+    """Whether a value has a form the row `suffix` takes, and those forms in words. A row of
+    `connectors.SIZED` takes a list of sizes alone, each a width and a height. Any other row takes a number
+    or a list of numbers, and a row of `connectors.WORDS` a list of its words too."""
+    if suffix in connectors.SIZED:
+        return _sizes, "list of sizes, each a width and a height"
+    words = connectors.WORDS.get(suffix, ())
+    forms = "number or list of numbers or of the row's words" if words else "number or list of numbers"
+    return (lambda value: _numbers_or_words(words, value)), forms
+
+
+def _size(value: Any) -> bool:
+    """Whether `value` is one size, a width and a height."""
+    return isinstance(value, list) and len(value) == 2 and all(_number(side) for side in value)
+
+
+def _sizes(value: Any) -> bool:
+    """Whether `value` is a list of sizes."""
+    return isinstance(value, list) and bool(value) and all(_size(one) for one in value)
+
+
+def _numbers_or_words(words: Any, value: Any) -> bool:
+    """Whether `value` is a number, a list of numbers or a list of `words`."""
+    if not isinstance(value, list):
+        return _number(value)
+    numbers = all(_number(one) for one in value)
+    worded = all(isinstance(one, str) and one in words for one in value)
+    return bool(value) and (numbers or worded)
 
 
 def _modes_named(read: _File, system: Mapping | None) -> None:
@@ -217,6 +257,10 @@ def _listed(value: Any) -> bool:
 
 def _number(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _count(value: Any) -> bool:
+    return _number(value) and value >= 1
 
 
 def _flag(value: Any) -> bool:
@@ -286,17 +330,18 @@ VALUES: Mapping[str, Mapping[str, tuple[Callable[[Any], bool], str]]] = {
     "serial": {"file": (_word, "path")},
     "model": {"file": (_word, "path"), "default": _WORD},
     "connector": {"bus": (_word, "bus alias"), "boot": (lambda v: isinstance(v, Mapping), "mapping of holes")},
+    "connector.rows": {"exposure_loops": (_count, "count of 1 or more")},
     "discover": {"pattern": (_word, "pattern")},
     "boot": {"loader": _WORD, "templates": (_files, "mapping of templates to their files"), "name": _WORD,
              "base": (_word, "path"), "shared": (_files, "mapping of overlays to their templates")},
     "system_package": {"repository": (_repository, "owner/repository"), "file": (_word, "file name")},
-    "system_package.release": {"python": _WORD, "ros2": _WORD},
+    "system_package.release": {"python": _WORD, "ros2": _WORD, "name": _WORD},
     "system": {"files": (_targets, "mapping of absolute installed paths to the package's files"),
                "modes": (_modes, "mapping of installed paths to four octal digits"),
                "commands": (_argvs, "list of commands, each a list of words")},
     "frames": {"source": (_word, "frame source"), "data": (lambda v: v is None or _word(v), "path or null"),
                "depth": _NUMBER, "sink": _WORD, "restart_ms": _NUMBER, "starts_port_together": _FLAG,
-               "gate_settle_ms": _NUMBER, "link_owner_depth": _NUMBER, "stand_in": _FLAG, "head_image": _FLAG,
+               "gate_settle_ms": _NUMBER, "stand_in": _FLAG, "head_image": _FLAG,
                "record": (_record, "mapping of a capture record's keys to words or numbers, `record` true or false"),
                "pair": (_record, "mapping of a capture record's keys to words or numbers")},
     "frames.encoding": {part: (_listed, "list of encodings in the camera's order") for part in ("color", "mono")},

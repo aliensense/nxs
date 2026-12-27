@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The hosts' own interpreters: JetPack 6 ships 3.10, JetPack 7 3.12.
+        # The oldest interpreter the wheels take, Ubuntu 22.04's, and JetPack 7's.
         python-version: ['3.10', '3.12']
 
     steps:

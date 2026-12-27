@@ -7,6 +7,7 @@ its time sync and an NXS Module's schedule."""
 
 from __future__ import annotations
 
+import sys
 from typing import Optional, Tuple
 
 from nxs._generated_constants import NxsMap, RunnerStates, VmStates
@@ -128,3 +129,25 @@ def _root_status(client, socket: int) -> Optional[str]:
     else:
         verdict = "not run since the NXS Module booted"
     return f"{held.name}: {verdict}"
+
+
+def streams(t) -> bool:
+    """Whether the sampling personality's stream row reads 1."""
+    from nxs.personality.dsl.fields import STREAM_ROW
+
+    return any(p['name'] == STREAM_ROW and p['current'] == 1 for p in t.read_capabilities() or [])
+
+
+def said_stopped(t, args, value: int, streamed: bool, refused: Exception, flags: str) -> bool:
+    """Whether a refused set of `args.param` to `value` landed and left the
+    stream row, 1 before it (`streamed`), at 0: then its line, the set that
+    starts the sampling, and a declared pod's note, all said."""
+    from nxs.personality.dsl.fields import STREAM_ROW
+    from nxs.suite.nodes import note_named_change
+
+    current = {p['name']: p['current'] for p in t.read_capabilities() or []}
+    if not streamed or current.get(args.param) != value or current.get(STREAM_ROW) != 0:
+        return False
+    print(f"nxs set: {args.param}: {refused}\n  - nxs {flags} set {STREAM_ROW}=1", file=sys.stderr)
+    note_named_change(args, t)
+    return True

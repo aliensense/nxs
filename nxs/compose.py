@@ -17,11 +17,13 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from nxs import blocks
+from nxs._generated_constants import NxsMap
 from nxs.image import compose_graph
 from nxs.records import blocks as rb
 from nxs.records import connections as rr
 from nxs.records import context as rc
 from nxs.records import graph as rg
+from nxs.records import graph_ports as rgp
 from nxs.records import programs as rp
 from nxs.records import resources as rres
 from nxs.records import schedules as rsch
@@ -33,7 +35,8 @@ class Step:
     """One run of an entry of the block's runner: the value it takes, and whether its failure lets the order go on
     (`soft`). A step takes at most one of three: `stage`, the row its value is staged into for this run (a name or an
     index, as a plan's staging takes it), `at`, the address it runs at in the value's place, and `kind`, the kind a
-    runner's commit runs as. `resource` is the one of its block's own resources it acts for, over its program's."""
+    runner's commit runs as. `resource` is the one of its block's own resources it acts for, over its program's, or
+    the end `(node, port)` of a resource another block of the root holds there."""
 
     entry: int
     value: int = 0
@@ -41,7 +44,7 @@ class Step:
     stage: Optional[Union[str, int]] = None
     at: Optional[int] = None
     kind: int = 0
-    resource: Optional[str] = None
+    resource: Optional[Union[str, Tuple[str, str]]] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -139,20 +142,21 @@ def passes(plan: Plan, slot: Slot) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class Rows:
-    """The rows of a graph image, each block by its index in `blocks`."""
+    """The rows of a graph image, each block by its index in `blocks`, the CSI outputs of its blocks in `ports`."""
 
     blocks: Tuple[rb.GraphBlock, ...] = ()
     resources: Tuple[rres.Resource, ...] = ()
     schedules: Tuple[rsch.Schedule, ...] = ()
     programs: Tuple[rp.GraphProgram, ...] = ()
     connections: Tuple[rr.Connection, ...] = ()
+    ports: Tuple[rgp.GraphPort, ...] = ()
 
 
 def write(name: str, source: str, rows: Rows, image_of: Optional[rg.ImageOf] = None) -> bytes:
     """The graph image named `name` that holds `rows`: the digest of `source`, the declaration it compiles, then its
-    blocks, resources, schedules and programs, and its connections where it has any. `image_of` serves each image a
-    block names, so a step's entry and a staged value are held to it. RecordError and CompileError name what a record
-    or the image refuses, and reach the caller."""
+    blocks, resources, schedules and programs, its connections where it has any, and its blocks' CSI outputs where
+    they have any. `image_of` serves each image a block names, so a step's entry and a staged value are held to it.
+    RecordError and CompileError name what a record or the image refuses, and reach the caller."""
     records = [(rg.GRAPH_SOURCE, rg.encode_source(rg.GraphSource(
                    digest=rg.declaration_digest(source.encode())), name)),
                (rb.GRAPH_BLOCKS, rb.encode_blocks(rows.blocks, name)),
@@ -161,7 +165,38 @@ def write(name: str, source: str, rows: Rows, image_of: Optional[rg.ImageOf] = N
                (rp.GRAPH_PROGRAMS, rp.encode_programs(rows.programs, name))]
     if rows.connections:
         records.append((rr.GRAPH_CONNECTIONS, rr.encode_connections(rows.connections, name)))
+    if rows.ports:
+        records.append((rgp.GRAPH_PORTS, rgp.encode_ports(rows.ports, name)))
     return compose_graph(records, name, image_of)
+
+
+def with_csi_outputs(view: Any, rows: Rows) -> Rows:
+    """`rows` with the GRAPH_PORTS rows of their image, which the root `view` (`nxs.roots.RootView`) composes: one for
+    each output port of type `CSI` of each block of its tree, connected or not, in the blocks' order, then each
+    block's port order. Its lanes and its lane rate are the ones the typed solve settled on the output's
+    connection, the source `nxs_hubs.pixelmate.csi` reads, else the ones the block's rows state (`_stated`), 0
+    for neither."""
+    out: List[rgp.GraphPort] = []
+    for block in (b for b in rows.blocks if b.name in view.tree):
+        node = view.node(block.name)
+        for port in node.description.ports:
+            if port.type != NxsMap.PortType.CSI or port.direction != NxsMap.PortDirection.OUTPUT:
+                continue
+            end = (block.name, port.name)
+            settled = next((dict(e.solved) for e in view.graph.edges if end in (e.source, e.target)), {})
+            rows_of = node.description.attributes(port.name)
+            out.append(rgp.GraphPort(block.block, port.name, _stated(node, settled, rows_of, "lanes"),
+                                     _stated(node, settled, rows_of, "rate_mbps")))
+    return dataclasses.replace(rows, ports=tuple(out))
+
+
+def _stated(node: Any, settled: Mapping[str, Any], rows_of: Mapping[str, Any], attribute: str) -> int:
+    """`attribute` of an output as `with_csi_outputs` takes it: settled on its connection, else its block's row at the
+    declared value or the row's default, else 0."""
+    if attribute in settled:
+        return int(settled[attribute])
+    row = rows_of.get(attribute)
+    return int(node.values.get(row.name, row.default)) if row is not None else 0
 
 
 #: One end of a connection: a node's name and its port's.
@@ -362,14 +397,28 @@ def _staged(m: _Member, row: Union[str, int]) -> int:
 
 def _resource(at: _Indices, name: str, program: Optional[Program], step: Optional[Step] = None) -> Optional[int]:
     """The row of the resource a row of `name` runs for, a program's row or a step alike: the one `step` names, else
-    the one `program` acts for, each one of its block's own, else the one its block belongs to; None for neither."""
+    the one `program` acts for, each one of its block's own, else the one its block belongs to; None for neither. A
+    step that names an end `(node, port)` runs for the root's row of the resource held there (`_held_at`)."""
     word = step.resource if step is not None and step.resource is not None else (
         program.resource if program is not None else None)
     if word is None:
         return at.belongs[name]
+    if isinstance(word, tuple):
+        return _held_at(at, name, word)
     m = at.members[name]
     _at([held.name for held in m.plan.resources], word, "resource", m)
     return at.row_of[(name, word)]
+
+
+def _held_at(at: _Indices, name: str, end: End) -> int:
+    """The root's row of the resource held at `end`, a step of `name` names. LookupError names `name`'s plan where the
+    end's node is no node of the root, or holds no resource at that port: its package's defect."""
+    node, port = end
+    if end in at.row_of:
+        return at.row_of[end]
+    if node not in at.members:
+        raise LookupError(f"{name}: its plan names the resource at {node}.{port}, and {node} is no node of the root")
+    raise LookupError(f"{name}: its plan names the resource at {node}.{port}, and {node} holds none at {port}")
 
 
 def _rowed(plan: Plan) -> Tuple[Program, ...]:
@@ -594,4 +643,4 @@ def _copied(members: Mapping[str, _Member], rides: Mapping[str, str], feeds: End
 
 
 __all__ = ["Composed", "Member", "Plan", "Program", "Resource", "Rows", "Slot", "Step", "Watch", "solve", "unsliced",
-           "write"]
+           "with_csi_outputs", "write"]

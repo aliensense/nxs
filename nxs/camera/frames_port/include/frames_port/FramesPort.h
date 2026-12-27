@@ -167,6 +167,18 @@ public:
      */
     uint32_t freed(std::span<nxs_frame> out);
 
+    /**
+     * @brief   The session closes to open again, as a rejoin does: the port
+     *          forgets its buffers. Loop thread, before the close.
+     * @details The ring buffers' descriptions, the frames the port keeps
+     *          and the newest frame go, and `freed` hands none of them to
+     *          the new session. A device seat that was sent a buffer is
+     *          closed, said in one line, and its consumer connects again to
+     *          the new session's buffers. A copy seat stays, its slots the
+     *          pool's.
+     */
+    void forget_session();
+
 private:
     /// What a table entry, a seat or a count answers for none.
     static constexpr uint32_t NONE = UINT32_MAX;

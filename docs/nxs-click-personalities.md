@@ -1,6 +1,6 @@
 # NXS — Click Personality Reference
 
-Applies to: NXS v1.3 · image format 1.3 · `nxs` tool 1.3.x
+Applies to: NXS v1.4 · image format 1.4 · `nxs` tool 1.4.x
 
 | Document set | |
 |---|---|
@@ -94,7 +94,7 @@ nxs run view --count 5
 
 Every personality, generated or hand-written, is verified against the device before it is trusted:
 
-1. **Identity.** Declare `WHO_AM_I_REG` + `WHO_AM_I_VALUES` from the datasheet. The compiler auto-emits an identity prologue into the bytecode. The wrong sensor then halts the VM with a mismatch error, which `nxs describe <nxs-pod>` shows, instead of streaming garbage. The assert in `probe()` runs at compile (trace) time against the seeded responses, not on the device. A sensor with no identity register must declare `WHO_AM_I_VALUES = []` with a `WHO_AM_I_SKIP_REASON`.
+1. **Identity.** Declare `WHO_AM_I_REG` + `WHO_AM_I_VALUES` from the datasheet. The compiler auto-emits an identity prologue into the bytecode. The wrong sensor then halts the VM with a mismatch error, instead of streaming garbage. The NXS Pod's own report shows the error. The assert in `probe()` runs at compile (trace) time against the seeded responses, not on the device. A sensor with no identity register must declare `WHO_AM_I_VALUES = []` with a `WHO_AM_I_SKIP_REASON`.
 
    Values the datasheet lists are normal evidence. A set derived from a fixed-bits claim ("bits n:m vary, the rest read 0") is weak. Silicon ships with "fixed" bits set. Corroborate such a set against a vendor or kernel reference driver. Never include `0x00` or `0xFF` without justification, because they also match empty reads and false-accept a wrong die. On a multi-die package whose primary's product code is factory-variable, put the hard identity on the die with a fixed WHO_AM_I (the companion check).
 2. **Parameters against the datasheet.** Every `declare_parameter` value set matches a datasheet table (full-scale ranges, ODR dividers, oversampling ratios). Every config-dependent register write carries its `param=` tag, so runtime `set` works without re-upload.
@@ -108,6 +108,8 @@ Every personality, generated or hand-written, is verified against the device bef
 **Probe strength.** A personality declares what its `probe()` can know in `PROBE_STRENGTH`, and the image header carries it ([Interface Description §10.1](nxs-host-interface.md)). An `id` probe asserts a register that names the part, the WHO_AM_I of item 1. A `signature` probe asserts datasheet reset values that no other shipped personality's part shares. A `presence` probe asserts an acknowledge alone. The NXS Pod serves the verdict of the sampling personality's probe in `PROBE` at its NXS Pod door. A pass reads IDENTIFIED, CONSISTENT or ANSWERS by its strength, and a failed assertion reads MISMATCH.
 
 `WHO_AM_I_VALUES`, a companion's `who_am_i_values` and a `poll()` for a value are the probe's register assertions. A stream personality's response match is a handshake and asserts no register value. The compiler refuses a missing strength, an `id` or `signature` probe that asserts no register value, and a `presence` probe that asserts one. `nxs personality check` prints the strength and the values the probe asserts.
+
+**Bus address.** A personality whose `BUSES` include `'i2c'` declares each address its straps select in `I2C_ADDRS`. The NXS Pod binds the I²C bus only at an address the image carries. The compiler and `nxs personality check` refuse one that declares none, in one line that names `I2C_ADDRS`. A personality on SPI alone or on a stream declares none.
 
 `nxs personality check` refuses a `signature` that passes on the part of another shipped personality of the same door, since it then identifies neither part. Every read of the probe holds there: two polls of one register both hold, and the WHO_AM_I values are alternatives of one read. A read is compared at its own device and width, so a companion's register is another device's. A value asserted under a mask is compared on the bits both masks read, and a companion's prints at its address, `0x0F at 0x0C = 0x49`.
 
@@ -194,7 +196,7 @@ my_sensor: probe id, 5 records, 609 B trailer
     0 out CLICK OUTPUT
 ```
 
-The IDENTITY head names the personality at the first address it answers on. The OUTPUTS rows are the output fields of §4.4. The PORTS row is the board's one output, `mikrobus`, a click port that an NXS Pod's `mikrobus` socket takes ([Interface Description §10.1](nxs-host-interface.md)).
+The IDENTITY head names the personality at the first address it answers on. The name is the `meta.personality` of the class's own facts file. A class that derives from another and has no facts file of its own takes that class's parameters, and its class name is its name. The OUTPUTS rows are the output fields of §4.4. The PORTS row is the board's one output, `mikrobus`, a click port that an NXS Pod's `mikrobus` socket takes ([Interface Description §10.1](nxs-host-interface.md)).
 
 The compiler enforces the parameter contract, so a `set` is never a silent no-op. A parameter is declared before its `param=` tag, and the tagged value is in the declared set. A parameter patches at most `MAX_PATCH_SITES` bytecode sites, and a parameter written to two registers owns two. A direct `write` still binds one register to one parameter, but read-modify-write sites do not clobber and may share.
 
@@ -323,7 +325,6 @@ def _read_word(addr):
 class ParityEncoder(RegisterClickPersonality):
     PROBE_STRENGTH = "presence"
     BUSES = ('spi',)
-    PINS = {}
     SPI_PROFILE = SpiProfile(max_hz=10_000_000, mode=1)
     WHO_AM_I_VALUES = []
     WHO_AM_I_SKIP_REASON = "no identity register; reads are parity-gated"
@@ -465,7 +466,9 @@ One interface constraint sits outside the compiler. A sample above 110 bytes is 
 
 Parameter names are canonical across personalities, so hosts script one vocabulary. Rate is `sample_rate`. On a UART stream personality, whose poll cadence is personality-pinned, the receiver's own epoch rate is `rate`. Full-scale is `accel_fs` / `gyro_fs` / `mag_fs`. Filter bandwidth is `accel_bw` / `gyro_bw`, or `filter_hz` for a single joint parameter. A magnetometer's independent rate and resolution are `mag_odr` / `mag_res`.
 
-A sensor whose outputs ride its frame declares the `orientation` parameter as its facts file's last entry. Accelerometers, gyroscopes and magnetometers are such sensors. The parameter names the mount rotation of the sensor's frame, a range of the 24 rotation codes of [Interface Description §6.9](nxs-host-interface.md). Its values are applied in place, it carries the id `MOUNT_ORIENTATION`, and its labels are the codes' names in code order. The NXS Pod reads the parameter by its id and composes its value onto the calibration, so `nxs <nxs-pod> set orientation=ROLL_90` turns the frame live. No other personality declares it:
+A sensor whose outputs ride its frame declares the `orientation` parameter as its facts file's last entry. Accelerometers, gyroscopes and magnetometers are such sensors. The parameter names the mount rotation of the sensor's frame, a range of the 24 rotation codes of [Interface Description §6.9](nxs-host-interface.md). Its values are applied in place, it carries the id `MOUNT_ORIENTATION`, and its labels are the codes' names in code order. The NXS Pod reads the parameter by its id and composes its value onto the calibration, so `nxs <nxs-pod> set orientation=ROLL_90` turns the frame live.
+
+A rotation turns whole vectors, so `nxs personality check` and `nxs install` refuse a personality with the row and an axis missing. One installed before runs on at rotation `0`, and `nxs compose` refuses its NXS Pod at another one. No other personality declares the row:
 
 ```yaml
   - name: orientation
@@ -557,7 +560,17 @@ nxs compose
 
 The `upload` program compiles, uploads, and runs, and it saves nothing to the NXS Pod's store. `nxs compose` persists the personality: it saves the one a click node of the declaration names into the NXS Pod's store, which loads it at boot. `nxs personality check` with `-o` compiles to an artifact for fleet provisioning, with no device. A cam personality (§4.14) lands on the NXS Pod that rides the link, `nxs <nxs-pod> run upload <name>`. The upload saves the image into that NXS Pod's `CAMERA` socket, replacing the one it held, and the port's schedules run it from there. The sensor runner never runs it.
 
-`nxs install <directory>` copies the click personality into the personality store, `/opt/aliensense/personalities/<name>/`. There a click node's `type: my_sensor` in suite.yaml and `nxs <nxs-pod> run upload my_sensor` resolve it before the shipped set. The store is root-owned, so the copy goes through `sudo`, which asks for the password at a terminal. `nxs personality check` judges the click personality first. A bare `nxs describe` counts the shipped and the installed personalities on its `personalities:` line.
+`nxs install <directory>` copies the click personality into the personality store, `/opt/aliensense/personalities/<name>/`. There a click node's `type: my_sensor` in suite.yaml and `nxs <nxs-pod> run upload my_sensor` resolve it before the shipped set. The store is root-owned, so the copy goes through `sudo`, which asks for the password at a terminal. `nxs personality check` judges the click personality first. `nxs describe my_sensor` then prints the personality the store resolves: its port, its pins and each parameter with its values, its default and its kind.
+
+`nxs install my_sensor.nxs` lands a compiled click personality alone, as `/opt/aliensense/personalities/my_sensor/my_sensor.nxs`. Its directory is named for the compatible the image's identity states, which is the personality's name. An install replaces the form it lands and never deletes the other one, which may be the only copy. The store holds either the source or the `.nxs`, and the install of the other one is refused. The line names the command that moves the held form into the home:
+
+```
+nxs personality: /opt/aliensense/personalities/my_sensor holds the source of my_sensor: move it aside with sudo mv /opt/aliensense/personalities/my_sensor ~/my_sensor.aside
+```
+
+The install passes after that command. Where the store holds the source as a folder and as a flat pair, a second line names the pair. Where `~/my_sensor.aside` is taken, the line names `~/my_sensor.aside.2`, and so on.
+
+A click node of that type runs the image's own bytes, at the values it was built with. The image runs ahead of a shipped click personality of its name, as an installed source does, and `nxs <nxs-pod> run upload my_sensor` sends it. `nxs compose` and `nxs describe` refuse a declared value of a `run` parameter that differs, since that value is a part of the program. The refusal names `nxs install <directory>`, the install of the source. An `apply` parameter takes any value. With the source installed in the image's place, `compose` compiles at the declared values.
 
 A compiled `.nxs` artifact is bound to the image format it was built for. After a product-MINOR firmware update, rebuild artifacts with the matching tool. The tool refuses a stale artifact and prints the rebuild command.
 

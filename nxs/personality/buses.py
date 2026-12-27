@@ -12,6 +12,7 @@ port states its rate in a row named for it, `<port>_baud`."""
 from __future__ import annotations
 
 import glob
+import os
 import re
 from pathlib import Path
 
@@ -88,6 +89,18 @@ def usb_serial() -> list[str]:
     """The serial devices on this machine's USB, each by the stable name udev gives it under `BY_ID`, in
     order: a device on another bus, a UART or a PCI card, is left out."""
     return sorted(path for path in glob.glob(f"{BY_ID}/usb-*") if _BY_ID.match(Path(path).name))
+
+
+def stands(route) -> bool:
+    """Whether this machine has the bus the route `route` of a device rides (`LinkSpec`): its I²C adapter, its CAN
+    interface or its serial port, whatever answers on it. A rig's declaration read on another machine names buses
+    that one lacks."""
+    if route.transport == "i2c":
+        return bool(route.bus) and os.path.realpath(route.bus) in map(os.path.realpath, glob.glob("/dev/i2c-*"))
+    if route.transport == "cyphal-can":
+        return route.iface in [name for name, _up in can_interfaces()]
+
+    return route.transport == "cyphal-serial" and bool(glob.glob(glob.escape(route.port)))
 
 
 def baud_row(port: str) -> Parameter:

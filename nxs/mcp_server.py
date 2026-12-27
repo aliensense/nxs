@@ -105,7 +105,8 @@ def compose(dry_run: bool = False, rollback: bool = False, generation: Optional[
     record a generation where anything changed and activate it by running the
     schedules, then converge the NXS Pods on their own buses. A compose of no
     change records none, and the current generation stands. With `dry_run`,
-    print the generation and each port's graph image, and touch nothing.
+    print the generation, each port's graph image and what a compose would
+    erase or replace on an NXS Pod, and write nothing.
     With `rollback`, activate an earlier generation instead, the one before the current or
     `generation`; the declaration on disk stays as it is. Refused while the
     declaration is out of tune or a declared NXS Pod does not answer. A node
@@ -124,18 +125,23 @@ def compose(dry_run: bool = False, rollback: bool = False, generation: Optional[
     return _call(argv, timeout=300.0)
 
 
-def up(target: Optional[str] = None) -> str:
-    """Bring a port up on its graph image: `target` is a port (`cam0`) or one
+def _port_tool(verb: str, timeout: float, doc: str) -> Callable[..., str]:
+    """The tool that runs `nxs <verb>` on `target`, or on every declared port
+    without one. `doc` is the description an agent reads."""
+    def tool(target: Optional[str] = None) -> str:
+        return _call([verb] + ([target] if target else []), timeout=timeout)
+    tool.__doc__ = doc
+    return tool
+
+
+up = _port_tool("up", 180.0, """Bring a port up on its graph image: `target` is a port (`cam0`) or one
     link of it (`cam0/A`); without one every declared port. The port is up
     once two seconds of frames counted on every camera link arrive at its
-    rate; a link that delivers less is refused naming the rates delivered."""
-    return _call(["up"] + ([target] if target else []), timeout=180.0)
+    rate; a link that delivers less is refused naming the rates delivered.""")
 
-
-def down(target: Optional[str] = None) -> str:
-    """Park a port (every declared port without one): its viewers stopped,
-    every head in standby, the CSI output gated. There is no one-link park."""
-    return _call(["down"] + ([target] if target else []), timeout=120.0)
+down = _port_tool("down", 120.0, """Park a port (every declared port without one): every head in standby,
+    the CSI output gated, the consumers nxsd runs ended. There is no one-link
+    park.""")
 
 
 def describe(target: Optional[str] = None, graph: bool = False,
@@ -178,8 +184,8 @@ def set_values(node: str, values: Dict[str, str]) -> str:
     `fps`, `gain`, `mode` and the rows its door serves; the NXS Hub's (or
     its port's) `sync_source` (`fsync` or `free`) and `sync_fps`; an NXS Pod's
     personality and device parameters. An unlawful value is refused naming
-    the lawful alternatives; a sync or rate the links do not deliver is
-    refused and the previous one comes back. Nothing is written to the
+    the lawful alternatives; a sync or mode whose rate the links do not
+    deliver is refused and the previous one comes back. Nothing is written to the
     declaration."""
     if not values:
         raise Refusal("set: name at least one value, {\"<key>\": \"<value>\"}")
@@ -196,7 +202,10 @@ def install(nodes: Optional[List[str]] = None, name: Optional[str] = None,
     (`nxssrc` built against the host's GStreamer) without `nodes` or
     `files`; with `nodes` those nodes, each by its name (`imx900`, `ros2`,
     `gstreamer`) or its type, the families they require and a host node's
-    kernel package. A list without `ros2` installs no ROS 2, and one
+    kernel package. A path among `nodes` is a personality's directory,
+    one file of its pair or a `.tar.gz`, checked and copied into the
+    store, or a Click's or a camera head's `.nxs`, which lands alone in
+    its type's directory there. A list without `ros2` installs no ROS 2, and one
     without `gstreamer` builds no `nxssrc`. `name` and `files` carry a personality as the
     `personality` tool takes them: written into a directory of that name,
     which `nxs install` checks and copies into the store, where a node of
@@ -311,7 +320,7 @@ TOOLS: List[ToolSpec] = [
              "the laws refuse the mode or rate, the NXS Hub does not answer, no link comes up, "
              "or the links do not deliver the rate", destructive=True),
     ToolSpec("down", down, "park a port", "target?",
-             "viewers stopped, every head in standby, the CSI output gated",
+             "every head in standby, the CSI output gated, the consumers nxsd runs ended",
              "a link named, or a port the kernel owns"),
     ToolSpec("describe", describe, "what the rig, a node, a port or a type is",
              "target?, graph?, generations?",
@@ -324,8 +333,9 @@ TOOLS: List[ToolSpec] = [
              destructive=True),
     ToolSpec("set", set_values, "set parameters a run takes, under the laws", "node, values",
              "a row's commit on a camera door, a bare head's apply, the NXS Hub's frame sync or "
-             "an NXS Pod's parameter. A sync or fps change counts two seconds of frames",
-             "an unlawful value, with the lawful alternatives. A sync or rate the links do not "
+             "an NXS Pod's parameter. A sync or mode change brings the port up and counts two seconds "
+             "of frames on every camera link",
+             "an unlawful value, with the lawful alternatives. A sync or mode whose rate the links do not "
              "deliver, with the previous one restored"),
     ToolSpec("generate", generate, "the rig as it answers: its roots, the nodes found, the Cyphal devices heard",
              "dry_run?, freeze?, draw?",

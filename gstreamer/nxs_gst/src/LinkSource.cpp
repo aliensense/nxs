@@ -14,6 +14,7 @@
 #include <redbrain/nxs/PortStart.h>
 
 #include "FrameOrigin.h"
+#include "LinkClaim.h"
 #include "StampCaps.h"
 
 namespace nxs_gst {
@@ -176,6 +177,7 @@ bool LinkSource::start(GstElement *const element) {
     _restreamed = false;
     _waiting = false;
     _awaiting = false;
+    _lone_pending = false;
     _at[0] = '\0';
     if (!read_file(element) || !read_record(element)) {
         return false;
@@ -209,8 +211,12 @@ void LinkSource::stop() {
     } else if (_recorded) {
         nxs::cam::remove_session_record(_file.port, _file.link, _at);
     }
+    // A claim the share took ends with the session; one that no session took ends here.
+    release_claim();
     _first_held = false;
     _recorded = false;
+    _numbered = false;
+    _lost = 0;
     _taker.close();
     if (_dmabufs != nullptr) {
         gst_object_unref(_dmabufs);
@@ -224,6 +230,9 @@ void LinkSource::stop() {
 
 GstFlowReturn LinkSource::create(GstBaseSrc *const src, GstBuffer **const out) {
     GstElement *const element = GST_ELEMENT(src);
+    if (!open_pending(element)) {
+        return GST_FLOW_ERROR;
+    }
     announce(src);
     while (true) {
         nxs_frame frame{};
@@ -233,6 +242,7 @@ GstFlowReturn LinkSource::create(GstBaseSrc *const src, GstBuffer **const out) {
         // The frame goes back to its session as the loop leaves it, its image the buffer's by then,
         // unless the buffer carries the frame's own memory down the pipeline.
         HeldFrame held(*_share, frame);
+        count_lost(element, frame);
         if (_taker.report(element)) {
             record_controls(element);
         }
@@ -320,10 +330,14 @@ bool LinkSource::read_file(GstElement *const element) {
 
 bool LinkSource::read_record(GstElement *const element) {
     const std::string link = link_name();
-    if (const int rc = nxs_capture_of(_file.port, _file.link, &_record); rc != 0) {
+    if (const int rc = nxs_capture_of(_file.port, _file.link, &_record); rc == -ENOENT) {
+        // The port's `up` writes the record, so a port that is not up names the bring-up as its next step.
         GST_ELEMENT_ERROR(element, RESOURCE, NOT_FOUND,
-                          ("%s: %s", link.c_str(), rc == -ENOENT ? "no capture record: the link is not up"
-                                                                 : "the capture record does not read"),
+                          ("%s: no capture record: the link is not up\n  - nxs up %s", link.c_str(), _file.port),
+                          ("%s", errno_text(rc)));
+        return false;
+    } else if (rc != 0) {
+        GST_ELEMENT_ERROR(element, RESOURCE, NOT_FOUND, ("%s: the capture record does not read", link.c_str()),
                           ("%s", errno_text(rc)));
         return false;
     }
@@ -421,14 +435,54 @@ bool LinkSource::open_alone(GstElement *const element) {
     if (const Served again = attach(element); again != Served::NOBODY) {
         nxs::cam::remove_session_record(_file.port, _file.link, _at);
         _recorded = false;
+        release_claim();
         return again == Served::ATTACHED;
     }
     // The camera follows the node's controls before the first frame: the first pass paints and heals the node.
     if (_taker.open(element, _record, _file.port)) {
         record_controls(element);
     }
+    // GStreamer starts a pipeline's sources one after the other in one thread, and a source's frames wait for
+    // PLAYING: a lone start opens in the streaming thread, where it can rejoin the port (`next_frame`).
+    if (nxs::cam::starts_alone(_file)) {
+        _lone_pending = true;
+        return true;
+    }
 
     return open_session(element);
+}
+
+bool LinkSource::open_pending(GstElement *const element) {
+    if (!_lone_pending) {
+        return true;
+    }
+    _lone_pending = false;
+
+    return open_session(element);
+}
+
+bool LinkSource::rejoin(GstElement *const element) {
+    // A carried frame's memory is the session's buffer, and a second session on the camera fails both: the session
+    // leaves once the pipeline gave every carried frame back. A start whose wait ends first refuses beside it.
+    while (_share->carries()) {
+        if (_flushing.load() || !nxs::cam::rejoin_asked(_file.port, _file.link)) {
+            return true;
+        }
+        _share->drain();
+        _share->wait_back(WAIT_NS);
+    }
+    post_info(element, GST_RESOURCE_ERROR_BUSY, "%s: the port's start asks the link to rejoin: the session opens "
+              "again", link_name().c_str());
+    // The maps hold the session's buffers: they go before it closes, and the share ends its record with it.
+    _maps.clear();
+    _share->stop();
+    _share = nullptr;
+    if (_dmabufs != nullptr) {
+        gst_object_unref(_dmabufs);
+        _dmabufs = nullptr;
+    }
+
+    return take_session(element) && open_session(element);
 }
 
 bool LinkSource::await_owner(GstElement *const element) {
@@ -451,16 +505,55 @@ bool LinkSource::take_session(GstElement *const element) {
         GST_ELEMENT_ERROR(element, RESOURCE, BUSY, ("%s", holder), (nullptr));
         return false;
     }
+    if (!take_claim(element)) {
+        return false;
+    }
     if (const int rc = nxs::cam::write_session_record(_file.port, _file.link, nxs::cam::SESSION_GSTREAMER, _at);
         rc != 0) {
         GST_ELEMENT_ERROR(element, RESOURCE, OPEN_WRITE,
                           ("%s: the session's record did not write (%s)", link_name().c_str(), errno_text(rc)),
                           (nullptr));
+        release_claim();
         return false;
     }
     _recorded = true;
 
     return true;
+}
+
+bool LinkSource::take_claim(GstElement *const element) {
+    char holder[NXS_CLAIM_LINE_LEN]{};
+    const int rc = take_link_claim(_file.port, _file.link, holder);
+    if (rc == -EBUSY) {
+        GST_ELEMENT_ERROR(element, RESOURCE, BUSY,
+                          ("%s is held by %s: stop it, then run this again", link_name().c_str(), holder), (nullptr));
+        return false;
+    }
+    if (rc == -EACCES) {
+        // The store's claims are the operator's alone, whom `nxs install` set up.
+        GST_ELEMENT_ERROR(element, RESOURCE, OPEN_WRITE,
+                          ("%s: the store's claims are another user's: run the pipeline as the user who runs nxs",
+                           link_name().c_str()), (nullptr));
+        return false;
+    }
+    if (rc != 0) {
+        GST_ELEMENT_ERROR(element, RESOURCE, OPEN_WRITE,
+                          ("%s: the link's claim did not take (%s)", link_name().c_str(), errno_text(rc)), (nullptr));
+        return false;
+    }
+    _claimed = true;
+
+    return true;
+}
+
+void LinkSource::release_claim() {
+    if (!_claimed) {
+        return;
+    }
+    if (const int rc = release_link_claim(_file.port, _file.link); rc != 0) {
+        GST_WARNING("%s: the link's claim did not release (%s)", link_name().c_str(), errno_text(rc));
+    }
+    _claimed = false;
 }
 
 void LinkSource::record_controls(GstElement *const element) {
@@ -516,9 +609,10 @@ bool LinkSource::open_session(GstElement *const element) {
         return false;
     }
     _first_frame.emplace(_file, nxs::cam::boot_clock_ns(), GST_CLOCK_TIME_IS_VALID(_period) ? _period : 0);
-    // The share ends the session's record with the session.
-    _share = new SessionShare(session, _file.port, _file.link, _at);
+    // The share ends the session's record and its claim with the session.
+    _share = new SessionShare(session, _file.port, _file.link, _at, _claimed);
     _recorded = false;
+    _claimed = false;
     if (_memory != Memory::COPY) {
         _dmabufs = gst_dmabuf_allocator_new();
     }
@@ -530,10 +624,10 @@ template<typename Open>
 bool LinkSource::start_alone(GstElement *const element, Open &&open, nxs_frames *&session) {
     nxs::cam::LoneOutcome outcome{};
     const int rc = nxs::cam::start_link(_file, open, outcome);
-    // Another camera's park is a soft step: each that failed is one warning, and the start went on.
-    for (const char *const unparked: outcome.unparked) {
-        if (unparked[0] != '\0') {
-            GST_ELEMENT_WARNING(element, RESOURCE, WRITE, ("%s: %s", link_name().c_str(), unparked), (nullptr));
+    // Another camera's park and the start's mark are soft steps: each that failed is one warning.
+    for (const char *const warned: outcome.warned) {
+        if (warned[0] != '\0') {
+            GST_ELEMENT_WARNING(element, RESOURCE, WRITE, ("%s: %s", link_name().c_str(), warned), (nullptr));
         }
     }
     if (rc == 0 || outcome.opened < 0) {
@@ -566,6 +660,9 @@ bool LinkSource::negotiate(GstBaseSrc *const src) {
         return true;
     }
     GstElement *const element = GST_ELEMENT(src);
+    if (!open_pending(element)) {
+        return false;
+    }
     while (true) {
         if (!_first_held) {
             const GstFlowReturn flow = take_first(element);
@@ -620,6 +717,12 @@ GstFlowReturn LinkSource::next_frame(GstElement *const element, nxs_frame &frame
     uint64_t silent = 0;
     const int64_t asked = monotonic_ns();
     while (!_flushing.load()) {
+        if (!_attached && nxs::cam::starts_alone(_file) && nxs::cam::rejoin_asked(_file.port, _file.link)) {
+            if (!rejoin(element)) {
+                return GST_FLOW_ERROR;
+            }
+            continue;
+        }
         _share->drain();
         const int rc = nxs_frames_next(_share->session(), WAIT_NS, &frame);
         if (rc == 0) {
@@ -738,6 +841,24 @@ void LinkSource::delivered(GstElement *const element, const int64_t asked_ns) {
     post_info(element, GST_RESOURCE_ERROR_READ, "%s: frames again after %lld s", link_name().c_str(),
               static_cast<long long>((monotonic_ns() - asked_ns + NS_PER_S / 2) / NS_PER_S));
     _waiting = false;
+}
+
+void LinkSource::count_lost(GstElement *const element, const nxs_frame &frame) {
+    // A session that takes its frames whatever downstream does replaces those downstream did not take, and the
+    // capture numbers frames it never hands out: the gap alone does not tell the two apart.
+    if (_numbered && frame.index > _last_number + 1) {
+        const uint64_t gap = frame.index - _last_number - 1;
+        if (_lost == 0) {
+            GST_ELEMENT_WARNING(element, RESOURCE, READ,
+                                ("%s: a gap of %" G_GUINT64_FORMAT " in the frames' numbers: downstream is slower "
+                                 "than the link, or the capture did not hand those frames out",
+                                 link_name().c_str(), gap),
+                                (nullptr));
+        }
+        _lost += gap;
+    }
+    _last_number = frame.index;
+    _numbered = true;
 }
 
 void LinkSource::restreamed(GstElement *const element) {

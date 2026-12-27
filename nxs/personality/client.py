@@ -1,17 +1,15 @@
 """Transport-independent NXS client SDK. `NxsClient` is the contract every
 transport implements; transports supply the primitives, this layer the shared
 procedures: sample decoding, descriptor re-sync, stream dispatch."""
-import struct
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from nxs._generated_constants import Calibration as CalConstants
 from nxs._generated_constants import FieldSemantics
 from nxs._generated_constants import NxsMap
 from nxs._generated_constants import RunnerStates
-from nxs.personality.click_facts import is_decodable, parse_sample
+from nxs.personality.click_facts import is_calibrated, is_decodable, parse_sample
 
 from nxs.personality.device_errors import (
     CALIB_ERR_REASON, CAM_VERDICT_REASON, COMMISSION_ERR_REASON, DFU_ERR_REASON, DeviceRefused,
@@ -23,12 +21,13 @@ from nxs.personality.capabilities import (
     ADDR_UNSET, CAL_VECTORS, CAN_BITRATE_PROFILES,
     CAN_TERM_OFF, CAN_TERM_ON, CAN_TERM_UNSET, COMMISSION_TOPICS,
     CalibrationRecord, CamRunState, NODE_ID_ANONYMOUS, NODE_ID_MAX,
-    ROTATION_NAMES, SCALAR_TOPIC_SPAN, SUBJECT_ID_MAX, SupportsBitTiming,
+    ROTATION_NAMES, RUNNING_SOCKET, SCALAR_TOPIC_SPAN, SUBJECT_ID_MAX, SupportsBitTiming,
     SupportsCalibration, SupportsCameraRun, SupportsCanTermination,
     SupportsCommissioning, SupportsEgressDecimation, SupportsFaultCounters,
     SupportsIdentify, SupportsRecovery, SupportsSampleFifo, SupportsSocketPeek,
     SupportsTimeSync, rotation_code, rotation_name, validate_can_bitrate, validate_can_term,
     validate_commission, validate_sample_fifo_depth,)
+from nxs.personality.running_sensor import active_driver_tag, name_tags
 from nxs.personality.firmware import (
     DFU_REBOOT_TIMEOUT_S, FirmwareTooOld, MIN_FIRMWARE, MIN_FIRMWARE_ASSET, Release120Methods,
     await_reachable,
@@ -38,7 +37,7 @@ from nxs import release_1_2_0
 from nxs.time_sync import (
     DRIVER_UP_POLL_S, DRIVER_UP_TIMEOUT_S, PUSH_ECHO_POLL_S,
     PUSH_ECHO_TIMEOUT_S, PUSH_INTERVAL_S, SYNC_LOST_PUSHES,
-    TimeSyncEstimator, await_driver_up,
+    Exchange, TimeSyncEstimator, await_driver_up, bracketed,
     estimate_and_push,)
 
 #: The names the client has always answered to, wherever they now live.
@@ -112,38 +111,15 @@ SUBJECT_BUCKETS = {
     if name != 'NONE'
 }
 
-# Socket sentinel meaning "the running sampling personality" rather than a
-# store socket, as `GetDriverInfo` takes it.
-RUNNING_SOCKET = 0xFF
+# DFU `begin` erases the staging slot before answering, 2.69 s at worst: 110
+# pages at the STM32G491's 24.47 ms page erase (data sheet, Table 46). The
+# begin's bound from its write, libnxs's `DFU_BEGIN_TIMEOUT_MS`.
+DFU_ERASE_TIMEOUT_S = 8.192
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# DFU `begin` erases the staging slot before answering, about 2.5 s; 2x margin.
-DFU_ERASE_TIMEOUT_S = 5.0
-
-# Store commands (save, delete, clear, identity commit) program flash on the
-# same frozen-MCU terms, less of it.
-STORE_CMD_TIMEOUT_S = 2.0
+# The wait libnxs gives a store command on either transport, a save, a delete,
+# a store clear, a persist (the commissioning commit) and a calibration save
+# (`PodBase::STORE_CMD_TIMEOUT_MS`): the pod answers once its flash write ends.
+STORE_CMD_TIMEOUT_S = 32.768
 
 #: The peek refusals that name the image a socket holds, by the pod's errno,
 #: as what a pod holds there: the socket is taken, and a reinstall replaces it.
@@ -154,34 +130,17 @@ STALE_PEEKS = {ERRNO_ENOTSUP: "of another format version", ERRNO_EBADF: "that do
 CAL_READ_ATTEMPTS = 5
 
 CAL_REFRESH_S = 2.0
-"""Streaming-side probe cadence of the calibration epoch, so a running stream
-reloads its decode record when the bank moves underneath it."""
+"""Streaming-side probe cadence of the calibration epoch and the `orientation` row, so a running stream
+reloads its decode record when either moves underneath it."""
 
+POD_SILENCE_S = 2.0
+"""How long an NXS Pod sends no sample before its stream takes it for one that may be another."""
 
+COUNT_SPAN = 1 << 16
+"""The numbers a sample's count runs through before it begins again at 0."""
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+COUNT_LOST_MAX = 1024
+"""The most samples lost across that wrap. A count that went back by more than their step began anew."""
 
 
 def peek_socket(transport, socket: int):
@@ -287,53 +246,93 @@ class Sample:
         return self.values.get(name, default)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def runner_state_name(code: int) -> str:
     """The runner state's name, or the bare code for one this SDK does not know."""
     return RunnerStates.RunnerState._NAMES.get(code, str(code))
 
 
+class _Applied:
+    """The calibration a running stream decodes its samples with: the record, the `orientation` code it composes
+    and the running sensor's tag.
+
+    A read answers with a value, with the word that there is none, or it raises. Only the first two change what
+    the stream holds, since a vector in the sensor's own axes looks as good as a turned one. The epoch and the row
+    are both read, since a commit of the row moves no epoch. An epoch counts from the pod's boot, so another pod's
+    reads the same number. The calibration is therefore read whole again (`doubt`) at each sign that the pod may
+    have changed: its count began anew, it was silent, a read failed. New descriptors are another personality's,
+    whose sensor may be another one, so what is held ends with the old ones (`forget`)."""
+
+    def __init__(self, client: "NxsClient", fields: List[dict]):
+        self._client = client
+        self._held: Optional[Tuple[Optional[CalibrationRecord], int]] = None
+        self._refusal: Optional[Exception] = None
+        self._epoch: Optional[int] = None
+        self._count = 0
+        self.doubt()
+        if is_calibrated(fields):
+            self._look()
+        self._heard = time.monotonic()
+
+    def doubt(self) -> None:
+        """Have the next look read the calibration whole, and hold what there is until it did."""
+        self._doubted, self._due = True, 0.0
+
+    def forget(self) -> None:
+        """Hold nothing, and have the next look read the calibration of the personality that runs now."""
+        self._held = None
+        self.doubt()
+
+    def terms(self, count: int, fields: List[dict]) -> Tuple[Optional[CalibrationRecord], int]:
+        """The record and the sensor's tag for the sample `count` of `fields`, as `parse_sample` takes them. Fields
+        that no calibration touches, as a pressure or a position, have none read. Where nothing is held it reads
+        once more, since one lost answer costs no stream, then raises the refusal."""
+        if not is_calibrated(fields):
+            return None, 0
+        self._follow(count)
+        if self._held is None:
+            self._look()
+        if self._held is None:
+            raise self._refusal
+
+        return self._held
+
+    def _follow(self, count: int) -> None:
+        """Bring the calibration up to the sample `count`, before that sample's decode."""
+        now = time.monotonic()
+        anew = count < self._count and (count - self._count) % COUNT_SPAN > COUNT_LOST_MAX
+        if anew or now - self._heard > POD_SILENCE_S:
+            self.doubt()
+        if now >= self._due:
+            self._look()
+        # A look that waited for a lost answer is no silence of the pod.
+        self._count, self._heard = count, time.monotonic()
+
+    def _look(self) -> None:
+        """Read the calibration whole where its epoch moved or it is in doubt, and else the row alone."""
+        try:
+            epoch = None if self._doubted else self._client.read_cal_epoch()
+            stands = not self._doubted and epoch == self._epoch
+            held = self._client._turned(self._held) if stands else None
+            self._held = self._client._stream_calibration() if held is None else held
+            self._epoch, self._doubted = epoch, False
+        except Exception as refusal:
+            self._doubted, self._refusal = True, refusal
+            if self._held is None and not self._client._CALIBRATION_SERVED:
+                self._held = None, 0
+        self._due = time.monotonic() + CAL_REFRESH_S
+
+    @property
+    def orientation(self) -> Optional[int]:
+        """The code the vectors are turned by, None with no record."""
+        return self._held[0].orientation if self._held and self._held[0] else None
+
+
 class NxsClient(Release120Methods, ABC):
     """The transport-independent NXS control + streaming contract."""
+
+    #: Whether each device of the client serves a calibration, so a stream that cannot read it hands out no sample.
+    #: A client written against this interface may serve none, and its stream then goes on uncorrected.
+    _CALIBRATION_SERVED = False
 
     def __init__(self):
         self._streaming = False
@@ -342,8 +341,7 @@ class NxsClient(Release120Methods, ABC):
         self._poll_fields: Optional[List[dict]] = None
         self._poll_token: int = 0
         self._time_sync = TimeSyncEstimator()
-        self._poll_cal: Optional[CalibrationRecord] = None
-        self._poll_name: Optional[str] = None
+        self._applied: Optional[_Applied] = None
 
     # ── Context management ────────────────────────────────
     def __enter__(self):
@@ -382,16 +380,14 @@ class NxsClient(Release120Methods, ABC):
         serves no time surface (transports with one override)."""
         return None
 
+    def time_exchange(self) -> Optional[Exchange]:
+        """The device's clock read between two host stamps, None where no read answers."""
+        return bracketed(self.read_device_time_us)
+
     def time_sync_ping(self) -> bool:
-        """One two-way sync exchange: bracket a device-clock read with host
-        stamps and feed the estimator. False when the transport has no time surface."""
-        t0 = time.monotonic_ns()
-        device_us = self.read_device_time_us()
-        t1 = time.monotonic_ns()
-        if device_us is None:
-            return False
-        self._time_sync.observe(t0, t1, device_us)
-        return True
+        """One two-way sync exchange (`TimeSyncEstimator.exchange`). False when the
+        transport has no time surface."""
+        return self._time_sync.exchange(self.time_exchange)
 
     def disconnect_message(self) -> str:
         """Human-readable reason for a dropped link; only meaningful when
@@ -567,48 +563,27 @@ class NxsClient(Release120Methods, ABC):
                      max_silence_s: Optional[float] = None) -> Iterator[Sample]:
         """Yield decoded `Sample`s until streaming is stopped. ``max_silence_s``
         returns after that long without a sample, and ``calibrated`` composes
-        the served calibration record into the values."""
+        the served calibration record into the values. A stream of vectors or angles
+        whose calibration does not read raises instead of handing out a sample."""
         if not self._streaming:
             self.start_stream()
         try:
             token, fields = self._load_fields()
-            calibration, active_tag = (self._load_calibration()
-                                       if calibrated else (None, 0))
-            prev_seq = None
-            cal_epoch = None
-            next_cal_check = time.monotonic() + CAL_REFRESH_S
-            last_sample = time.monotonic()
-            while self._streaming:
-                item = self._next_raw(timeout)
-                if item is None:
-                    if (max_silence_s is not None
-                            and time.monotonic() - last_sample >= max_silence_s):
-                        return
-                    continue
-                last_sample = time.monotonic()
-                # The bank can move with no descriptor change, so the epoch is
-                # probed on a slow clock; a refused probe waits for the next tick.
-                if calibrated and time.monotonic() >= next_cal_check:
-                    next_cal_check = time.monotonic() + CAL_REFRESH_S
-                    try:
-                        epoch = self.read_cal_epoch()
-                    except Exception:
-                        epoch = cal_epoch
-                    if epoch is not None and epoch != cal_epoch:
-                        # The first observation reloads too: the bank may have
-                        # moved since the startup read.
-                        cal_epoch = epoch
-                        calibration, active_tag = self._load_calibration()
+            applied = _Applied(self, fields) if calibrated else None
+            self._applied = applied or self._applied
+            prev_seq, due = 0, time.monotonic() + CAL_REFRESH_S
+            for item in self._raw_samples(timeout, max_silence_s):
                 # Descriptors change only on a VM restart, which resets seq, so
-                # the RPC-backed token is re-checked on that backward jump.
+                # the RPC-backed token is re-checked on that backward jump, and
+                # on the slow clock for a new count that is past the old one.
                 count = item[0]
-                if token == -1 or (prev_seq is not None and count < prev_seq):
-                    prev_token = token
-                    token, fields = self._refreshed_fields(token, fields)
-                    if calibrated and token != prev_token:
-                        calibration, active_tag = self._load_calibration()
+                if token == -1 or count < prev_seq:
+                    token, fields = self._refreshed(token, fields, applied)
+                elif time.monotonic() >= due:
+                    token, fields = self._looked(token, fields, applied)
+                    due = time.monotonic() + CAL_REFRESH_S
                 prev_seq = count
-                yield self._decode(item, fields, calibration, active_tag)
+                yield self._decode(item, fields, applied)
         finally:
             # Best-effort like spin()/host teardown: a disarm that raises
             # on a dead link must not supersede the loop's own exception.
@@ -616,6 +591,17 @@ class NxsClient(Release120Methods, ABC):
                 self.stop_stream()
             except Exception:
                 pass
+
+    def _raw_samples(self, timeout: float, max_silence_s: Optional[float]) -> Iterator[RawSample]:
+        """Each raw sample until streaming is stopped, or until `max_silence_s` passed without one."""
+        last_sample = time.monotonic()
+        while self._streaming:
+            item = self._next_raw(timeout)
+            if item is not None:
+                last_sample = time.monotonic()
+                yield item
+            elif max_silence_s is not None and time.monotonic() - last_sample >= max_silence_s:
+                return
 
     def poll_sample(self, timeout: float = 0.0) -> Optional[Sample]:
         """Single-sample read for multiplexing several clients in one loop: a
@@ -625,28 +611,18 @@ class NxsClient(Release120Methods, ABC):
             self.start_stream()
         if self._poll_fields is None:
             self._poll_token, self._poll_fields = self._load_fields()
-            self._poll_cal, self._poll_name = self._load_calibration()
-            self._poll_cal_epoch = None
-            self._poll_cal_check = time.monotonic() + CAL_REFRESH_S
+            self._applied = _Applied(self, self._poll_fields)
         item = self._next_raw(timeout)
         if item is None:
             return None
-        if time.monotonic() >= self._poll_cal_check:
-            self._poll_cal_check = time.monotonic() + CAL_REFRESH_S
-            try:
-                epoch = self.read_cal_epoch()
-            except Exception:
-                epoch = self._poll_cal_epoch
-            if epoch is not None and epoch != self._poll_cal_epoch:
-                self._poll_cal_epoch = epoch
-                self._poll_cal, self._poll_name = self._load_calibration()
-        prev_token = self._poll_token
-        self._poll_token, self._poll_fields = self._refreshed_fields(
-                self._poll_token, self._poll_fields)
-        if self._poll_token != prev_token:
-            self._poll_cal, self._poll_name = self._load_calibration()
-        return self._decode(item, self._poll_fields, self._poll_cal,
-                            self._poll_name)
+        self._poll_token, self._poll_fields = self._refreshed(self._poll_token, self._poll_fields, self._applied)
+        return self._decode(item, self._poll_fields, self._applied)
+
+    @property
+    def stream_orientation(self) -> Optional[int]:
+        """The mount rotation the running stream turns its vectors by, a `Rotation` code, or None where no
+        stream has read one."""
+        return self._applied.orientation if self._applied else None
 
     def on_sample(self, handler: Callable[[Sample], None]):
         """Register a handler invoked per sample by `spin()`."""
@@ -701,6 +677,25 @@ class NxsClient(Release120Methods, ABC):
             return token, []
         return new_token, new_fields
 
+    def _refreshed(self, token: int, fields: List[dict], applied: Optional[_Applied]) -> Tuple[int, List[dict]]:
+        """The descriptors as `_refreshed_fields` reads them. New ones end the calibration of the old ones."""
+        refreshed = self._refreshed_fields(token, fields)
+        if applied and refreshed[0] != token:
+            applied.forget()
+
+        return refreshed
+
+    def _looked(self, token: int, fields: List[dict], applied: Optional[_Applied]) -> Tuple[int, List[dict]]:
+        """The descriptors at the slow clock of a running stream. No answer keeps them, and 0 is none: it stands for a
+        personality still loading, and over CAN and USB for an answer that was lost."""
+        try:
+            if self._descriptor_token() in (0, token):
+                return token, fields
+        except Exception:
+            return token, fields
+
+        return self._refreshed(token, fields, applied)
+
     def _fields_for(self, _token: int) -> Optional[List[dict]]:
         fields = self.read_outputs()
         if fields is None:
@@ -709,75 +704,24 @@ class NxsClient(Release120Methods, ABC):
         # raw-only samples rather than crashing the stream.
         return fields if is_decodable(fields) else []
 
-    def _decode(self, item: RawSample, fields: List[dict], calibration=None,
-                active_tag: int = 0) -> Sample:
+    def _decode(self, item: RawSample, fields: List[dict], applied: Optional[_Applied]) -> Sample:
         count, raw, timestamp_us, host_ns, hold_ns = item
-        values = (parse_sample(raw, fields, calibration, active_tag)
-                  if fields else {})
+        values = parse_sample(raw, fields, *(applied.terms(count, fields) if applied else ())) if fields else {}
         return Sample(count=count, raw=raw, values=values,
                       timestamp_us=timestamp_us, host_ns=host_ns, hold_ns=hold_ns)
 
-    def _load_calibration(self):
-        """The served record and the running sensor's tag for the decode
-        post-pass, or (None, 0) when no calibration surface is served or the read fails."""
+    def _stream_calibration(self) -> Tuple[Optional[CalibrationRecord], int]:
+        """What a stream decodes the running personality's samples with: the served record and the running sensor's
+        tag, or (None, 0) for a client that serves no record. It raises where a read failed."""
         reader = getattr(self, "read_calibration", None)
         if reader is None:
             return None, 0
-        try:
-            record = reader()
-            return record, active_driver_tag(self, record)
-        except (RuntimeError, OSError, TimeoutError, ValueError,
-                struct.error, DeviceRefused):
-            return None, 0
+        record = reader()
 
+        return record, active_driver_tag(self, record)
 
-def active_driver_tag(transport, record=None) -> int:
-    """The running sensor's identity tag: personality name, bus, latched address.
-    The bus is read, never inferred."""
-    if record is not None and not any(record.personality_tags) and not record.encoder_tag:
-        return 0
-    from nxs.personality.click_facts import driver_tag
-    name = _personality_name(transport)
-    if not name:
-        return 0
-    address = _latched_i2c(transport)
-    return driver_tag(name, _bus_of(transport), address)
-
-
-def _personality_name(transport) -> str:
-    """The running personality's name, empty where none runs or the read fails."""
-    try:
-        return transport.read_personality_name() or ""
-    except Exception:
-        return ""
-
-
-def _latched_i2c(transport) -> int:
-    """The address the running socket latched, 0 for a transport that peeks no socket."""
-    if not isinstance(transport, SupportsSocketPeek):
-        return 0
-    return getattr(transport.read_socket(RUNNING_SOCKET), "i2c_addr", 0) or 0
-
-
-def _bus_of(transport) -> int:
-    """The `bus` capability's current value, 0 where the transport serves none."""
-    for param in (transport.read_capabilities() or []):
-        if param.get("name") == "bus":
-            return int(param.get("current", 0) or 0)
-    return 0
-
-
-"""Default refresh cadence of the resident pushers, seconds."""
-
-"""Pushes that may be lost before the pushed discipline expires."""
-
-
-"""Budget for a personality to load, reset its sensor, and probe after a RUN."""
-
-"""Register-poll spacing while waiting for the personality to come up."""
-
-
-
-
-
-
+    def _turned(self, held: Tuple[Optional[CalibrationRecord], int]
+                ) -> Optional[Tuple[Optional[CalibrationRecord], int]]:
+        """What a stream holds, `held`, by the code the running personality's `orientation` row holds now, None where
+        only a whole read tells: `held` itself for a client that reads no such row beside its record."""
+        return held

@@ -120,15 +120,17 @@ std::string record_error(const std::string &port, const std::string &link, int r
  *
  * @details The frames a second the node delivered, by their stamps, the
  *          frames that arrived in the period, the link's recoveries since
- *          the node started, whether the port Context held the link down
- *          at the period's last frame, whether its frames repeat, and how
- *          its camera follows the node's controls
+ *          the node started, the frames the session never handed in the
+ *          period, by the gaps in their numbers, whether the port Context
+ *          held the link down at the period's last frame, whether its
+ *          frames repeat, and how its camera follows the node's controls
  *          (`nxs::cam::controls_words`), empty where nothing takes them.
  */
 struct Health {
     double delivered_fps;
     uint32_t frames;
     uint32_t recoveries;
+    uint64_t lost{0};
     bool held;
     bool repeating;
     std::string controls;
@@ -200,6 +202,17 @@ public:
     /// One frame arrived, the link `up` or held down.
     void frame(bool up);
 
+    /**
+     * @brief   The arriving frame's number: the gap since the last frame's is
+     *          the frames lost.
+     * @details A gap is frames the node did not take, or frames the capture
+     *          numbered and never handed out. A number at or below the last
+     *          one counts nothing: a session that opens again numbers its
+     *          frames again.
+     * @param   number  The frame's index.
+     */
+    void numbered(uint64_t number);
+
     /// One frame reached the topics, stamped `stamp_ns` on the monotonic clock.
     void delivered(int64_t stamp_ns);
 
@@ -231,6 +244,9 @@ private:
     /// The frames that arrived since the last report, the link up or held down.
     uint32_t _frames{0};
     uint32_t _recoveries{0};
+    /// The frames lost since the last report, and the last frame's number.
+    uint64_t _lost{0};
+    std::optional<uint64_t> _number;
     bool _held{false};
     /// The last period's frames added no interval while the link was up.
     bool _untimed{false};

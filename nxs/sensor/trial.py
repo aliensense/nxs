@@ -10,6 +10,7 @@ that runs nothing, and seeds the declaration with the answer."""
 from typing import Callable, List, Optional, Tuple
 
 from nxs._generated_constants import RunnerStates
+from nxs.personality.capabilities import stated_bus
 from nxs.personality.client import running_socket
 from nxs.image_program import dump
 from nxs.time_sync import activate_driver, run_driver
@@ -84,11 +85,12 @@ def detect(t, report: Callable[[str], None] = lambda line: None) -> Optional[str
     return None
 
 
-def named(client, label: str, report: Callable[[str], None]) -> str:
-    """The click personality the NXS Pod `client` reaches, which runs nothing, is named by (`detect`), by
-    its name in lower case; "" where no sensor answers. `report` takes the trial's lines, the first led
-    by the pod's `label`."""
+def named(client, label: str, report: Callable[[str], None]) -> Tuple[str, str]:
+    """The type of the click personality the NXS Pod `client` reaches, which runs nothing, is named by
+    (`detect`), with the bus it answered on where a declaration has to state it (`stated_bus`); both "" where
+    no sensor answers. `report` takes the trial's lines, the first led by the pod's `label`."""
     report(f"{label}: runs nothing; trying every personality")
+
     name = detect(client, report=lambda line: report(f"  {line}"))
 
-    return (client.read_personality_name() or name).lower() if name else ""
+    return (name, stated_bus(client)) if name else ("", "")

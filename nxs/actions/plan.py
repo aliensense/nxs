@@ -2,15 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """`nxs compose --dry-run` and `--out DIR`: the declaration loaded, its
-roots solved and its generation staged in memory, in the tool, touching no
-file of the store and no holder. The plan names the generation a compose
-would record, or the current one that stands, then each root's image.
+roots solved and its generation staged in memory, in the tool, writing
+nothing, to no file of the store, to no device and to no holder. The plan
+names the generation a compose would record, or the current one that
+stands, then each root's image. A dry run, a rollback's too, reads each
+NXS Pod whose sockets a compose would change and says what it would erase
+or replace there (`losses`). `--out` reads none.
 `--out DIR` writes each root's image, each image it names by its CRC-32
 and the index (`compile.export`), a root whose owner runs on another
 machine among them. A root this machine owns is composed at the facts its
 owner's block reads here, a port whose streams a device describes at the
 read the current generation keeps of that device, refused where none keeps
-one since a dry run reads no device, and each line a plan states is said. A
+one since a plan is composed off no device, and each line a plan states is said. A
 rollback's plan names the generation it would activate. The compose action
 loads, solves and stages through the same functions (`load`, `solve`,
 `stage`, `target`)."""
@@ -20,17 +23,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 from pathlib import Path
-from typing import Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Sequence, Tuple
 
-from nxs import blocks, generations, laws, root_consumers, roots
+from nxs import blocks, generations, laws, root_consumers, roots, store
 from nxs.personality import transports
 from nxs.actions.session import Session
 from nxs.finding import Finding, InfeasibleConfig
 from nxs.install.offer import offer
-from nxs.suite import default_config_path, schema
+from nxs.suite import default_config_path, schema, views
 from nxs.suite.compile import Compiled, compile_roots, export
 from nxs.suite.schema import DeclarationError
-from nxs.version import git_version
+from nxs.version import RELEASE, git_version, parse_version
 
 #: Where a plan's and a compose's lines go.
 Say = Callable[[str], None]
@@ -44,7 +47,7 @@ def plan(session: Session, args: argparse.Namespace) -> int:
     that nothing installed describes refuses with the `nxs install` line, whatever `--yes` answers
     (`install.offer`)."""
     if args.rollback is not None:
-        return _rollback(session.say, args.rollback)
+        return _rollback(session.say, args)
     if offer(args.config or default_config_path(), dry_run=True, say=session.say) != 0:
         return 1
     rig = load(session.say, args.config)
@@ -55,8 +58,45 @@ def plan(session: Session, args: argparse.Namespace) -> int:
     _generation(staged, session.say)
     for name, one in sorted(compiled.items()):
         session.say(_image_line(name, one.composed.image))
+    if args.out is not None:
+        return _export(compiled, args.out, session.say)
 
-    return 0 if args.out is None else _export(compiled, args.out, session.say)
+    return _said(rig, [one.composed for one in compiled.values()], args, session.say)
+
+
+def losses(rig: schema.Rig, composed: Iterable[Any], resident: bool, only: Optional[str] = None,
+           silent: bool = True) -> Iterator[Finding]:
+    """What a compose of `rig`, or of the one pod `only` names, takes from its NXS Pods for good, a finding for each (a
+    block's `would_erase`), and one for a pod that is not read where `silent`. It is the one part of a plan only the
+    device knows, so the device is read, and nothing is written. The rig of another machine is that machine's to ask,
+    and so is a pod behind a root of `composed` whose owner runs there. `resident` says that nxsd runs."""
+    from nxs import holder_roots
+    from nxs.personality import pods
+
+    host = rig.graph.host()
+    if host is None or not holder_roots.runs_here(rig, host.name):
+        return
+    away = {member for root in composed if not holder_roots.runs_here(rig, holder_roots.owner_node(root))
+            for member in root.slices}
+    tried: Dict[str, bool] = {}
+    for pod in pods.of(rig):
+        asked = getattr(blocks.find(pod.module), "would_erase", None)
+        if callable(asked) and pod.name not in away and only in (None, pod.name):
+            yield from asked(pod, resident, tried, silent)
+
+
+def _said(rig: schema.Rig, composed: Iterable[Any], args: argparse.Namespace, say: Say) -> int:
+    """Say the `losses` of the run `args` asks: 0, or 1 with the compose's own line where `--pod` names no device of the
+    declaration."""
+    only = getattr(args, "only_pod", None)
+    if only is not None and only not in rig.graph.nodes:
+        say(f"nxs compose: no NXS Pod named {only!r} in the declaration")
+        return 1
+    with store.none_made():
+        for finding in losses(rig, composed, store.roots_held(), only):
+            say(finding)
+
+    return 0
 
 
 def load(say: Say, config: Optional[str]) -> Optional[schema.Rig]:
@@ -110,6 +150,9 @@ def _solved(rig: schema.Rig, say: Say, live: bool, reads: bool = True) -> Option
         return None
     for line in (line for one in compiled.values() for line in one.composed.lines):
         say(line)
+    for finding in views.findings(rig):
+        # A declared value its block does not take here: the plan runs without it, so nobody else says so.
+        say(finding)
 
     return compiled
 
@@ -137,8 +180,8 @@ def _described(rig: schema.Rig, root: roots.Root, view: roots.RootView, live: bo
                reads: bool = True) -> Dict[str, str]:
     """The root facts of the device that describes the streams of `root`'s port, where the port draws no camera
     (`solve.describer`): read from the device over its routes where `live`, else the read the current generation
-    keeps (`describing.kept`), else, where `reads`, from the device. {} for any other port. A dry run touches no
-    bus (`reads` false), so where no generation keeps a read it refuses the port (`blocks.Refused`), naming the
+    keeps (`describing.kept`), else, where `reads`, from the device. {} for any other port. A dry run reads no
+    streams (`reads` false), so where no generation keeps a read it refuses the port (`blocks.Refused`), naming the
     compose that reads the device. A host without the camera family draws no camera, and so no describer."""
     from nxs import packages
     from nxs.personality import _libnxs_device
@@ -167,8 +210,8 @@ def _camera_described(rig: schema.Rig, root: roots.Root, view: roots.RootView, l
                             root.name)
     where = f"{root.owner}.{root.port}"
     if found is None and not reads:
-        raise blocks.Refused(f"{where}: {who} describes its streams, and a dry run reads no device", ["nxs compose"],
-                             where=where)
+        raise blocks.Refused(f"{where}: {who} describes its streams, and a dry run does not read it for them",
+                             ["nxs compose"], where=where)
     if found is None:
         device = next((pod for pod in pods.of(rig) if pod.name == who), schema.PodSpec(name=who, module="", links=[]))
         found = describing.read(device, where, transports.open_cyphal)
@@ -194,22 +237,34 @@ def stage(rig: schema.Rig, compiled: Dict[str, Compiled], say: Say) -> Optional[
 
 def target(say: Say, rollback: int) -> Optional[generations.Generation]:
     """The generation `--rollback` names, the one before the current for ROLLBACK_PREVIOUS; None with its
-    refusal said where none is current, none is kept by that number, or either was recorded by an earlier
-    release."""
+    refusal said where none is current, none is kept by that number, or an earlier release recorded it
+    (`_foreign`)."""
     now = generations.current()
     if now is None:
-        say(Finding("nxs", "no generation to roll back from", ["nxs compose"]))
+        say(generations.left_behind("nxs") or Finding("nxs", "no generation to roll back from", ["nxs compose"]))
         return None
     kept = generations.every()
     found = (generations.before(now) if rollback == ROLLBACK_PREVIOUS
              else next((one for one in kept if one.id == rollback), None))
     refused = generations.earlier(generation=now) or (
-        generations.earlier(generation=found) if found is not None else _missing(now, rollback, kept))
+        _foreign(found) if found is not None else _missing(now, rollback, kept))
     if refused is not None:
         say(f"nxs: {refused}")
         return None
 
     return found
+
+
+def _foreign(generation: generations.Generation) -> Optional[str]:
+    """The line of `generation` where an earlier release recorded it. Its images fit that release's tool: this one counts
+    a port's frames at another place of the bring-up and lays the frame library elsewhere, so a rollback would park the
+    port half-way. Every other reader takes such a generation as long as its layout reads, since a host just updated
+    runs on one until its first compose."""
+    recorded = generation.record().get("release")
+    if recorded is not None and parse_version(recorded)[:2] < parse_version(RELEASE)[:2]:
+        return generations.earlier_line(generation)
+
+    return generations.earlier(generation=generation)
 
 
 def _missing(now: generations.Generation, rollback: int, kept: Sequence[generations.Generation]) -> str:
@@ -219,24 +274,32 @@ def _missing(now: generations.Generation, rollback: int, kept: Sequence[generati
     return f"no generation {rollback} (kept: {', '.join(str(one.id) for one in kept)})"
 
 
-def _rollback(say: Say, rollback: int) -> int:
+def _rollback(say: Say, args: argparse.Namespace) -> int:
     """The plan of a rollback: the generation it would activate, its declaration's hash, each root's image."""
-    found = target(say, rollback)
+    found = target(say, args.rollback)
     if found is None:
         return 1
     say(f"generation {found.id} would be activated, its declaration "
         f"{(found.record().get('declaration') or {}).get('sha256', '')[:8]}")
     for name in found.roots():
-        say(_image_line(name, found.image(name)))
+        say(_image_line(name, found.root(name).image))
+    try:
+        rig = schema.load(str(found.declaration_file()))
+    except (OSError, DeclarationError) as refused:
+        say(Finding(f"generation {found.id}", f"its declaration does not read: {refused}",
+                    ["nxs describe --generations"]))
+        return 1
 
-    return 0
+    return _said(rig, [found.root(name) for name in found.roots()], args, say)
 
 
 def _generation(staged: generations.Staged, say: Say) -> None:
-    """The generation a compose of `staged` would record, or the current one that stands where it holds the same."""
+    """The generation a compose of `staged` would record, with the one that runs, or the one the compose compares
+    against that stands where it holds the same: the generation that waits for the boot a compose stopped for,
+    else the current one (`generation.record`)."""
     now = generations.current()
-    if generations.same(staged, now):
-        say(f"generation {now.id} would stand: nothing changed")
+    if generations.same(staged, compared := generations.waiting() or now):
+        say(f"generation {compared.id} would stand: the declaration did not change")
         return
     number = max([one.id for one in generations.every()], default=0) + 1
     say(f"generation {number} would be recorded" + (f" (generation {now.id} runs)" if now is not None else ""))

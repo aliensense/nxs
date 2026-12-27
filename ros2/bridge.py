@@ -18,15 +18,18 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from nxs.finding import LockRefused
 from nxs.version import RELEASE, RELEASE_VALUE, is_earlier_interface, reads_release, release_text
 
 import yaml
+from nxs.store import load_yaml
 
+from nxs import _libnxs_consumer as consumer
 from nxs import store
-from nxs.personality.client import PUSH_INTERVAL_S, SupportsTimeSync, estimate_and_push
+from nxs.personality.client import (
+    PUSH_INTERVAL_S, SupportsEgressDecimation, SupportsTimeSync, estimate_and_push, rotation_name,)
 from nxs._generated_constants import GpsTime
 from .semantics import (
     ACCEL_AXES, COVARIANCE_TYPE_DIAGONAL_KNOWN, COVARIANCE_TYPE_UNKNOWN,
@@ -91,7 +94,7 @@ def build_viz_rviz_config(pods: List[PodPlan],
     (`PodPlan.topic`). Returns the file's path."""
     base_path = os.path.join(os.path.dirname(__file__), "launch", "nxs_bridge.rviz")
     with open(base_path) as f:
-        cfg = yaml.safe_load(f)
+        cfg = load_yaml(f)
     displays = cfg["Visualization Manager"]["Displays"]
     for pod in pods:
         displays.append({
@@ -156,8 +159,10 @@ class _RclpyRuntime:
     def __init__(self):
         import rclpy
         from rclpy.qos import qos_profile_sensor_data
+        from rclpy.signals import SignalHandlerOptions
         self._rclpy = rclpy
-        rclpy.init()
+        # rclpy's own SIGTERM handler ends its context and not the process: a stop ahead of `heard_stops` would be lost.
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         self._qos = qos_profile_sensor_data
         self._nodes = []
 
@@ -180,8 +185,7 @@ class _RclpyRuntime:
         for node in self._nodes:
             node.destroy_node()
         self._nodes = []
-        # Under `ros2 launch`, rclpy's SIGINT handler shuts the context
-        # down before this runs; a second shutdown raises RCLError.
+        # The shutdown of a context that is down already raises RCLError.
         if self._rclpy.ok():
             self._rclpy.shutdown()
         self._rclpy = None
@@ -533,8 +537,15 @@ def _lock_refusal(holder: str, name) -> str:
 READ_RETRY_BACKOFF_S = 2.0
 READ_RETRY_MAX_S = 30.0
 SYNC_PING_INTERVAL_S = 1.0
+#: The clock reads a push makes over CAN and USB, where the pod sends its samples and no stream reads its clock.
+CYPHAL_PUSH_PINGS = 8
 #: How long the publisher waits for a sample while it holds none.
 IDLE_WAIT_S = 0.5
+#: The most each step of the bridge's end waits: the time discipline, the streams, the readers and the clients' close.
+#: The four stay under the grace the bridge's holder gives a stop (`nxs.row_bounds.GRACE_MS`).
+END_STEP_S = 1.0
+#: Between two reports of the samples bridged to the holder that started the bridge (`nxs_consumer.h`).
+REPORT_PERIOD_S = 1.0
 
 
 def _monotonic_ns() -> int:
@@ -577,80 +588,83 @@ class _Pacer:
 
 
 def _discipline(clients: list, bridge: Ros2Bridge, detached: List[bool],
-                stop: threading.Event, failing: Optional[List[bool]] = None) -> None:
+                stop: threading.Event, failing: List[bool]) -> None:
     """The time discipline of a bridged run: each pod's sync ping and its
     offset push, each on its own cadence, warned once per fault while the
     recording still runs. It runs on a thread of its own: a push waits for
     the pod's echo, and the publisher never waits on the bus. A pod whose
     stream fails (`failing`) is left alone until its stream answers again."""
-    failing = failing if failing is not None else [False] * len(clients)
-    last_ping = last_push = time.monotonic()
+    pods = [(i, client, bridge.pod_frame(i)) for i, client in enumerate(clients)]
+    takes_time = [isinstance(client, SupportsTimeSync) for client in clients]
     ping_warned = [False] * len(clients)
     push_warned = [False] * len(clients)
+    last_ping = last_push = time.monotonic()
     while not stop.wait(max(0.0, min(last_ping + SYNC_PING_INTERVAL_S,
                                      last_push + PUSH_INTERVAL_S) - time.monotonic())):
         now = time.monotonic()
         if now - last_ping >= SYNC_PING_INTERVAL_S:
             last_ping = now
-            for i, client in enumerate(clients):
-                if failing[i]:
-                    continue
-                try:
-                    client.time_sync_ping()
-                    ping_warned[i] = False
-                except Exception as e:
-                    # The silent-pod warning only fires when samples stop; an RPC
-                    # path that dies while samples keep flowing would never trip it.
-                    if not ping_warned[i]:
-                        ping_warned[i] = True
-                        log.warning("%s: time-sync ping failed (%s) — "
-                                    "timestamps will drift until it "
-                                    "recovers", bridge.pod_frame(i), e)
+            for i, client, frame in pods:
+                if not failing[i]:
+                    ping_warned[i] = _ping(client, frame, ping_warned[i])
         # Star-topology discipline: push each pod's offset down on
         # the shared cadence so devices stay synced while it runs.
         if now - last_push >= PUSH_INTERVAL_S:
             last_push = now
-            for i, client in enumerate(clients):
-                if not isinstance(client, SupportsTimeSync) or detached[i] or failing[i]:
-                    continue
-                try:
-                    estimate_and_push(client, pings=0)
-                    push_warned[i] = False
-                except Exception as e:
-                    # Against a standing refusal the device's validity window lapses
-                    # and discipline is gone, so say it once.
-                    if not push_warned[i]:
-                        push_warned[i] = True
-                        log.warning("%s: time-sync push failed (%s) — "
-                                    "device discipline lapses if this "
-                                    "persists", bridge.pod_frame(i), e)
+            for i, client, frame in pods:
+                if takes_time[i] and not (detached[i] or failing[i]):
+                    push_warned[i] = _push(client, frame, push_warned[i])
+
+
+def _ping(client, frame: str, warned: bool) -> bool:
+    """Read the pod's clock for the stamps of its samples. Whether the read failed, said where `warned` says that the
+    one before it did not."""
+    try:
+        if client.time_sync_ping():
+            return False
+        fault = "a read of the NXS Pod's clock got no answer. The stamps go on from the reads before it"
+    except Exception as e:
+        # The silent-pod warning only fires when samples stop; an RPC
+        # path that dies while samples keep flowing would never trip it.
+        fault = f"time-sync ping failed ({e}) — timestamps will drift until it recovers"
+    if not warned:
+        log.warning("%s: %s", frame, fault)
+
+    return True
+
+
+def _push(client, frame: str, warned: bool) -> bool:
+    """Push the host's time to the pod. Whether the push failed, said as `_ping` says it."""
+    try:
+        # An I²C stream feeds the library's fit with each read of the samples.
+        pushed = isinstance(client, SupportsEgressDecimation)
+        estimate_and_push(client, pings=CYPHAL_PUSH_PINGS if pushed else 0)
+    except Exception as e:
+        # Against a standing refusal the device's validity window lapses
+        # and discipline is gone, so say it once.
+        if not warned:
+            log.warning("%s: time-sync push failed (%s) — device discipline lapses if this persists", frame, e)
+        return True
+
+    return False
 
 
 def _publish(q: queue.Queue, threads: list, clients: list, bridge: "Ros2Bridge", pacer: "_Pacer",
-             stop: threading.Event, count: Optional[int]) -> int:
+             stops: List[int], count: Optional[int]) -> int:
     """The publisher's loop of `run_bridge`: each sample published at its
-    release until `count` samples, every reader's end, or `stop`; the samples
-    bridged."""
+    release until `count` samples, every reader's end, or a signal in `stops`;
+    the samples bridged."""
     samples = 0
+    reported = time.monotonic()
     last_seen = [time.monotonic()] * len(clients)
     warned = [False] * len(clients)
     bound_shown = [False] * len(clients)
-    while (count is None or samples < count) and not stop.is_set():
+    while (count is None or samples < count) and not stops:
         wait = pacer.wait_s(_monotonic_ns())
-        try:
-            idx, sample = q.get(timeout=IDLE_WAIT_S if wait is None else wait)
-            pacer.add(idx, sample, _monotonic_ns())
-        except queue.Empty:
-            if wait is None:
-                if not any(th.is_alive() for th in threads) and q.empty():
-                    break
-                now = time.monotonic()
-                for i, seen in enumerate(last_seen):
-                    if not warned[i] and now - seen > SILENT_POD_WARN_S:
-                        warned[i] = True
-                        log.warning("%s: no samples for %.0f s",
-                                    bridge.pod_frame(i), now - seen)
-                continue
+        if not _received(q, pacer, wait) and wait is None:
+            if _idle(threads, q, bridge, last_seen, warned):
+                break
+            continue
         due = pacer.take(_monotonic_ns())
         if due is None:
             continue
@@ -659,43 +673,82 @@ def _publish(q: queue.Queue, threads: list, clients: list, bridge: "Ros2Bridge",
         samples += 1
         last_seen[idx] = time.monotonic()
         warned[idx] = False
-        # One-shot sync banner, deferred until the estimator has a bound;
-        # transports without a time surface observe on the sample polls.
-        if not bound_shown[idx]:
-            if bound := clients[idx].get_time_sync().bound_us():
-                bound_shown[idx] = True
-                print(f"time sync {bridge.pod_frame(idx)}: "
-                      f"±{bound / 1000.0:.2f} ms", flush=True)
+        reported = _reported(samples, last_seen[idx], reported)
+        _show_bound(clients[idx], bridge, idx, bound_shown)
     return samples
 
 
-@contextlib.contextmanager
-def _stopping(stop: threading.Event):
-    """SIGINT and SIGTERM set `stop` for the block, on the main thread, the
-    handlers before it back after it; elsewhere the block runs as it is."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    for sig in before:
-        signal.signal(sig, lambda signum, frame: stop.set())
+def _received(q: queue.Queue, pacer: "_Pacer", wait: Optional[float]) -> bool:
+    """A sample taken from the readers' queue onto `pacer` within `wait`, the seconds to the pacer's next
+    release, or within `IDLE_WAIT_S` while it holds none; False where none came."""
     try:
-        yield
-    finally:
-        for sig, handler in before.items():
-            signal.signal(sig, handler)
+        idx, sample = q.get(timeout=IDLE_WAIT_S if wait is None else wait)
+    except queue.Empty:
+        return False
+    pacer.add(idx, sample, _monotonic_ns())
+
+    return True
+
+
+def _idle(threads: list, q: queue.Queue, bridge: "Ros2Bridge", last_seen: List[float], warned: List[bool]) -> bool:
+    """True where every reader ended and the queue is empty; else each pod silent past `SILENT_POD_WARN_S`
+    warned once, and False."""
+    if not any(th.is_alive() for th in threads) and q.empty():
+        return True
+    now = time.monotonic()
+    for i, seen in enumerate(last_seen):
+        if not warned[i] and now - seen > SILENT_POD_WARN_S:
+            warned[i] = True
+            log.warning("%s: no samples for %.0f s",
+                        bridge.pod_frame(i), now - seen)
+
+    return False
+
+
+def _reported(samples: int, now: float, reported: float) -> float:
+    """The time of the last report of the samples bridged, a report made at `now` where `REPORT_PERIOD_S` has
+    passed since `reported`. A report follows a sample, so its count has always moved: a pod that falls silent
+    is the bridge's own warning, and the holder reads no standing count as its resource silent."""
+    if now - reported < REPORT_PERIOD_S:
+        return reported
+    consumer.report(True, 0, samples)
+
+    return now
+
+
+def _show_bound(client, bridge: "Ros2Bridge", idx: int, bound_shown: List[bool]) -> None:
+    """The pod's one-shot sync banner, deferred until the estimator has a bound; transports without a time
+    surface observe on the sample polls."""
+    if not bound_shown[idx]:
+        if bound := client.get_time_sync().bound_us():
+            bound_shown[idx] = True
+            print(f"time sync {bridge.pod_frame(idx)}: "
+                  f"±{bound / 1000.0:.2f} ms", flush=True)
+
+
+def heard_stops() -> List[int]:
+    """The list that each SIGINT and SIGTERM enters from here to the process's
+    end. A stop comes twice, from the holder and from the bridge's start, and
+    the second one may come inside the first one's handler or in the bridge's
+    end, which it must not cut short. So the handler takes no lock, as that of
+    a `threading.Event` would wait there for its own thread, and no handler
+    from before comes back."""
+    stops: List[int] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda signum, frame: stops.append(signum))
+    return stops
 
 
 def run_bridge(clients: list, bridge: Ros2Bridge,
                count: Optional[int] = None,
-               queue_size: int = 1024) -> int:
+               queue_size: int = 1024,
+               stops: Sequence[int] = ()) -> int:
     """Fan samples from every client into the bridge until `count` samples are
-    bridged, every source ends, or a stop signal lands. One reader thread per
+    bridged, every source ends, or a signal enters `stops` (`heard_stops`). One reader thread per
     client feeds a bounded queue, the calling thread publishes each sample at
     its release (`_Pacer`), and a thread of its own keeps the time discipline.
-    On the main thread SIGINT and SIGTERM end the loop at its next wait
-    (`_stopping`): an exception raised inside the queue's wait would leave
-    its lock released twice."""
+    A stop ends the loop at its next wait: an exception raised inside the
+    queue's wait would leave its lock released twice."""
     # The default 5 ms GIL switch interval quantizes every handoff between
     # the reader threads and the publisher; a sub-millisecond one interleaves them.
     prev_switch = sys.getswitchinterval()
@@ -708,41 +761,10 @@ def run_bridge(clients: list, bridge: Ros2Bridge,
     # The pods whose stream fails, which the time discipline leaves alone.
     failing = [False] * len(clients)
 
-    def read(idx: int, client):
-        # A reader outlives transient transport faults: an error disarms the
-        # iterator and the retry re-arms the stream; a clean end ends the reader.
-        failures = 0
-        while not stop.is_set():
-            try:
-                for sample in client.iter_samples(timeout=0.5):
-                    failures = 0
-                    failing[idx] = False
-                    if stop.is_set():
-                        break
-                    while not stop.is_set():
-                        try:
-                            q.put((idx, sample), timeout=0.2)
-                            break
-                        except queue.Full:
-                            continue
-                if not stop.is_set():
-                    return
-            except Exception as e:
-                if (foreign := foreign_release(client)) is not None:
-                    detached[idx] = True
-                    log.warning("%s: speaks the host interface of release %s now, this nxs speaks %s: "
-                                "detached, nxs compose upgrades it", bridge.pod_frame(idx),
-                                release_text(foreign), RELEASE)
-                    return
-                wait = min(READ_RETRY_BACKOFF_S * 2 ** failures, READ_RETRY_MAX_S)
-                failures += 1
-                failing[idx] = True
-                log.warning("%s: sample stream error: %s — retrying in %g s",
-                            bridge.pod_frame(idx), e, wait)
-                stop.wait(wait)
-
-    threads = [threading.Thread(target=read, args=(i, c), daemon=True,
-                                name=f"nxs-ros2-{i}")
+    # The clients are open: a holder that started the bridge ends a row that reports no open in its bound.
+    consumer.report(True, 0, 0)
+    threads = [threading.Thread(target=_read_samples, args=(i, c, q, stop, detached, failing, bridge),
+                                daemon=True, name=f"nxs-ros2-{i}")
                for i, c in enumerate(clients)]
     for th in threads:
         th.start()
@@ -756,22 +778,106 @@ def run_bridge(clients: list, bridge: Ros2Bridge,
     # moved out of the collector's reach while it runs.
     gc.freeze()
     try:
-        with _stopping(stop):
-            samples = _publish(q, threads, clients, bridge, pacer, stop, count)
+        samples = _publish(q, threads, clients, bridge, pacer, stops, count)
     finally:
         gc.unfreeze()
         sys.setswitchinterval(prev_switch)
+        # Ahead of `stop`: a reader that sees it closes its pod's stream, and the count goes with the stream.
+        for_each(lambda pod: _warn_lost(*pod), [(c, bridge.pod_frame(i)) for i, c in enumerate(clients)])
         stop.set()
-        sync.join(timeout=2.0)
-        for i, client in enumerate(clients):
-            # The pod overwrites what the host leaves unread past its queue.
-            if lost := getattr(client, "lost_samples", None):
-                log.warning("%s: the NXS Pod overwrote %d samples before the host read them",
-                            bridge.pod_frame(i), lost)
-            try:
-                client.stop_stream()
-            except Exception:
-                pass
-        for th in threads:
-            th.join(timeout=2.0)
+        for_each(_stop_stream, clients)
+        until = time.monotonic() + END_STEP_S
+        for th in (sync, *threads):
+            th.join(max(0.0, until - time.monotonic()))
     return samples
+
+
+def for_each(work: Callable[[object], None], items: list) -> None:
+    """`work` of each of `items`, all at once, waited for `END_STEP_S` at most.
+
+    The calls of one client take turns, and one that waits for a bus another program holds keeps its turn for up to
+    10 s. The bridge's end leaves such a client as it is, since its process ends too, and ends the others."""
+    threads = [threading.Thread(target=work, args=(item,), daemon=True) for item in items]
+    until = time.monotonic() + END_STEP_S
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(max(0.0, until - time.monotonic()))
+
+
+def _read_samples(idx: int, client, q: queue.Queue, stop: threading.Event, detached: List[bool],
+                  failing: List[bool], bridge: Ros2Bridge) -> None:
+    """The reader thread of pod `idx`: each sample of `client` onto `q` until `stop` or the stream's clean
+    end. A reader outlives transient transport faults: an error disarms the iterator and the retry, after a
+    wait doubled at each error in a row, re-arms the stream. A pod back on another interface is left
+    (`_detached`). `failing` holds whether the pod's stream fails."""
+    failures = 0
+    orientation: Optional[int] = None
+    while not stop.is_set():
+        try:
+            for sample in client.iter_samples(timeout=0.5):
+                failures = 0
+                failing[idx] = False
+                if stop.is_set():
+                    break
+                orientation = _turned(idx, client, bridge, orientation)
+                _put(q, (idx, sample), stop)
+            if not stop.is_set():
+                return
+        except Exception as e:
+            if _detached(idx, client, bridge, detached):
+                return
+            wait = min(READ_RETRY_BACKOFF_S * 2 ** failures, READ_RETRY_MAX_S)
+            failures += 1
+            failing[idx] = True
+            log.warning("%s: sample stream error: %s — retrying in %g s",
+                        bridge.pod_frame(idx), e, wait)
+            stop.wait(wait)
+
+
+def _turned(idx: int, client, bridge: Ros2Bridge, held: Optional[int]) -> Optional[int]:
+    """The orientation the stream of pod `idx` turns its vectors by now. A change from `held` is said: the
+    numbers on the pod's topics change with it, and a consumer's static TF may state the mounting."""
+    now = getattr(client, "stream_orientation", None)
+    if now is None or now == held:
+        return held
+    if held is not None:
+        log.warning("%s: orientation %s → %s, its vectors turn from here on", bridge.pod_frame(idx),
+                    rotation_name(held), rotation_name(now))
+
+    return now
+
+
+def _put(q: queue.Queue, item, stop: threading.Event) -> None:
+    """`item` onto the bounded queue `q`, waiting while it is full until `stop`."""
+    while not stop.is_set():
+        try:
+            q.put(item, timeout=0.2)
+            break
+        except queue.Full:
+            continue
+
+
+def _detached(idx: int, client, bridge: Ros2Bridge, detached: List[bool]) -> bool:
+    """Whether pod `idx` speaks the host interface of another release now, marked in `detached` and warned:
+    its bytes are another map, and a time-sync push would write at an address of that map."""
+    if (foreign := foreign_release(client)) is not None:
+        detached[idx] = True
+        log.warning("%s: speaks the host interface of release %s now, this nxs speaks %s: "
+                    "detached, nxs compose upgrades it", bridge.pod_frame(idx),
+                    release_text(foreign), RELEASE)
+        return True
+
+    return False
+
+
+def _warn_lost(client, frame: str) -> None:
+    """The warning of a pod that overwrote samples the host left unread past its queue."""
+    if lost := getattr(client, "lost_samples", None):
+        log.warning("%s: the NXS Pod overwrote %d samples before the host read them", frame, lost)
+
+
+def _stop_stream(client) -> None:
+    """`client`'s stream stopped, whatever the stop raises."""
+    with contextlib.suppress(Exception):
+        client.stop_stream()

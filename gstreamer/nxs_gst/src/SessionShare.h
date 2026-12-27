@@ -40,8 +40,9 @@ public:
      * @param   port     The link's port, whose session record ends with the session.
      * @param   link     The link.
      * @param   at       The session's start, which names its record (`write_session_record`).
+     * @param   claimed  Whether the session holds the link's claim, which the share releases (`release_link_claim`).
      */
-    SessionShare(nxs_frames *session, const char *port, const char *link, const char *at);
+    SessionShare(nxs_frames *session, const char *port, const char *link, const char *at, bool claimed = false);
 
     SessionShare(const SessionShare &) = delete;
     SessionShare &operator=(const SessionShare &) = delete;
@@ -66,6 +67,9 @@ public:
      */
     void wait_back(uint64_t ns);
 
+    /// Whether the pipeline still holds a frame the share carries.
+    [[nodiscard]] bool carries();
+
     /// The session; the streaming thread's.
     [[nodiscard]] nxs_frames *session() const {
         return _session;
@@ -78,6 +82,7 @@ private:
     bool take_back(const nxs_frame &frame);
 
     nxs_frames *_session;
+    bool _claimed;
     char _port[NXS_NAME_LEN]{};
     char _link[NXS_NAME_LEN]{};
     char _at[nxs::cam::AT_LEN]{};

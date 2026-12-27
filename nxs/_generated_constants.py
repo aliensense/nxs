@@ -5,7 +5,7 @@
 # ruff: noqa: E501
 
 # The product version: the wheel and the firmware of a release carry it.
-NXS_VERSION = "1.3.0"
+NXS_VERSION = "1.4.0"
 
 
 class NxsRegisters:
@@ -620,6 +620,7 @@ class CyphalDefaults:
         ACTIVATE = 40975  # Run the image store socket parameter[0] holds, as the map's `Cmd::ACTIVATE` does; an NXS Module runs the root of that socket and leaves a root another socket holds running.
         CAL_RELOAD = 40976  # Apply the saved calibration again in place of the calibration in effect, as the map's `Cmd::CALIB_RELOAD` does.
         LOAD_TO_SOCKET = 40977  # Pull a file via uavcan.file.Read into the FILE socket parameter[0] names, 16 to 31; the path follows in parameter[1..], then a NUL and the file's SHA-256, `LOAD_TO_SOCKET_DIGEST_SIZE` bytes; a command with no NUL carries no digest, and a digest of another length is EINVAL. The pull's verdict is the commit, and no `SAVE` follows: ENOENT for a socket the device routes no file to, EFBIG at the first chunk past the socket's `file_<n>_max`, which the device checks as the bytes land, EINVAL from the sink for a file of another kind, EIO at the finish for bytes that do not hash to the digest carried. Each read's transfer CRC, the file's end and the digest carried are the carrier's check; the host compares the CRC-32 `GetDriverInfo` serves for the socket with the CRC-32 of the bytes it sent after the verdict, and a difference is a failed load. The device serves no length of the file: the host knows the length it sent.
+        RUN_PROGRAM = 40978  # Run the forced program parameter[0] names on an NXS Module, as the map's `Cmd::RUN_PROGRAM` does. The reply comes once the run ended. A refusal under a live pull leaves `aliensense.nxs.cmd_error` as it was, and any other `STATUS_FAILURE` leaves the step's errno there.
 
         _NAMES = {
             40960: 'LOAD_FROM_FILE',
@@ -639,6 +640,7 @@ class CyphalDefaults:
             40975: 'ACTIVATE',
             40976: 'CAL_RELOAD',
             40977: 'LOAD_TO_SOCKET',
+            40978: 'RUN_PROGRAM',
         }
 
         # Values no writer emits and every reader skips or refuses; their numbers stay reserved.
@@ -677,6 +679,8 @@ class CyphalDefaults:
     DECLARATION_PAGE_SIZE = 256  # Bytes of one read-only register `aliensense.nxs.declaration.<k>`: page k of the declaration the device holds, a short page the last.
 
     DECLARATION_PAGES_MAX = 256  # Pages `aliensense.nxs.declaration.<k>` of a declaration at most, so a declaration is 65,536 bytes at most.
+
+    BLOCK_PAGES_MAX = 128  # Pages `aliensense.nxs.block.<k>` of the device's own image at most, `DECLARATION_PAGE_SIZE` bytes each, so the image is `MAX_SCHEDULE_IMAGE_SIZE` bytes at most.
 
     LOAD_TO_SOCKET_DIGEST_SIZE = 32  # Bytes of the SHA-256 a `LOAD_TO_SOCKET` command carries after the path's NUL: the digest the device holds the pulled bytes to at the finish.
 
@@ -827,9 +831,10 @@ class NxsDriverImage:
 
     class ExecutionModel:
         """
-        How an image's program runs; the header byte after the required minor.
+        How an image runs, its program or the body after its trailer; the header byte after the required minor.
 
-        Every image carries one program, and the header names how it runs.
+        Every image carries one program section, and the header names how the
+        image runs.
         `LOOP` is a continuous program that produces records: a click
         personality on the sensor VM against the mikroBUS bus, or a module
         personality on an NXS Module. `ENTRIES` is a commit-driven program
@@ -842,7 +847,12 @@ class NxsDriverImage:
         NXS Hub program, one entry per run selected by its params; a host's
         description, its ports and its rows with no program; and the
         compiled bring-up of a graph, an NXS Hub program's sealed section
-        under the GRAPH records of one rig. Whether a device stores and runs
+        under the GRAPH records of one rig. `FUNCTION`, `NEURAL` and
+        `CALIBRATION` carry an empty program and a body after the descriptor
+        trailer, which their `BODY` record measures: a function block's
+        relocatable ELF, a neural block's model asset, a calibration table.
+        A device's `LOAD` refuses one, and `SAVE` puts it in no socket.
+        Whether a device stores and runs
         a model is a question of its `ModuleKind` (`runs_on_pod`): every
         device of the pod map stores the models marked `on_pod`, and an NXS
         Module stores the models marked `on_module` beside them. So a pod
@@ -857,11 +867,17 @@ class NxsDriverImage:
         LOOP = 0  # A continuous program producing records: a click or module personality.
         ENTRIES = 1  # A commit-driven program behind a door: a cam personality.
         SCHEDULE = 2  # A one-shot bring-up an owner runs: an NXS Hub program, a host's description, a compiled graph; an NXS Module stores one and runs it as the owner.
+        FUNCTION = 6  # A function block: its body is a relocatable ELF, which an NXS Module runs.
+        NEURAL = 7  # A neural block: its body is its model asset, which an NXS Module's NPU runs.
+        CALIBRATION = 8  # A calibration table: its body is the table, `CALIBRATION_BODY_SIZE` bytes in the `CalibrationField` layout of constants/nxs_map.yaml, and a block's parameter names it.
 
         _NAMES = {
             0: 'LOOP',
             1: 'ENTRIES',
             2: 'SCHEDULE',
+            6: 'FUNCTION',
+            7: 'NEURAL',
+            8: 'CALIBRATION',
         }
 
         # Values no writer emits and every reader skips or refuses; their numbers stay reserved.
@@ -905,20 +921,26 @@ class NxsDriverImage:
         `VALUES` a block's value outputs as its status program writes them;
         `GRAPH_CONNECTIONS` the connections the solver stages between a
         graph image's blocks, each value and law from the port that produces
-        to the port that consumes;
+        to the port that consumes; `GRAPH_PORTS` the lanes and the lane rate
+        of each CSI output of a graph image's blocks;
         `PRESENTATION` how the rows read: a display unit and a decimal
         exponent per `PARAMS` row, then a name per value of the rows that
         carry names; `MODEL` the model asset a module personality names, its
         name and SHA-256 in the `FileField` layout; `INSTANCE_CAL` the
         calibration a personality takes, its record's layout and size and the
-        names of its procedures in the `InstanceCalField` layout;
+        names of its procedures in the `InstanceCalField` layout; `DRAWING` a
+        subsystem's drawing, which the solver flattens and no device reads;
+        `BODY` the length and the CRC-32 of the body a `FUNCTION`, a
+        `NEURAL` or a `CALIBRATION` image carries after its trailer;
+        `BUILT_IN` one built-in block's description in its device's own
+        image;
         `VENDOR_BASE`..`VENDOR_BASE + 15` are never interpreted. A new record
         type, or a field retired from a record, moves the format's minor. A
         retired record type (`retired: true`: `SHIPPED`) is written by no
         compiler and skipped by every decoder, and its number stays reserved;
         the firmware reads no record but `PARAMS`, `ROW_VALUES`, `OUTPUTS`,
-        `PORTS`, `INSTANCE_CAL` and `CAMERA_MAP`, so retiring another moves
-        neither `NXS_MAJOR` nor `NXS_MINOR`.
+        `PORTS`, `INSTANCE_CAL`, `CAMERA_MAP` and `BODY`, so retiring another
+        moves neither `NXS_MAJOR` nor `NXS_MINOR`.
         """
         MODES = 1
         CONTROLS = 2
@@ -936,6 +958,8 @@ class NxsDriverImage:
         PORTS = 15  # the typed ports a personality's device offers, one 32-byte row each, the `PortField` layout of `constants/nxs_map.yaml`
         CAMERA_HEAD = 17  # how a camera personality's head answers, `CAMERA_HEAD_SIZE` bytes in the `CameraHeadField` layout of constants/nxs_map.yaml: the register widths, the identity and liveness registers, the default mode and the trigger flags
         GRAPH_SOURCE = 16  # a graph image's source, `GRAPH_SOURCE_SIZE` bytes in the `GraphSourceField` layout of `constants/nxs_map.yaml`: the declaration's digest
+        BODY = 18  # the body a `FUNCTION`, a `NEURAL` or a `CALIBRATION` image carries, `BODY_RECORD_SIZE` bytes in the `BodyField` layout of constants/nxs_map.yaml: the body's length and its CRC-32. The body starts at the first multiple of `BODY_ALIGN` past the trailer, the pad bytes before it read 0, and it ends the image. Each of the three models carries exactly one, and a reader refuses the record on any other model
+        DRAWING = 19  # a subsystem's drawing, compact ASCII JSON of five keys in a fixed order: `summary`, `nodes` the inner blocks by name with each one's type and parameters, `connections` the lines between their ports, `ports` each port the subsystem shows by the inner end it maps to, and `parameters` each parameter it shows by the inner row it sets; each map holds its entries in the order its source states them. It rides a `SCHEDULE` image with an empty program, beside the `IDENTITY` that names the subsystem's type, and a loader refuses it on any other model. The solver flattens it, and no device reads it
         ENTRIES = 20  # the entries a program of the `SCHEDULE` model names, one `ENTRY_ROW_SIZE` row each in the `EntryField` layout: the value that selects the entry and the entry's name; an NXS Hub program and a serializer program carry it
         PRESENTATION = 21  # how the rows read: one `PRESENT_ROW_SIZE` entry per `PARAMS` row in the `PresentField` layout of constants/nxs_map.yaml, then the names of the rows flagged `PRESENT_FLAG_LABELS` in row order, each a count byte and a length-prefixed ASCII name per value of at most `LABEL_CHARS_MAX` characters; the tool prints a row's value from it and knows no device
         MODEL = 22  # the model asset a module personality names, `MODEL_SIZE` bytes in the `FileField` layout of constants/nxs_map.yaml: the asset's name and its SHA-256; the switch converges the NXS Module's model partition to the asset of that hash, and an NXS Module refuses a personality whose model is absent
@@ -946,6 +970,8 @@ class NxsDriverImage:
         GRAPH_BLOCKS = 27  # a graph image's blocks, one `BLOCK_ROW_SIZE` row each in the `BlockField` layout of constants/nxs_map.yaml, then each block's base staging in `GraphStageField` rows, in the table's order: its name, the resource it belongs to, what runs its programs, the address it answers at, its image and its build
         GRAPH_RESOURCES = 28  # a graph image's resources, one `RESOURCE_ROW_SIZE` row each in the `ResourceField` layout of constants/nxs_map.yaml: the ports of its blocks that programs touch, each with its block, its required pin and its readiness value
         GRAPH_SCHEDULES = 29  # a graph image's schedules, a `GraphSchedulesField` head, then each schedule's `ScheduleField` head and its steps in the `GraphStepField` layout of constants/nxs_map.yaml: the schedule's name and the ordered program entries the executor runs by its index
+        GRAPH_PORTS = 30  # a graph image's CSI outputs, one `GRAPH_PORT_ROW_SIZE` row each in the `GraphPortField` layout of constants/nxs_map.yaml, `GRAPH_PORTS_MAX` at most: each output's block, its lanes, its lane rate and its port's name, as compose settled them; `nxs describe` names each, and the executor reads none
+        BUILT_IN = 31  # one built-in block of the device whose own image carries it: the block's description image, a `SCHEDULE` image with an empty program named by the block's type, which carries its `IDENTITY`, `PORTS`, `PARAMS`, `PRESENTATION` and a `LAWS` record of the `PROCESSING` family. The device's own image, a `SCHEDULE` image, carries one per built-in block. The device's parser keeps the record on any model, as it keeps every trailer record
         VENDOR_BASE = 224
 
         _NAMES = {
@@ -965,6 +991,8 @@ class NxsDriverImage:
             15: 'PORTS',
             17: 'CAMERA_HEAD',
             16: 'GRAPH_SOURCE',
+            18: 'BODY',
+            19: 'DRAWING',
             20: 'ENTRIES',
             21: 'PRESENTATION',
             22: 'MODEL',
@@ -975,6 +1003,8 @@ class NxsDriverImage:
             27: 'GRAPH_BLOCKS',
             28: 'GRAPH_RESOURCES',
             29: 'GRAPH_SCHEDULES',
+            30: 'GRAPH_PORTS',
+            31: 'BUILT_IN',
             224: 'VENDOR_BASE',
         }
 
@@ -985,7 +1015,13 @@ class NxsDriverImage:
 
     IMAGE_FLAG_AUTO = 2  # Header flag bit reserved for a camera personality that configures its sensor at power-on without a host token; not implemented.
 
-    MAX_TRAILER_SIZE = 8192  # Max bytes of a LOOP or an ENTRIES image's descriptor trailer, count byte included. A SCHEDULE image's trailer takes its whole `MAX_SCHEDULE_IMAGE_SIZE`.
+    IMAGE_FLAG_KEY_CHECK = 4  # Header flag bit; a sealed section carries the `SEAL_CHECK_SIZE`-byte check value of its key after its nonce.
+
+    KEY_CHECK_MINOR = 4  # The first format minor whose sealed sections carry their key's check value (`IMAGE_FLAG_KEY_CHECK`).
+
+    SEAL_CHECK_SIZE = 4  # Bytes of a sealed section's key check value, stored after its nonce.
+
+    MAX_TRAILER_SIZE = 8192  # Max bytes of the descriptor trailer of a LOOP, an ENTRIES, a FUNCTION, a NEURAL or a CALIBRATION image, count byte included. A SCHEDULE image's trailer takes its whole `MAX_SCHEDULE_IMAGE_SIZE`.
 
     SEAL_NONCE_SIZE = 16  # Bytes of the CTR nonce stored before a sealed bytecode section.
 
@@ -995,7 +1031,7 @@ class NxsDriverImage:
 
     NXS_MAJOR = 1  # NXS image format major, the product version's major.
 
-    NXS_MINOR = 3  # NXS image format minor, the product version's minor.
+    NXS_MINOR = 4  # NXS image format minor, the product version's minor.
 
     NXS_PATCH = 0  # The product version's patch, the third byte of `RELEASE_VALUE`.
 
@@ -1012,6 +1048,14 @@ class NxsDriverImage:
     MAX_DRIVER_IMAGE_SIZE = 8192  # Max serialized `.nxs` image size (header + metadata + bytecode).
 
     MAX_SCHEDULE_IMAGE_SIZE = 32768  # Max serialized schedule image size, the most a SCHEDULE image and its descriptor trailer take.
+
+    MAX_FUNCTION_IMAGE_SIZE = 65536  # Max bytes of a FUNCTION image, its head, trailer, pad and body.
+
+    MAX_NEURAL_IMAGE_SIZE = 2097152  # Max bytes of a NEURAL image, its head, trailer, pad and body.
+
+    MAX_CALIBRATION_IMAGE_SIZE = 1024  # Max bytes of a CALIBRATION image, its head, trailer, pad and body.
+
+    BODY_ALIGN = 64  # The alignment of an image's body in the image: it starts at the first multiple of this past the trailer, and the pad bytes before it read 0.
 
     BUS_KIND_NONE = 255  # `BusConfig::kind` value for a default-constructed (unset) profile. A parsed profile always carries a real bus kind; absence of profiles is `num_bus_profiles == 0`, not this value on the wire.
 
@@ -1311,6 +1355,10 @@ class NxsMcuboot:
 
     UPDATE_IMAGE_MAX_SIZE = 221184  # Largest update image the bootloader will swap in, in bytes.
 
+    TLV_KEYHASH = 1  # Type of the unprotected TLV that carries the SHA-256 of the signing key's public half.
+
+    KEYHASH_SIZE = 32  # Bytes of a KEYHASH TLV's value, a SHA-256.
+
 class NxsMap:
 
     class MapReg:
@@ -1390,14 +1438,14 @@ class NxsMap:
         CLICK_ADDR = 32  # The latched mikroBUS I²C address of the running sampling personality, 0 while none runs on a mikroBUS device.
         VM_ERROR = 33  # The VM error byte of the main VM: 0 while healthy, else the code the faulting personality left.
         PROBE_RETRIES = 34  # Probe attempts that failed since the sampling personality last started, wrapping past 255. 0 once it measures.
-        STATUS = 35  # `STATUS_*` bits, one byte for a cheap poll: a sample is ready, the VM is in error, the runner runs.
+        STATUS = 35  # `STATUS_*` bits, one byte for a cheap poll: a sample is ready, the VM is in error, an NXS Module runs steady, the runner runs.
         CALIBRATION_EPOCH = 36  # The calibration record's change counter, +1 on every apply: a host reads it, `CALIBRATION`, and it again.
         RELEASE = 38  # `RELEASE_VALUE`, u32 LE: the release this device runs, its MAJOR, MINOR and PATCH one byte each from the low byte up, then 0. A host reads a device of its own MAJOR at any MINOR and PATCH and ignores the cells, ids and record types it does not know. It refuses another MAJOR.
         DESC_SIZE = 42  # u32 LE: bytes of the description, every trailer the door serves.
         DESC_PAGE = 46  # u16 LE, read-write: the `DESC_PAGE_SIZE` page of the description the `DESCRIPTION` window serves, 0 at power-on.
         COMMIT = 48  # Write `COMMIT_APPLY` to apply the staged set, `COMMIT_DISCARD` to clear it. Accepted in READY or FAULT: the apply takes the marked rows at the stop, turns BUSY, judges the set, applies it and ends READY or FAULT. Ignored while BUSY or INERT. Reads 0.
         PROBE = 49  # `ProbeVerdict`: how the last run of the door's personality's `probe()` ended. The main door serves the sampling personality's, a driver door the camera personality's. UNKNOWN until the probe runs after a boot or an upload.
-        CMD_ARG = 64  # The argument of the next `CMD`: a `StoreSocket` for `DELETE` and `ACTIVATE`, a FILE socket for `FILE_BEGIN` or 0 for the model partition, the procedure's place for `PROC_START`, else 0. Written in the same transaction as `CMD`.
+        CMD_ARG = 64  # The argument of the next `CMD`: a `StoreSocket` for `DELETE` and `ACTIVATE`, a FILE socket for `FILE_BEGIN` or 0 for the model partition, the procedure's place for `PROC_START`, the socket bit and the program's row for `RUN_PROGRAM`, else 0. Written in the same transaction as `CMD`.
         CMD = 65  # `Cmd` dispatch, taken at the transaction's stop. Bit `CMD_DOORBELL_BIT` is optional.
         CMD_ERROR = 66  # Result of the last command: 0, a positive errno, or `CMD_ERR_PENDING` while it runs.
         CMD_COUNT = 67  # Wrapping count of commands taken, so a host tells its command's result from the previous one's.
@@ -1415,6 +1463,8 @@ class NxsMap:
         STAGED = 5120  # Cell i at `STAGED + 4 i`, read-write: the host's request for row i. A write marks the row as staged for the next `COMMIT`, and the device paints `RUN_MS` for the marked set at the transaction's stop. A write of a cell at or past `PARAM_COUNT` stores nothing, and the commit of its set ends FAULT with `EINVAL`.
         SERIAL = 24576  # The device's serial, 12 bytes MSB first: the chip's UID96 on a pod, an NXS Camera's own serial, NUL-padded.
         BUILD_INFO = 24592  # `BUILD_INFO_SIZE` bytes: the firmware's build record, NUL where a device serves none; a main door's alone.
+        SEAL_CHECK = 24656  # `SEAL_CHECK_SIZE` bytes: the check value of the key the firmware unseals a sealed section with (`IMAGE_FLAG_KEY_CHECK`), zeros where a device serves none; a main door's alone.
+        KEYHASH = 24672  # `KEYHASH_SIZE` bytes: the KEYHASH TLV of the image the firmware runs, the SHA-256 of the key its bootloader took, zeros where a device serves none; a main door's alone.
         TIME_SYNC = 24768  # `TIME_SYNC_RECORD_SIZE` bytes, read-write: the host's clock relation. The device applies the record at the write's stop and serves the relation in effect. A `DEVICE` entry lists it by `REGION_FLAG_TIME_SYNC`.
         CALIBRATION = 24832  # Read-write: the running personality's calibration record in effect, in the layout and of the size its `INSTANCE_CAL` record names. A write patches the staged copy at the written offsets, and `Cmd::CALIB_APPLY` validates it, applies it and bumps `CALIBRATION_EPOCH`. A `DEVICE` entry lists it by `REGION_FLAG_CALIBRATION`.
         DIAG = 25088  # `DIAG_COUNTER_COUNT` u16 LE cells, `DiagCounter` order, read-only; the cells past the named counters read 0. A `DEVICE` entry lists it by `REGION_FLAG_DIAG`.
@@ -1481,6 +1531,8 @@ class NxsMap:
             5120: 'STAGED',
             24576: 'SERIAL',
             24592: 'BUILD_INFO',
+            24656: 'SEAL_CHECK',
+            24672: 'KEYHASH',
             24768: 'TIME_SYNC',
             24832: 'CALIBRATION',
             25088: 'DIAG',
@@ -2360,6 +2412,30 @@ class NxsMap:
             8: 'NAME',
         }
 
+    class GraphPortField:
+        """
+        Byte offsets inside one row of the `GRAPH_PORTS` record, `GRAPH_PORT_ROW_SIZE` bytes: one CSI output of a block of a graph image, the lanes and the lane rate it runs at.
+
+        Compose writes one row for each output port of type `CSI` of every
+        block of the image, connected or not, in the blocks' order, then each
+        block's port order. The lanes and the lane rate are the ones the solve
+        settled on the output's connection, else the ones the block's own rows
+        state. A row of a value compose does not know reads 0 there. The
+        executor reads no row: `nxs describe` names each output by its block
+        and its port's name.
+        """
+        BLOCK = 0  # The block whose output it is, its row of `GRAPH_BLOCKS`.
+        LANES = 1  # The output's data lanes: 1, 2 or 4, 0 where compose knows none.
+        RATE_MBPS = 2  # u16 LE: the rate of one lane in megabits a second, 0 where compose knows none.
+        NAME = 16  # ASCII, NUL-padded: the output port's name in its block, as `PortField::NAME` holds it (`csi.csi`, `mezz.csi`).
+
+        _NAMES = {
+            0: 'BLOCK',
+            1: 'LANES',
+            2: 'RATE_MBPS',
+            16: 'NAME',
+        }
+
     class GraphSchedulesField:
         """
         Byte offsets inside the head of the `GRAPH_SCHEDULES` record, `GRAPH_SCHEDULES_HEAD_SIZE` bytes. Its schedules follow it, each a `ScheduleField` head and its steps.
@@ -2756,7 +2832,7 @@ class NxsMap:
 
     class LawFamily:
         """
-        The first byte of a camera personality's `LAWS` record: the law family whose payload follows, the family `meta.chip` names.
+        The first byte of a `LAWS` record: the law family whose payload follows, the family `meta.chip` names on a camera personality and `PROCESSING` on a block an NXS Module runs.
 
         The tree's families hold the ids the contract names. A family of its
         own takes an id of `LAW_FAMILY_FREE_FIRST` to `LAW_FAMILY_FREE_LAST`,
@@ -2765,11 +2841,64 @@ class NxsMap:
         GENERIC = 1  # The generic family, of facts that name no family: each mode runs at the rate its table sets.
         SONY_IMX = 2  # The Sony IMX family: a mode's rate is a frame length in lines.
         NATIVE = 3  # The NXS Camera's family: the head programs its own sensor and serves the camera map.
+        PROCESSING = 4  # The processing family's record: a `PROCESSING_HEAD_SIZE` head in the `ProcessingField` layout, then compact ASCII JSON of the block's laws. No device reads either.
 
         _NAMES = {
             1: 'GENERIC',
             2: 'SONY_IMX',
             3: 'NATIVE',
+            4: 'PROCESSING',
+        }
+
+    class ProcessingField:
+        """
+        Byte offsets inside the head of a `LAWS` record of the `PROCESSING` family, `PROCESSING_HEAD_SIZE` bytes. The rest of the record is compact ASCII JSON of the block's laws.
+        """
+        FAMILY = 0  # `LawFamily::PROCESSING`.
+        TYPE_ID = 1  # The type id of a built-in block in its device's order, 0 in the image of a block that does not come with its device.
+        GLUE_INTERFACE = 8  # u32 LE: the glue interface a `FUNCTION` image's body is built against, 0 in any other image.
+        STACK_BYTES = 12  # u32 LE: the stack a `FUNCTION` image's body runs on, a multiple of 8, 0 in any other image.
+
+        _NAMES = {
+            0: 'FAMILY',
+            1: 'TYPE_ID',
+            8: 'GLUE_INTERFACE',
+            12: 'STACK_BYTES',
+        }
+
+    class BodyField:
+        """
+        Byte offsets inside the `BODY` record, `BODY_RECORD_SIZE` bytes: the body a `FUNCTION`, a `NEURAL` or a `CALIBRATION` image carries after its trailer.
+        """
+        LENGTH = 0  # u32 LE: the body's bytes, from the first multiple of `BODY_ALIGN` past the trailer to the image's end.
+        CRC32 = 4  # u32 LE: the CRC-32 (IEEE) of the body's bytes alone. The CRC-32 of the whole image stays the image's name.
+
+        _NAMES = {
+            0: 'LENGTH',
+            4: 'CRC32',
+        }
+
+    class CalibrationField:
+        """
+        Byte offsets inside the body of a `CALIBRATION` image, `CALIBRATION_BODY_SIZE` bytes in four blocks of 128: the stereo table a block's parameter names.
+
+        The head block at 0 holds the picture's size and the baseline, the
+        blocks at 128 and 256 each hold one eye's table of 96 bytes at the
+        block's start, and the block at 384 is reserved. Every byte a field
+        does not hold reads 0.
+        """
+        WIDTH = 0  # u32 LE: the rectified picture's width in pixels.
+        HEIGHT = 4  # u32 LE: the rectified picture's height in lines.
+        BASELINE_MM = 8  # f32 LE: the baseline between the two eyes in mm.
+        EYE_A = 128  # The first eye's block: its table of 96 bytes, which the device reads, then zeros.
+        EYE_B = 256  # The second eye's block, in the first eye's layout.
+
+        _NAMES = {
+            0: 'WIDTH',
+            4: 'HEIGHT',
+            8: 'BASELINE_MM',
+            128: 'EYE_A',
+            256: 'EYE_B',
         }
 
     class CameraTailField:
@@ -2851,6 +2980,7 @@ class NxsMap:
         SESSION_ABORT = 18  # Close an open upload, firmware-update or file session.
         FILE_BEGIN = 19  # Open the file session on the sink `CMD_ARG` names, the model partition for 0 or the FILE socket 16 to 31, and erase it: `DFU_CHUNK` writes, reported through `DFU_PHASE` and `DFU_ACK`. `FILE` reads zeros from here. A FILE socket reads EMPTY from here, and a chunk past its `file_<n>_max` answers EFBIG. ENOTSUP on a device with no model partition and no FILE socket, ENOENT for a socket it routes no file to.
         FILE_FINISH = 20  # Close the file session and hash the sink's bytes against the staged `FILE` cells: 0 for a match, which keeps the cells and the bytes, EIO for a mismatch, which leaves the cells zero. A FILE socket's sink checks the file's head at the finish and refuses a file of another kind with EINVAL. A FILE socket a finish holds serves its entry and the CRC-32 of the bytes that landed in its `STORE_CRC` cell, for the host to compare with its own; one a finish refuses reads EMPTY. ENOTSUP on a device with no model partition and no FILE socket.
+        RUN_PROGRAM = 22  # Run one forced program of a root an NXS Module runs, to its end. `CMD_ARG` bit `RUN_PROGRAM_SOCKET_BIT` picks the SCHEDULE-kind socket, clear `SCHEDULE` and set `SCHEDULE_1`, and its bits `RUN_PROGRAM_ROW_MASK` give the program's row in that root's `GRAPH_PROGRAMS`. The device runs the row's schedule for the row's resource. `CMD_ERROR` pends until the run ended, then reads 0 or the positive errno of the step that refused. `ENOENT` for an empty socket, a root that is not up or a row past the table, `EINVAL` for a row that is not a `FORCED` program. `EBUSY` while a bring-up runs, or where a camera's capture did not pause inside its bound. On the I²C map it answers `EBUSY` too while a session holds the device. Over Cyphal a request gets no reply while another transport holds a session, and during a pull of the device it answers `STATUS_FAILURE` and leaves `cmd_error` pending. `VM_STATE` and `VM_ERROR` keep the root the last `ACTIVATE` named. An NXS Pod has no SCHEDULE socket and answers `ENOENT`.
 
         _NAMES = {
             0: 'LOAD',
@@ -2874,6 +3004,7 @@ class NxsMap:
             18: 'SESSION_ABORT',
             19: 'FILE_BEGIN',
             20: 'FILE_FINISH',
+            22: 'RUN_PROGRAM',
         }
 
         # Values no writer emits and every reader skips or refuses; their numbers stay reserved.
@@ -2965,7 +3096,7 @@ class NxsMap:
 
     MAP_ID_VALUE = 196  # `MapReg::MAP_ID` at every door of every device.
 
-    RELEASE_VALUE = 769  # The release this device runs, served at `RELEASE`: MAJOR, MINOR and PATCH one byte each from the low byte up, then 0, the product's `VERSION` file.
+    RELEASE_VALUE = 1025  # The release this device runs, served at `RELEASE`: MAJOR, MINOR and PATCH one byte each from the low byte up, then 0, the product's `VERSION` file.
 
     MAP_SIZE = 65536  # Bytes the map spans.
 
@@ -3049,6 +3180,12 @@ class NxsMap:
 
     MODEL_SIZE = 64  # Bytes of the `MODEL` record and of `MapReg::FILE`, the `FileField` layout.
 
+    BODY_RECORD_SIZE = 8  # Bytes of the `BODY` record, the `BodyField` layout.
+
+    PROCESSING_HEAD_SIZE = 16  # Bytes of the head of a `LAWS` record of the `PROCESSING` family, the `ProcessingField` layout; the record's JSON follows it.
+
+    CALIBRATION_BODY_SIZE = 512  # Bytes of a `CALIBRATION` image's body, four blocks of 128 in the `CalibrationField` layout.
+
     CONTEXT_HEAD_SIZE = 64  # Bytes of a port Context's head, the `ContextField` layout.
 
     CONTEXT_SLICE_SIZE = 32  # Bytes of one block's slice of a port Context, the `ContextSliceField` layout.
@@ -3105,6 +3242,8 @@ class NxsMap:
 
     RESOURCE_ROW_SIZE = 64  # Bytes of one row of the `GRAPH_RESOURCES` record.
 
+    GRAPH_PORT_ROW_SIZE = 32  # Bytes of one row of the `GRAPH_PORTS` record.
+
     GRAPH_SCHEDULES_HEAD_SIZE = 4  # Bytes of the head of the `GRAPH_SCHEDULES` record.
 
     GRAPH_SCHEDULE_HEAD_SIZE = 64  # Bytes of the head of one schedule of the `GRAPH_SCHEDULES` record.
@@ -3122,6 +3261,8 @@ class NxsMap:
     GRAPH_PROGRAMS_MAX = 128  # Programs a graph image carries at most.
 
     GRAPH_RESOURCES_MAX = 8  # Resources a graph image carries at most.
+
+    GRAPH_PORTS_MAX = 16  # Rows of the `GRAPH_PORTS` record a graph image carries at most.
 
     GRAPH_SCHEDULES_MAX = 32  # Schedules a graph image carries at most.
 
@@ -3289,9 +3430,15 @@ class NxsMap:
 
     CMD_ERR_PENDING = 255
 
+    RUN_PROGRAM_SOCKET_BIT = 128  # The bit of `Cmd::RUN_PROGRAM`'s `CMD_ARG` that picks the SCHEDULE-kind socket: clear for `SCHEDULE`, set for `SCHEDULE_1`.
+
+    RUN_PROGRAM_ROW_MASK = 127  # The bits of `Cmd::RUN_PROGRAM`'s `CMD_ARG` that give the program's row in the root's `GRAPH_PROGRAMS`, which `GRAPH_PROGRAMS_MAX` rows fill.
+
     STATUS_SAMPLE_READY = 1
 
     STATUS_ERROR = 2
+
+    STATUS_STEADY = 4  # Set on an NXS Module while every root it runs ended its bring-up 0, the trigger its graph holds was entered, and each camera its capture takes gave one full second with no frame counted missed. Cleared at an `ACTIVATE`, a park, a `RUN_PROGRAM`, a resource taken down, or a second with a missed frame. An NXS Pod reads it 0.
 
     STATUS_RUNNING = 128
 
@@ -3468,7 +3615,10 @@ class VmErrs:
         failures (`NOT_RUNNING` — called while idle) do not touch state;
         they signal "this call wasn't legal in the current state" rather
         than "execution went wrong." `PROGRAM_TOO_LARGE` is returned by
-        `load_program()` when the image exceeds `VM_MAX_PROGRAM_SIZE`.
+        `load_program()` for a program past the VM's program buffer,
+        `VM_MAX_PROGRAM_SIZE` on an NXS Pod and `VM_HOST_PROGRAM_SIZE` on
+        the host VM, and by the host VM for a program past the slot that
+        keeps it unsealed.
 
         These are return values, promoted to log names by `vm_err_str()`;
         they never reach the wire (`ERROR_CODE` carries the `OP_ERROR`

@@ -15,20 +15,26 @@ itself. The frames work runs in the owners; this process only waits."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
+import queue
 import signal
 import subprocess
 import sys
-import threading
-from typing import Dict, List, Optional
+import time
+from typing import Dict, List, Mapping, Optional
 
 from nxs import consumers, generations, store
 from nxs.consumers import Consumer
+from nxs.finding import LockRefused
+from nxs.records.fields import RecordError
 
 #: The program's name.
 PROGRAM = "nxs-camera"
 #: How long one wait for an ended owner lasts, in seconds.
 WAIT_S = 0.25
+#: How long one wait for an ended owner's process group lasts, in seconds.
+GROUP_WAIT_S = 0.05
 #: Milliseconds in a second.
 MS_PER_S = 1000
 
@@ -36,27 +42,34 @@ MS_PER_S = 1000
 def main(argv: Optional[List[str]] = None) -> int:
     """`nxs-camera <port> [<link>]`: the owners run until SIGINT or SIGTERM
     ends them; 0 then, 1 where every owner ended by itself, and 2 for a
-    command line it does not read.
+    command line it does not read. A run in the boot a compose stopped for
+    names the generation that waited for it current first
+    (`generations.settle_at_start`).
 
     Raises:
         SystemExit: In its lines: no composed generation, no root of the
-            port, no row that claims the link, a claim another process
-            holds, or a holder of the roots.
+            port or one whose file does not read, no row that claims the
+            link, a claim another process holds, a holder of the roots,
+            or a store this user may not read.
     """
     parser = argparse.ArgumentParser(prog=PROGRAM, description="Run a camera port's owners with no nxsd.")
     parser.add_argument("port", help="the camera port, a root of the current generation")
     parser.add_argument("link", nargs="?", help="one link of the port, its owner alone")
     args = parser.parse_args(argv)
-    rows = wanted(args.port, args.link)
-    stop = threading.Event()
+    if (said := generations.at_start()) is not None:
+        print(f"{PROGRAM}: {said}", file=sys.stderr)
+    generations.settle_at_start(lambda line: print(f"{PROGRAM}: {line}", file=sys.stderr))
+    try:
+        rows = wanted(args.port, args.link)
+    except RecordError as refused:
+        raise SystemExit(str(refused)) from None
+    # The handler may run inside itself and inside the wait of `serve`. `SimpleQueue.put` is safe there, and the lock of
+    # a `threading.Event` would wait for its own thread.
+    stops: queue.SimpleQueue = queue.SimpleQueue()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda signum, frame: stops.put(signum))
 
-    def stopped(_signum, _frame) -> None:
-        stop.set()
-
-    signal.signal(signal.SIGINT, stopped)
-    signal.signal(signal.SIGTERM, stopped)
-
-    return serve(start(rows), stop)
+    return serve(start(rows), stops, {row.name: row.grace_ms / MS_PER_S for row in rows})
 
 
 def wanted(port: str, link: Optional[str]) -> List[Consumer]:
@@ -69,7 +82,8 @@ def wanted(port: str, link: Optional[str]) -> List[Consumer]:
     """
     generation = generations.current()
     if generation is None:
-        raise SystemExit(f"{port}: no composed generation holds the port's image\n  - nxs compose")
+        raise SystemExit(generations.left_behind(port)
+                         or f"{port}: no composed generation holds the port's image\n  - nxs compose")
     if port not in generation.roots():
         raise SystemExit(f"{port}: the current generation holds no root {port} "
                          f"(roots {', '.join(generation.roots()) or 'none'})\n  - nxs describe")
@@ -77,13 +91,23 @@ def wanted(port: str, link: Optional[str]) -> List[Consumer]:
     if not rows:
         subject = f"{port}/{link}: no consumer of the link" if link else f"{port}: no consumer of its links"
         raise SystemExit(f"{subject} is drawn in the current generation\n  - nxs generate --draw")
-    if (held := store.holder_of(store.run_dir() / store.HOLDER_LOCK)) is not None:
-        raise SystemExit(f"{port}: {held} serves the port's cameras: {PROGRAM} starts none")
-    for row in rows:
-        if (refused := consumers.claim_refusal(port, _link(row, port), row)) is not None:
-            raise SystemExit(refused)
+    if (refused := _refusal(port, link, rows)) is not None:
+        raise SystemExit(refused)
 
     return rows
+
+
+def _refusal(port: str, link: Optional[str], rows: List[Consumer]) -> Optional[str]:
+    """The line that refuses the start of `rows` on `port`: a holder of the roots, a claim another process
+    holds, or a store this user may not read, in the claim's words (`consumers.take_failure`); None for none."""
+    try:
+        # A read makes nothing: the run directory is the tool's holder's to make.
+        if (held := store.holder_of(store.state_dir() / store.RUN_DIR / store.HOLDER_LOCK)) is not None:
+            return f"{port}: {held} serves the port's cameras: {PROGRAM} starts none"
+        return next((refused for row in rows
+                     if (refused := consumers.claim_refusal(port, _link(row, port), row)) is not None), None)
+    except (LockRefused, OSError) as failed:
+        return consumers.take_failure(f"{port}/{link}" if link else port, failed)
 
 
 def start(rows: List[Consumer]) -> Dict[str, subprocess.Popen]:
@@ -93,29 +117,68 @@ def start(rows: List[Consumer]) -> Dict[str, subprocess.Popen]:
             for row in rows}
 
 
-def serve(children: Dict[str, subprocess.Popen], stop: threading.Event,
-          grace_s: float = Consumer.grace_ms / MS_PER_S) -> int:
-    """Wait on `children` until `stop` is set or every one ended, each end
-    said with its status: 0 for a stop, after each child is sent SIGTERM and,
-    past `grace_s`, SIGKILL; 1 where every child ended by itself."""
+def serve(children: Dict[str, subprocess.Popen], stops: queue.SimpleQueue,
+          graces: Optional[Mapping[str, float]] = None) -> int:
+    """Wait on `children` until a signal enters `stops` or every one ended, each end
+    said with its status: 0 for a stop, 1 where every child ended by itself.
+    Each child's process group ends with it, by itself or at the stop, past
+    its row's grace in `graces` by name, else a row's default
+    (`_end_groups`), so no node it started outlives it holding its claim."""
     running = dict(children)
-    while running and not stop.wait(WAIT_S):
+    grace = {name: (graces or {}).get(name, Consumer.grace_ms / MS_PER_S) for name in children}
+    stopped = False
+    while running and not (stopped := _stopped(stops)):
         for name, child in list(running.items()):
             if (status := child.poll()) is not None:
                 print(f"{PROGRAM}: {name} ended with status {status}", file=sys.stderr)
+                _end_groups({name: child}, grace)
                 del running[name]
-    if not stop.is_set():
-        return 1
-    for child in running.values():
-        child.terminate()
-    for child in running.values():
-        try:
-            child.wait(grace_s)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
+    _end_groups(running, grace)
 
-    return 0
+    return 0 if stopped or not stops.empty() else 1
+
+
+def _stopped(stops: queue.SimpleQueue) -> bool:
+    """Whether a signal enters `stops` within `WAIT_S`."""
+    try:
+        stops.get(timeout=WAIT_S)
+    except queue.Empty:
+        return False
+
+    return True
+
+
+def _end_groups(children: Dict[str, subprocess.Popen], grace: Mapping[str, float]) -> None:
+    """End each process group `children` lead, by name: SIGTERM, then SIGKILL to each group a process of which
+    outlives its own grace in `grace`, each leader reaped. Each row runs in a session of its own, so its
+    group's id is its pid: the group holds a start's node, as nxsd signals it."""
+    for child in children.values():
+        _signal_group(child, signal.SIGTERM)
+    began = time.monotonic()
+    for name, child in children.items():
+        while _group_runs(child) and time.monotonic() < began + grace[name]:
+            time.sleep(GROUP_WAIT_S)
+        if _group_runs(child):
+            _signal_group(child, signal.SIGKILL)
+        child.wait()
+
+
+def _group_runs(child: subprocess.Popen) -> bool:
+    """Whether a process of the group `child` leads runs, its leader reaped once it ended."""
+    if child.poll() is None:
+        return True
+    try:
+        os.killpg(child.pid, 0)
+    except ProcessLookupError:
+        return False
+
+    return True
+
+
+def _signal_group(child: subprocess.Popen, number: int) -> None:
+    """Send `number` to the process group `child` leads; a group that ended takes none."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(child.pid, number)
 
 
 def _claims(row: Consumer, port: str, link: Optional[str]) -> bool:
@@ -123,7 +186,7 @@ def _claims(row: Consumer, port: str, link: Optional[str]) -> bool:
     if row.claim is None:
         return False
 
-    return row.claim == f"{port}-{link}" if link else row.claim.startswith(f"{port}-")
+    return row.claim == consumers.link_claim(port, link) if link else row.claim.startswith(f"{port}-")
 
 
 def _link(row: Consumer, port: str) -> str:

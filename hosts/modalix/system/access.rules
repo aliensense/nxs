@@ -1,7 +1,11 @@
-# aliensense: the camera buses by the aliases the camera kernel package's
-# rules name, the kernel door driver's node, the capture nodes, the media
-# devices and the DMA heaps the capture stack shares, each the operator's.
-SUBSYSTEM=="i2c-dev", SYMLINK=="i2c-cam*", OWNER="$operator", MODE="0600"
+# aliensense: the camera connectors' buses by name, the kernel door driver's
+# node, the capture nodes, the media devices and the DMA heaps the capture
+# stack shares, each the operator's. This file takes the place of the camera
+# kernel package's, so it carries that one's names and DMA guard. The camera
+# mux branches are matchable only by adapter name. The i2c-* wildcard absorbs
+# the parent's enumeration number, however many digits it has.
+SUBSYSTEM=="i2c-dev", ATTR{name}=="i2c-*-mux (chan_id 0)", SYMLINK+="i2c-cam0", OWNER="$operator", MODE="0600"
+SUBSYSTEM=="i2c-dev", ATTR{name}=="i2c-*-mux (chan_id 1)", SYMLINK+="i2c-cam1", OWNER="$operator", MODE="0600"
 SUBSYSTEM=="misc", KERNEL=="nxs-door", OWNER="$operator", MODE="0600"
 SUBSYSTEM=="video4linux", OWNER="$operator", MODE="0600"
 SUBSYSTEM=="media", OWNER="$operator", MODE="0600"
@@ -9,3 +13,5 @@ SUBSYSTEM=="dma_heap", OWNER="$operator", MODE="0600"
 # The I2C bus's drivers_probe, which binds the camera door's driver to a
 # door once the NXS Hub answers, the operator's at each adapter's event.
 SUBSYSTEM=="i2c", ENV{DEVTYPE}=="i2c_adapter", RUN+="/bin/chown $operator /sys/bus/i2c/drivers_probe"
+# The capture buffers' DMA guard: four channels of eight buffers fit the CMA pool.
+ACTION=="add", SUBSYSTEM=="video4linux", ATTR{name}=="raw-capture.*", RUN+="/bin/sh -c 'echo 32 > /sys/module/simaai_v4l2_video/parameters/video_guard_mb'"

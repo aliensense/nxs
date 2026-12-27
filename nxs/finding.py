@@ -6,13 +6,15 @@ The text is the place it names and the fact on one line, then one `  - `
 line per lawful alternative; `where`, `fact` and `alternatives` carry the
 same three things as data, beside the text itself. `InfeasibleConfig` is the
 refusal a law raises, in the same shape, `LockRefused` the refusal of a
-lock file of the store, and `I2CHandlerError` an I2C transfer a bus refused."""
+lock file of the store, and `I2CHandlerError` an I2C transfer a bus refused.
+`refusal_of` is the refusal an exception ends a command in, for the tool's
+entry point and nxsd's request boundary alike."""
 
 from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from nxs.records.fields import ContractError
+from nxs.records.fields import ContractError, RecordError
 
 
 class Finding(str):
@@ -149,3 +151,19 @@ class LockRefused(Exception):
     def text(self) -> str:
         """The refusal as the tool prints it: the fact, then its command."""
         return f"{self._fact}\n  - {self._repair}"
+
+
+#: The status of a command an exception ends in as a refusal (`refusal_of`).
+REFUSAL_STATUS = 1
+
+
+def refusal_of(raised: BaseException) -> Optional[Finding]:
+    """The refusal a command ends in where it raises `raised`, in the tool's own process and under nxsd alike:
+    a lock file the store refuses, with its repair, and a stored image a reader refuses. None for any other
+    exception."""
+    if isinstance(raised, LockRefused):
+        return Finding("", raised.fact, raised.alternatives)
+    if isinstance(raised, RecordError):
+        return Finding.of("", raised)
+
+    return None

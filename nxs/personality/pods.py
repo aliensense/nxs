@@ -115,8 +115,9 @@ def converged(graph: Graph, held: Any, where: str) -> List[str]:
 def law(graph: Graph, where: str) -> None:
     """The declaration law of the NXS Pods and the Cyphal devices the host node reaches. Refused: one
     that no route of the host and no other node reaches, a panel that names a personality twice
-    (`one_panel`), a route two boards declare or one board declares twice (`one_board_per_route`) and
-    a serial two NXS Pods pin (`one_pod_per_board`). None on a rig with no host, and where the roots do
+    (`one_panel`) or declares a value its personality's `.nxs` was not built with (`as_built`), a route two
+    boards declare or one board declares twice (`one_board_per_route`) and a serial two NXS Pods pin
+    (`one_pod_per_board`). None on a rig with no host, and where the roots do
     not read, which the loader's own read of them names."""
     from nxs import blocks
 
@@ -128,6 +129,7 @@ def law(graph: Graph, where: str) -> None:
     except blocks.Refused:
         return None
     found = [spec(graph, node, links) for node, links in _reached(graph, host, chains, where, Node.is_pod)]
+    as_built(graph, found, where)
     reached = [device_spec(node, links) for node, links in _reached(graph, host, chains, where, Node.is_device)]
     one_board_per_route([*found, *reached], where)
     one_pod_per_board(found, where)
@@ -248,6 +250,27 @@ def one_panel(graph: Graph, node: Node, where: str) -> None:
                                    f"{node.name}'s panel names a personality once", [f"drop {click[0]}"])
 
 
+def as_built(graph: Graph, found: List[PodSpec], where: str) -> None:
+    """A personality handed over as its `.nxs` alone runs at the values it was built with: DeclarationError at
+    the first personality of a panel the pod step drives (`found`), a Click's or a module's own, that declares
+    a run row at another value than its image holds (`discovery.unbuilt`), naming both values and the install
+    of the source a compile at that value needs, in the form a source's install takes everywhere
+    (`discovery.SOURCE_INSTALL`). An apply row's or a gate row's value passes, and so does any value of a
+    personality whose source stands. The one refusal of such a value: the staging of the image
+    (`discovery.compiled_click`) takes the values this law passed."""
+    from nxs import discovery
+    from nxs.suite import write
+
+    for sensor in (sensor for pod in found for sensor in pod.sensors):
+        unbuilt = discovery.unbuilt(sensor.personality, sensor.config)
+        if unbuilt is not None:
+            row, declared, built = unbuilt
+            shown = graph.nodes[sensor.node].description.row(row)
+            raise DeclarationError(f"{where}.nodes.{sensor.node}.parameters.{row}: {write.token(shown, declared)} "
+                                   f"needs the source of {sensor.personality}, whose .nxs runs at "
+                                   f"{write.token(shown, built)}", [discovery.SOURCE_INSTALL])
+
+
 def head_type(graph: Graph, node: Node) -> Optional[str]:
     """The type of the camera joined to a pod's head input; None where the pod carries no head or no
     camera joins it."""
@@ -307,7 +330,7 @@ def _reached(graph: Graph, host: Node, chains: Dict[str, Optional[LinkSpec]], wh
              kind: Callable[[Node], bool]) -> Iterator[Tuple[Node, List[LinkSpec]]]:
     """Each node of `kind` that the host reaches, in the declaration's order, with its routes. A node
     another node reaches (`_elsewhere`), and a module that runs on its own, is none of the host's.
-    DeclarationError for any other node no route of the host reaches, and for a panel that names a
+    DeclarationError for any other node no route of the host reaches and for a panel that names a
     personality twice (`one_panel`)."""
     for node in (node for node in graph.nodes.values() if kind(node)):
         links = routes(graph, node, host, chains, where)
@@ -411,6 +434,6 @@ def _ends(edge: Edge, mine: str, other: str) -> Tuple[Optional[Tuple[str, str]],
     return next((e for e in ends if e[0] == mine), None), next((e for e in ends if e[0] == other), None)
 
 
-__all__ = ["CAN_NODE_ID", "ROUTE_TYPES", "STRAPPED", "TRANSPORTS", "at", "bind", "bus_route", "can_node_id",
-           "head_type", "law", "module_firmware_pin", "module_spec", "of", "one_board_per_route", "one_panel",
-           "one_pod_per_board", "panel", "pods", "routes", "spec", "transport"]
+__all__ = ["CAN_NODE_ID", "ROUTE_TYPES", "STRAPPED", "TRANSPORTS", "as_built", "at", "bind", "bus_route",
+           "can_node_id", "head_type", "law", "module_firmware_pin", "module_spec", "of", "one_board_per_route",
+           "one_panel", "one_pod_per_board", "panel", "pods", "routes", "spec", "transport"]

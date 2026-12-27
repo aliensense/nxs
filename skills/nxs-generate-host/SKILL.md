@@ -9,7 +9,7 @@ description: >
   its device tree sources, its CSI-2 receiver's limits or its vendor's
   camera overlay.
 allowed-tools: Read WebFetch WebSearch Write Bash Glob Grep
-argument-hint: [SoM and carrier] [device tree source, overlay or receiver documents]
+argument-hint: "[SoM and carrier] [device tree source, overlay or receiver documents]"
 ---
 
 # Generate an NXS host package

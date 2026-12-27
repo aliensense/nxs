@@ -234,11 +234,6 @@ from nxs.sensor import RegisterClickPersonality, Sample
 
 
 class <SensorName>(RegisterClickPersonality):
-    # ── mikroBUS pin mapping ────────────────────────────
-    PINS = {
-        'drdy': 'mkbus_int',   # Data ready (input)
-    }
-
     # ── Device ID ───────────────────────────────────────
     WHO_AM_I_REG = 0x__
     WHO_AM_I_VALUES = [0x__]
@@ -388,8 +383,6 @@ from nxs.sensor import I2cCommandClickPersonality, Sample, I2cProfile
 class <SensorName>(I2cCommandClickPersonality):
     """<Sensor> I²C command-response personality."""
 
-    PINS = {}   # command-paced parts of this family don't use mkbus_int
-
     # I²C address(es). NXS auto-detects by scanning + trying the
     # first command; no WHO_AM_I register exists on these parts.
     I2C_ADDRS = [0x__]
@@ -472,7 +465,6 @@ from nxs.sensor import I2cCommandClickPersonality, Sample
 class <SensorName>(I2cCommandClickPersonality):
     """<Sensor> baro, on-device int64 compensation."""
 
-    PINS = {}                       # polled; no DRDY line
     I2C_ADDRS = [0x76, 0x77]        # CSB strap selects the address LSB
     WHO_AM_I_REG = 0x00
     WHO_AM_I_VALUES = []            # empty: no WHO_AM_I probe
@@ -581,10 +573,6 @@ class <SensorName>(RegisterClickPersonality):
 
     # SPI-only silicon (no I2C variant), so no I2C_ADDRS.
     BUSES = ('spi',)
-
-    PINS = {
-        'drdy': 'mkbus_int',         # Data ready (input, optional)
-    }
 
     # A part with no WHO_AM_I anchors on a FIXED_VALUE register that
     # always reads one constant (DS <section>); the full field is compared.
@@ -786,7 +774,6 @@ def _read_word(addr):
 
 class ParityEncoder(RegisterClickPersonality):
     BUSES = ('spi',)     # literal bus words are SPI-only
-    PINS = {}            # no data-ready output: poll
     SPI_PROFILE = SpiProfile(max_hz=10_000_000, mode=1)   # DS SPI timing table
 
     # No identity register; every response is parity and error-flag gated.
@@ -890,7 +877,6 @@ from nxs.sensor import ChecksumFletcher, ClickPersonality, StreamClickPersonalit
 
 class <SensorName>(StreamClickPersonality):
     DEFAULT_BAUD = 38400
-    PINS = { 'pps': 'mkbus_int' }
     # The acknowledge answers every receiver of the protocol: no register names the part.
     PROBE_STRENGTH = "presence"
 
@@ -1215,6 +1201,7 @@ class MySensor(RegisterClickPersonality):
                              max_hz=1_000_000)   # DS SPI timing table
     I2C_PROFILE = I2cProfile(max_hz=400_000)     # DS I2C timing table
     BUS = 'i2c'                 # compile-time default transport
+    I2C_ADDRS = [0x68, 0x69]    # DS I2C address table, every strap
     PROBE_STRENGTH = "presence"
 ```
 
@@ -1472,10 +1459,9 @@ default) is set to active-high push-pull in `configure()` through its
 interrupt-polarity bit, cited from the datasheet; an open-drain output
 relies on the Click's pull-up.
 
-- **Register-bus parts with a data-ready output**: declare the pin in
-  `PINS`, use `@measure_loop(trigger="from_config")`, and enable the
-  pin routing in `configure()` per the datasheet's documented
-  procedure. User picks `trigger=drdy` or `trigger=poll` at upload;
+- **Register-bus parts with a data-ready output**: use
+  `@measure_loop(trigger="from_config")`, and enable the pin routing
+  in `configure()` per the datasheet's documented procedure. User picks `trigger=drdy` or `trigger=poll` at upload;
   default is `drdy`. Hardcoding `trigger="poll"` on a part with a
   data-ready output is a capabilities lie — reserve poll for parts
   with genuinely no such pin.
@@ -1486,8 +1472,8 @@ relies on the Click's pull-up.
   writes; needs enabling → the documented sequence goes in
   `configure()`, reserved-bit registers via `write_modify`; the
   deciding section exists but cannot be read → that is a gap — stop
-  with the NOT EXPRESSIBLE card naming the section. A `PINS`/drdy
-  declaration whose pin never pulses is the same capabilities lie as
+  with the NOT EXPRESSIBLE card naming the section. A drdy
+  default whose pin never pulses is the same capabilities lie as
   hardcoded poll, and it fails louder: a DRDY timeout on every load.
 - **Run the bus-time budget** (see "Data path" below) against the
   fastest declared `sample_rate`. Past the budget a part without a
@@ -1799,7 +1785,9 @@ A part whose outputs ride its frame (an accelerometer, a gyroscope, a
 magnetometer) closes its facts file on the `orientation` row: the mount
 rotation of the sensor's frame, a range of the 24 rotation codes, `apply`, id
 `MOUNT_ORIENTATION`, default 0, the codes' names as its labels. Copy the row
-verbatim from `references/click/inertial.md`. No other class declares it. A computed table (values derived at configure time) calls
+verbatim from `references/click/inertial.md`. No other class declares it, and
+a part with two axes drops it: the compile refuses the row where a vector has
+an axis missing. A computed table (values derived at configure time) calls
 `self.declare_parameter()` explicitly; the YAML carries plain facts. A value that
 never passes through `declare_parameter()` is invisible to `nxs describe <nxs-pod>`.
 
@@ -1839,7 +1827,8 @@ just the defaults. Then check the semantics the compiler can't see:
   declared as class attributes for I²C/SPI register personalities. For
   personalities whose `BUSES` includes `'i2c'`, also declare `I2C_ADDRS`
   with every strapped address the part can land on — NXS scans
-  these on load. SPI-only personalities (`BUSES = ('spi',)`) don't need
+  these on load, and the compile refuses an I²C personality that
+  declares none. SPI-only personalities (`BUSES = ('spi',)`) don't need
   `I2C_ADDRS`; the default of `[]` means no I²C scan happens, which
   is correct.
 - **`__init__`**: seeds `self._read_responses` with WHO_AM_I (and any
@@ -1857,8 +1846,7 @@ just the defaults. Then check the semantics the compiler can't see:
   `self.set_baud(...)` carries a matching `param=("name", value)`
   tuple. Fixed writes (reset, interrupt-enable) do not.
 - **Trigger**: a part with any data-ready output — including a
-  fixed-rate sync — declares it in `PINS`, uses
-  `trigger="from_config"`, and enables the pin routing in
+  fixed-rate sync — uses `trigger="from_config"`, and enables the pin routing in
   `configure()`; hardcoded `poll` appears only on parts with no such
   pin or with bus-paced protocols. A drdy default carries either the
   enable sequence or a comment citing the datasheet fact that the

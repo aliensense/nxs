@@ -3,9 +3,14 @@
 
 """A personality by its name or its file, and its image. A name resolves
 in one order: an explicit file (a `.nxs` of either kind, a `.py`, or the
-`.yaml` of a source pair), the store's sealed image, a cam personality
+`.yaml` of a source pair), a cam personality of a root
+`$NXS_CAM_PERSONALITIES` names (`rank`), a cam personality
 installed into the store under the name (the operator's own, compiled
-from its directory), an installed node package's sealed image
+from its directory), an image `nxs install` landed alone in the store, by
+its compatible or a camera head's by its name (`discovery.installed_image`, `discovery.installed_head`),
+the two in the order of their roots, so a
+cam personality of the store's earlier location comes after the image,
+the store's sealed image of the name, an installed node package's sealed image
 (`nxs.packages`), a click personality, a cam personality with a behaviour
 class beside its facts. A caller that
 knows the sensor passes its compatible: a stored personality of the name
@@ -15,7 +20,9 @@ needs compiling compiles here (`compile_source`)."""
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -23,8 +30,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from nxs.camera.dsl import CamPersonality
 from nxs.personality.dsl.base import ClickPersonality
 from nxs.personality.dsl.errors import CompileError
-from nxs.image import MODEL_NAMES, ExecutionModel, admit, format_refusal, peek_format
-from nxs.image_program import model_refusal, dump
+from nxs.image import BODY_CAPS, MODEL_NAMES, ExecutionModel, admit, format_refusal, peek_format
+from nxs.image_model import SUBSYSTEM, kind, unread
+from nxs.image_program import dump, load, model_refusal
 
 from . import ASSET_NAME, IMAGE_SUFFIX, store_dir, store_refusal
 
@@ -77,54 +85,130 @@ class Source:
         return f"{self.origin} {self.path or self.name}"
 
 
+def aside(directory: Any) -> str:
+    """The command that moves the store's `directory`, or a file of it, into the home of the person who runs it, as
+    `<name>.aside`, or `<name>.aside.2` and on where that is taken: `mv` lays a folder into one that stands and
+    writes a file over one. It goes through sudo where they cannot write the store. It may be a personality's only
+    copy, and a reader takes each directory of the store. Its source often lies in the home under its own name."""
+    lead = "" if os.access(Path(directory).parent, os.W_OK) else "sudo "
+    first = f"{Path(directory).name}.aside"
+    free = next(name for count in itertools.count(1) if not os.path.lexists(os.path.join(
+        os.path.expanduser("~"), name := first if count == 1 else f"{first}.{count}")))
+
+    return f"{lead}mv {shlex.quote(str(directory))} ~/{shlex.quote(free)}"
+
+
 def resolve(token: str, compatible: Optional[str] = None) -> Source:
     """The source behind a personality argument, in the module's order;
     with `compatible`, the sensor the caller declares, a cam personality of
     the name that describes another sensor is passed over."""
-    from nxs import discovery, packages
-
     if os.path.isfile(token):
         return _resolve_file(token)
     name = token.lower()
+    found = _bench(name, compatible) or _own(name, compatible) or _stored(name) or _carried(name)
+    if found is not None:
+        return found
+    found, not_a_driver = _click_source(name)
+    found = found or _registered(name, compatible)
+    if found is None:
+        raise ResolveError(f"No personality or file '{token}': {not_a_driver}", prefix="")
+    return found
+
+
+def _bench(name: str, compatible: Optional[str]) -> Optional[Source]:
+    """The cam personality directory `name` reaches (`cam_directory`) where a root `$NXS_CAM_PERSONALITIES`
+    names holds it (`rank`), compiled from its directory ahead of what the store, a node package and the
+    release hold, as its facts come first (`camera.personalities.facts_of`). None for none."""
+    directory = cam_directory(name, compatible)
+    if directory is None or rank(directory) != BENCH:
+        return None
+
+    return directory_source(cam_facts(directory), name)
+
+
+def _stored(name: str) -> Optional[Source]:
+    """The store's sealed image of `name`, None for none. ResolveError where
+    the store cannot serve this nxs (`store_refusal`)."""
     stored = os.path.join(store_dir(), f"{name}{IMAGE_SUFFIX}")
-    if os.path.isfile(stored):
-        refusal = store_refusal()
-        if refusal:
-            raise ResolveError(refusal)
-        return image_source(stored, name, origin="store")
-    # A cam personality installed into the store under a shipped package's
-    # name is the operator's own: it compiles from its directory before the
-    # package's image of that name is read, when it describes the sensor
-    # the caller declares.
-    if _extension_of(name):
-        found = named_source(name, compatible)
-        if found is not None:
-            return found
+    if not os.path.isfile(stored):
+        return None
+    refusal = store_refusal()
+    if refusal:
+        raise ResolveError(refusal)
+    return image_source(stored, name, origin="store")
+
+
+def _own(name: str, compatible: Optional[str]) -> Optional[Source]:
+    """What the store holds of `name` itself: a cam personality installed into the store under the name
+    (`_extension`) and the image `nxs install` landed alone (`_installed`), in the order `discovery.cam_roots`
+    reads their roots. A directory of the store's earlier location comes after the image (`rank`). None for
+    none."""
+    steps = (_installed, _extension) if _after_store(name) else (_extension, _installed)
+
+    return steps[0](name, compatible) or steps[1](name, compatible)
+
+
+def _extension(name: str, compatible: Optional[str]) -> Optional[Source]:
+    """A cam personality installed into the store under a shipped package's
+    name, the operator's own, where it describes the sensor the caller
+    declares: it compiles from its directory before the package's image of
+    that name is read. None for none."""
+    return named_source(name, compatible) if _extension_of(name) else None
+
+
+def _carried(name: str) -> Optional[Source]:
+    """An installed node package's sealed image of `name`, None for none."""
+    from nxs import packages
+
     carried = packages.image(name)
-    if carried is not None:
-        return image_source(str(carried), name, origin="package")
+    return image_source(str(carried), name, origin="package") if carried is not None else None
+
+
+def _click_source(name: str) -> Tuple[Optional[Source], str]:
+    """`(source, why)`: the click personality `name`'s class, installed or
+    shipped, and empty; else None and why no click personality loads."""
+    from nxs import discovery
+
     try:
         cls = discovery.load_click_personality(name)
     except discovery.ClickPersonalityNotFound as e:
-        not_a_driver = str(e)
-    else:
-        path = discovery.personality_file(name, "py")
-        return _class_source(cls, path or _module_file(cls), name,
-                             origin="store" if path else "built-in")
-    # The name decides wherever a personality holds it, on every host; the
-    # sensor decides only where nothing does.
+        return None, str(e)
+    path = discovery.personality_file(name, "py")
+
+    return _class_source(cls, path or _module_file(cls), name, origin="store" if path else "built-in"), ""
+
+
+def _installed(name: str, compatible: Optional[str]) -> Optional[Source]:
+    """The image `nxs install` landed alone for `compatible` (`discovery.installed_image`). With no compatible,
+    the image of the type `name`, else a camera head's by its personality's name (`discovery.installed_head`).
+    None for none."""
+    from nxs import discovery
+
+    path = discovery.installed_image(compatible) if compatible else \
+        discovery.installed_image(name) or discovery.installed_head(name)
+    return image_source(str(path), name, origin="store") if path is not None else None
+
+
+def _registered(name: str, compatible: Optional[str]) -> Optional[Source]:
+    """A cam personality directory of the registry: the name decides
+    wherever a personality holds it, on every host, and the sensor decides
+    only where nothing does. None for none."""
     found = named_source(name, compatible) or registry_source(name)
     if found is not None and _describes(found, compatible):
         return found
-    found = registry_source(compatible) if compatible else None
-    if found is not None:
-        return found
-    raise ResolveError(f"No personality or file '{token}': {not_a_driver}", prefix="")
+    return registry_source(compatible) if compatible else None
 
 
 def _describes(source: Source, compatible: Optional[str]) -> bool:
     """Whether a registry source is the sensor `compatible` (any, for None)."""
     return compatible is None or source.facts is None or source.facts.compatible == compatible
+
+
+def _after_store(name: str) -> bool:
+    """Whether the cam personality directory `name` resolves to sits in a root read after the store an install
+    writes (`rank`)."""
+    directory = cam_directory(name)
+    return directory is not None and rank(directory) == LATER
 
 
 def _extension_of(name: str) -> bool:
@@ -157,10 +241,10 @@ def cam_directories() -> List[Path]:
         return []
     found = [child for root in roots if root.is_dir() for child in sorted(root.iterdir())
              if _role(child) == SENSOR_ROLE]
-    for fact in _shadows(found):
+    for directory, fact in _shadows(found):
         if fact not in _reported:
             _reported.add(fact)
-            print(f"nxs: {fact}: remove it or rename it", file=sys.stderr)
+            print(f"nxs: {fact}: move it aside with {aside(directory)}", file=sys.stderr)
     return found
 
 
@@ -193,19 +277,50 @@ def in_store(directory: Path) -> bool:
     return directory.parent.resolve() in stores
 
 
+#: The ranks of a cam personality's root, first to last (`rank`): a root `$NXS_CAM_PERSONALITIES` names, the
+#: store an install writes, then a later root, the store's earlier location, an installed node package's or
+#: the source tree's.
+BENCH, STORE, LATER = range(3)
+
+
+def rank(directory: Path) -> int:
+    """The rank of the root the cam personality directory `directory` sits in, `BENCH`, `STORE` or `LATER`.
+
+    @details The one rank both readers of a camera head take, its facts
+             (`camera.personalities.facts_of`) and its program (`resolve`). A
+             bench names its roots by hand, so they stay ahead of the store, a
+             node package and the release. An image or a source installed into
+             the store stays ahead of a later root.
+    """
+    from nxs import discovery
+
+    try:
+        named = discovery.named_roots(discovery.PERSONALITIES_ENV, "cam personalities")
+    except discovery.PackageError:
+        named = []
+    parent = directory.parent.resolve()
+    if parent in {root.resolve() for root in named}:
+        return BENCH
+
+    return STORE if parent == Path(discovery.PERSONALITY_DIR).resolve() else LATER
+
+
 def sealed_facts() -> List[Any]:
     """The facts every sealed camera image carries in its trailer, the
-    store's then each node package's, the first image of a name winning.
+    store's then each node package's, the first image of a name winning,
+    then each image `nxs install` landed alone (`discovery.installed_images`).
     An image this tool cannot read is named on stderr and passed over."""
     from nxs import discovery
 
+    roots = dict.fromkeys([discovery.store_dir(), *discovery.personality_dirs()])
+    found = [path for root in roots for path in (sorted(Path(root).glob(f"*{IMAGE_SUFFIX}"))
+                                                  if os.path.isdir(root) else ())]
     out, seen = [], set()
-    for root in dict.fromkeys([discovery.store_dir(), *discovery.personality_dirs()]):
-        for path in sorted(Path(root).glob(f"*{IMAGE_SUFFIX}")) if os.path.isdir(root) else ():
-            if path.stem not in seen:
-                seen.add(path.stem)
-                facts = image_facts(path)
-                out += [facts] if facts is not None else []
+    for path in [*found, *discovery.installed_images().values()]:
+        if path.stem not in seen:
+            seen.add(path.stem)
+            facts = image_facts(path)
+            out += [facts] if facts is not None else []
     return out
 
 
@@ -216,7 +331,6 @@ def image_facts(path: Path) -> Optional[Any]:
     from nxs.camera import trailer as cam_trailer
     from nxs.image import trailer_bytes
     from nxs.personality import records
-    from nxs.image_program import load
 
     def read() -> Optional[Any]:
         try:
@@ -250,12 +364,13 @@ def _role(directory: Path) -> Optional[str]:
     """The role a directory's `<name>.yaml` names in its `meta`, None for a
     directory with no such file or a file that does not parse."""
     import yaml
+    from nxs.store import load_yaml
 
     path = _facts_file(directory)
 
     def meta_role() -> Optional[str]:
         try:
-            doc = yaml.safe_load(path.read_text())
+            doc = load_yaml(path.read_text())
         except (OSError, yaml.YAMLError):
             return None
         meta = doc.get("meta") if isinstance(doc, dict) else None
@@ -286,17 +401,17 @@ def _hidden(directory: Path, found: List[Path]):
         return None
 
 
-def _shadows(found: List[Path]) -> List[str]:
-    """The fact of each store directory that takes a shipped personality's
-    name while describing another sensor: it hides the first directory of
+def _shadows(found: List[Path]) -> List[Tuple[Path, str]]:
+    """Each store directory that takes a shipped personality's
+    name while describing another sensor, with that fact: it hides the first directory of
     its name outside the stores, else the node package's image of it."""
     facts = []
     for directory in (d for d in found if in_store(d)):
         hidden = _hidden(directory, found)
         own = _sensor(directory)
         if hidden and own is not None and hidden.compatible != own:
-            facts.append(f"{directory} describes {own} and hides the shipped {hidden.name} "
-                         f"for {hidden.compatible} by name")
+            facts.append((directory, f"{directory} describes {own} and hides the shipped {hidden.name} "
+                                     f"for {hidden.compatible} by name"))
     return facts
 
 
@@ -371,6 +486,7 @@ def _facts_at(yaml_path: str):
     """The facts file of a source pair: the NXS Hub layout (`<x>/<x>.yaml`)
     loads with its blobs and provenance, a flat pair by its facts alone."""
     import yaml as _yaml
+    from nxs.store import load_yaml
 
     from nxs.camera.facts import Facts
     from nxs.records.fields import ContractError
@@ -381,7 +497,7 @@ def _facts_at(yaml_path: str):
         if root.name == stem:
             return Facts(root)
         with open(yaml_path, encoding="utf-8") as fh:
-            doc = _yaml.safe_load(fh)
+            doc = load_yaml(fh)
         if not isinstance(doc, dict):
             raise ResolveError(f"{yaml_path}: not a facts file mapping")
         return Facts.from_data(doc, stem)
@@ -442,7 +558,9 @@ def image_source(path: str, name: str, origin: str) -> Source:
     admitted under its kind's cap (`admit`), as a compile admits the image
     it serializes: every image the tool sends passes one of the two.
     ResolveError names an image of another format, of no model this tool
-    knows, or past its cap."""
+    knows, of a model whose body goes to an NXS Module's file socket, past
+    its cap, one that does not load, or one that holds what this tool does
+    not read."""
     with open(path, "rb") as fh:
         img = fh.read()
     try:
@@ -459,11 +577,31 @@ def image_source(path: str, name: str, origin: str) -> Source:
         raise ResolveError(text)
     if model not in MODEL_NAMES:
         raise ResolveError(f"{path}: {model_refusal(model)}")
+    if model in BODY_CAPS:
+        raise ResolveError(f"{path}: a {MODEL_NAMES[model]} image goes to an NXS Module's file socket, never "
+                           f"an NXS Pod's")
     try:
-        admit(img, name, schedule=model == ExecutionModel.SCHEDULE)
+        admit(img, name, model)
     except CompileError as exc:
         raise ResolveError(str(exc)) from None
+    held = _held(img, path)
+    if held == SUBSYSTEM:
+        raise ResolveError(f"{path} is a subsystem's drawing, which the solver flattens: a declaration names "
+                           f"its type, and no device runs it")
+    if held:
+        raise ResolveError(f"{path} holds {held}, which this nxs does not read")
     return Source(FORM_IMAGE, origin, name, path=path, image=img, image_model=model)
+
+
+def _held(img: bytes, path: str) -> str:
+    """What `img`, read from `path`, holds that no device runs from an upload: a subsystem's drawing
+    (`image_model.kind`), else what this tool does not read (`image_model.unread`); empty for an image the
+    upload sends. ResolveError names the file and the reader's line for an image that does not load."""
+    try:
+        compiled = load(img)
+    except ValueError as exc:
+        raise ResolveError(f"{path}: {exc}") from None
+    return SUBSYSTEM if kind(compiled) == SUBSYSTEM else unread(compiled)
 
 
 def compile_source(source: Source, config: Dict[str, Any]):

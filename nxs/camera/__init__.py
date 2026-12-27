@@ -13,8 +13,7 @@ camera root: the slots and the schedule names (`slots`), the names the
 settle law writes (`settled`), the interfaces a block's description
 publishes (`PortLaws`, `PortProbe`, `OwnerFacts`, `OwnerPackage`,
 `Addresses`, `Served`), the cameras this host holds as a block serves them
-(`held_cameras`), a device no root reaches converged by them (`converge_held`), a root
-as the laws read it (`PortView`), the owner's and the camera's blocks
+(`held_cameras`), a root as the laws read it (`PortView`), the owner's and the camera's blocks
 (`OwnerBlock`, `CameraBlock`), an owner's plan of one connector
 (`connector`) and a head's steps (`head_steps`). For a host's and a node's
 programs: the delivery check a host's bring-up runs (`delivery`) and the
@@ -37,7 +36,7 @@ from nxs.camera.head_steps import POD, action_inputs, fills, programs
 from nxs.camera.laws import FRAME_LAWS, ApplyLaw, CameraLaws, LawFamily, RegSpec, apply_law
 from nxs.camera.frames import Frame, frames
 from nxs.camera.owner_block import OwnerBlock
-from nxs.camera.personalities import Personality, converge_held, held, install_hint
+from nxs.camera.personalities import Personality, held, install_hint
 from nxs.camera.port import PortView, running_mode
 from nxs.camera.port_laws import Addresses, OwnerFacts, OwnerPackage, Served
 from nxs.camera.settled import (ADDRESS, DOOR, FLASHED, GAIN_MDB, HEAD_DATA_TYPE, HEAD_LANES, OWNED, PULSED, STAGED,
@@ -115,7 +114,6 @@ __all__ = [
     "cable_connector",
     "camera_options",
     "control_register",
-    "converge_held",
     "decode_presence",
     "delivery",
     "encode_presence",

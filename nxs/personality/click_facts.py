@@ -71,6 +71,13 @@ def is_decodable(fields: List[dict]) -> bool:
     return all(f.get('type', 'int16') in _TYPE_INFO for f in fields)
 
 
+def is_calibrated(fields: List[dict]) -> bool:
+    """True if a calibration touches one of `fields`: an axis of an acceleration, a rate or a magnetic field, or an
+    angle."""
+    groups, angle_names = _calibrated_fields({f['name']: 0 for f in fields if f.get('type') != 'string'}, fields)
+    return bool(groups or angle_names)
+
+
 def sample_width(fields: List[dict]):
     """Sample extent from the descriptors, the furthest field end, or None when
     a string field has no count (it consumes the rest of the buffer)."""

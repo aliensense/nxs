@@ -61,6 +61,11 @@ class _Sample(ctypes.Structure):
                 ("data", ctypes.c_uint8 * _SAMPLE_DATA_MAX)]
 
 
+class _TimeExchange(ctypes.Structure):
+    """`nxs_time_exchange.h`, a header of the library's own."""
+    _fields_ = [("sent_ns", ctypes.c_int64), ("landed_ns", ctypes.c_int64), ("device_us", ctypes.c_uint64)]
+
+
 class _TimeSyncFit(ctypes.Structure):
     _fields_ = [("len", ctypes.c_uint32), ("bytes", ctypes.c_uint8 * 65536)]
 
@@ -157,6 +162,7 @@ def _declare_pod(lib: ctypes.CDLL) -> None:
                        ("nxs_device_time_sync_push", [pod, ctypes.POINTER(_TimeSync)]),
                        ("nxs_device_time_sync_read", [pod, ctypes.POINTER(_TimeSync)]),
                        ("nxs_device_time_us", [pod, ctypes.POINTER(ctypes.c_uint64)]),
+                       ("nxs_device_time_exchange", [pod, ctypes.POINTER(_TimeExchange)]),
                        ("nxs_device_time_sync_fit", [pod, ctypes.POINTER(_TimeSyncFit)]),
                        ("nxs_device_time_sync_adopt", [pod, ctypes.POINTER(_TimeSyncFit)]),
                        ("nxs_device_calibration", [pod, u8p, ctypes.c_size_t,

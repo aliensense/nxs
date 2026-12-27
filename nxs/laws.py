@@ -23,11 +23,10 @@ builds on, each over every root of the declaration before the next starts
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import dataclasses
-from typing import (Any, Callable, Dict, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple,
-                    runtime_checkable)
+from typing import (Any, Callable, Collection, ContextManager, Dict, List, Mapping, Optional, Protocol, Sequence,
+                    Tuple, runtime_checkable)
 
 from nxs import blocks, packages
 
@@ -41,6 +40,10 @@ _LAWS: Dict[Tuple[str, Callable[..., Any]], Tuple[str, Tuple[str, ...], Tuple[st
 #: Whether a scan law asked now may change the rig, by a trial that uploads a personality or joins a resource:
 #: a dry run's scan may not (`dry`).
 _TRYING: contextvars.ContextVar[bool] = contextvars.ContextVar("nxs_laws_trying", default=True)
+#: The read of the roots that run beside a scan, by name: a scan law changes nothing a running root's stream
+#: needs (`beside`).
+_RUNNING: contextvars.ContextVar[Callable[[], Collection[str]]] = contextvars.ContextVar("nxs_laws_running",
+                                                                                         default=frozenset)
 #: The family whose law derives each fact, by the fact's name.
 _FACTS: Dict[str, Tuple[str]] = {}
 #: A law as the kernel asks it: its family, its function and the facts it derives.
@@ -292,20 +295,27 @@ def found(view: Any, owner: Any, hold: Any) -> List[Found]:
     return [one for _family, law, _derives in _asked(_SCAN) for one in law(view, owner, hold)]
 
 
-@contextlib.contextmanager
-def dry() -> Iterator[None]:
+def dry() -> ContextManager[None]:
     """Ask the scan laws within as a dry run asks them: a law changes nothing on the rig, and names on
     its lines what a run would try (`trying`)."""
-    token = _TRYING.set(False)
-    try:
-        yield
-    finally:
-        _TRYING.reset(token)
+    return blocks.within(_TRYING, False)
 
 
 def trying() -> bool:
     """Whether a scan law asked now may change the rig by a trial: False within `dry`."""
     return _TRYING.get()
+
+
+def beside(running: Callable[[], Collection[str]]) -> ContextManager[None]:
+    """Ask the scan laws within beside the roots `running` reads by name, each read when a law asks
+    (`runs`)."""
+    return blocks.within(_RUNNING, running)
+
+
+def runs(root: str) -> bool:
+    """Whether the root named `root` runs beside the scan asked now, so its streams hold the parts a scan
+    law would change: False outside `beside`."""
+    return root in _RUNNING.get()()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -403,5 +413,6 @@ def _built(asked: List[_Asked]) -> List[_Asked]:
     return out
 
 
-__all__ = ["Across", "Found", "Law", "LawFile", "Mismatch", "Settled", "Swept", "Unverified", "declaration", "derive",
-           "dry", "files", "files_of", "forget", "found", "holder", "scan", "settle", "settled", "sweep", "swept", "trying"]
+__all__ = ["Across", "Found", "Law", "LawFile", "Mismatch", "Settled", "Swept", "Unverified", "beside", "declaration",
+           "derive", "dry", "files", "files_of", "forget", "found", "holder", "runs", "scan", "settle", "settled",
+           "sweep", "swept", "trying"]

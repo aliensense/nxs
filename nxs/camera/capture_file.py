@@ -25,14 +25,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from nxs import blocks, runners
+from nxs import blocks, consumers, generations, runners
 from nxs._generated_constants import NxsMap
 from nxs.camera import describing
 from nxs.camera.frames_offer import cameras, held, part_format
 from nxs.camera.port_laws import OwnerFacts
 from nxs.camera.port import Link, PortView
 from nxs.laws import Laid
-from nxs import image_program as program
 from nxs.records import graph as rg
 from nxs.records.blocks import OWNER
 from nxs.records.fields import ACTIONS
@@ -99,6 +98,31 @@ def files(graph: Any, composed: Mapping[str, Composed]) -> Laid:
     return Laid(files=out, refused=tuple(refused))
 
 
+def claim(root: str, row: int) -> Optional[str]:
+    """The claim of the link of the root `root` that holds the resource row `row`, by the `port` and `link` its
+    capture file in the current generation states (`consumers.link_claim`), the name `nxssrc` takes from the same
+    file; None where no capture file holds that row."""
+    now = generations.current()
+    for path in sorted((now.path / CAPTURE).glob(f"{root}-*")) if now is not None else ():
+        keys = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        if keys.get("resource") == str(row) and "port" in keys and "link" in keys:
+            return consumers.link_claim(keys["port"], keys["link"])
+
+    return None
+
+
+def libraries(directory: Path, root: str) -> Tuple[str, ...]:
+    """The frame library each capture file of the root `root` names under the generation directory
+    `directory`, in the links' name order; none for a root that keeps no capture file."""
+    named = []
+    for path in sorted((directory / CAPTURE).glob(f"{root}-*")):
+        lines = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        if "frames" in lines:
+            named.append(lines["frames"])
+
+    return tuple(named)
+
+
 def _root_files(view: RootView, composed: Composed) -> Laid:
     """Every camera link's capture file of the root `composed`, by its name under the generation, and
     what the root's owner's block lays itself."""
@@ -124,7 +148,7 @@ def _gate(view: RootView, composed: Composed, owner: OwnerFacts) -> _Keys:
     registered (`nxs.runners.libraries`), in their order, by whole paths, and the image's
     two gate schedules. No keys for an image without them, or whose gate runs a step of the owner's
     block."""
-    records = rg.read_records({int(tag): bytes(payload) for tag, payload in program.load(composed.image).trailer})
+    records = rg.read_image(composed.image, composed.name)
     off, on = records.schedule(GATE_OFF), records.schedule(GATE_ON)
     if off is None or on is None or not _ownerless(records, (off, on)):
         return []

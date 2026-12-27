@@ -31,11 +31,11 @@ import zlib
 
 from nxs._generated_constants import NxsDevices, NxsMap
 from nxs.blocks import OWN, STEP, Frozen, Peer, Refused, Report, Said, Seen, member, served
-from nxs.camera import (FLASHED, OWNED, POD, STAGED, Personality, action_inputs, converge_held, fills, head_of, held,
+from nxs.camera import (FLASHED, OWNED, POD, STAGED, Personality, action_inputs, fills, head_of, held,
                         install_hint, programs, running_mode, slots)
 from nxs.compose import Plan, Program, Step
 from nxs.description import Description
-from nxs.personality import ADDRESS, FIRMWARE, pod_from_records
+from nxs.personality import ADDRESS, FIRMWARE, converge_device, pod_from_records, would_erase
 from nxs.finding import Finding
 from nxs.generations import View
 from nxs.records.ports import Port
@@ -93,6 +93,10 @@ AT_CAMERA_DOOR = re.compile(r"^(?P<block>\S+): 0x(?P<address>[0-9a-f]+) answers 
                             r"release 1\.2 NXS Pod$")
 NOT_TAKEN = re.compile(r"^(?P<block>\S+): the NXS Pod answers (?P<build>.+) after the push of firmware "
                        r"0x[0-9a-f]{8}$")
+#: The library's refusal before a push whose image another key signed than the NXS Pod's bootloader takes,
+#: each key by its kind (`PodBlock::judge_key`).
+OTHER_KEY = re.compile(r"^(?P<block>\S+): the NXS Pod's bootloader takes the (?P<takes>\w+) key, and firmware "
+                       r"0x[0-9a-f]{8} is signed with the (?P<signed>\w+) key$")
 #: A door the step cannot name behind an NXS Hub's link, whose address is an alias.
 UNNAMED_DOOR = "<its NXS Pod door>"
 
@@ -156,15 +160,19 @@ class PodBlock:
     #: The NXS Pod `node`, the declaration's pod node that no root reaches, brought to the
     #: generation its view shows of it: its firmware from the generation's own copy, its node-ID,
     #: its model, its panel, its empty head and its rows.
-    #: The family's one binding does it (`nxs.camera.converge_held`). 0, or a negative errno.
-    converge = staticmethod(converge_held)
+    #: The personality family's program does it (`nxs.personality.converge_device`). 0, or a negative errno.
+    converge = staticmethod(converge_device)
+
+    #: What that convergence takes from the NXS Pod `node` for good, erased or replaced, read with nothing written
+    #: (`nxs.personality.would_erase`).
+    would_erase = staticmethod(would_erase)
 
     def status(self, node: Any, resident: bool = False) -> Report:
-        """What the NXS Pod `node`, the declaration's pod node that no root reaches, reads now
+        """What the NXS Pod `node`, a pod node of the declaration, reads now
         (`nxs.personality.status_device`), under nxsd where `resident`: the fields of its report (whether it
         is up, its personality, its VM, its firmware, its sync, serial and calibration verdicts, its drift and
-        the personalities its store holds), its lines (`_status_lines`), which the frame that prints a node
-        no root reaches places under the node's name, and the finding of a silent or a deviating pod (`_silent`)."""
+        the personalities its store holds), its lines (`_status_lines`), which the frame that prints the rig's
+        pods places under the node's name, and the finding of a silent or a deviating pod (`_silent`)."""
         from nxs.personality import status_device
 
         read = status_device(node, resident)
@@ -221,12 +229,15 @@ def _refusal(node: str, resource: str, refusal: str) -> Optional[Any]:
     """The firmware step's refusal (`FirmwareRefusal`) of the pod `node` the library's `refusal` words: at
     the camera door of a release 1.2 NXS Pod, its address row with the NXS Pod door one below the address
     the step reached, a door it names by its place behind an NXS Hub's link (`resource`); a push not
-    taken, with the build the NXS Pod answers. None for any other refusal."""
-    from nxs.personality import FIRMWARE_REFUSALS, OLD_BUILD, WRONG_DOOR, FirmwareRefusal, firmware_refusal
+    taken, with the build the NXS Pod answers; a push refused for its key, with both keys' kinds. None for
+    any other refusal."""
+    from nxs.personality import FIRMWARE_REFUSALS, OLD_BUILD, WRONG_DOOR, FirmwareRefusal, firmware_refusal, key_refusal
 
-    door, taken = AT_CAMERA_DOOR.match(refusal), NOT_TAKEN.match(refusal)
+    door, taken, keyed = AT_CAMERA_DOOR.match(refusal), NOT_TAKEN.match(refusal), OTHER_KEY.match(refusal)
     if taken is not None and taken["block"] == node:
         return firmware_refusal(OLD_BUILD, build=taken["build"])
+    if keyed is not None and keyed["block"] == node:
+        return key_refusal(keyed["takes"], keyed["signed"])
     if door is None or door["block"] != node:
         return None
     if resource.startswith(f"{GMSL}."):
@@ -249,37 +260,65 @@ def _status_lines(node: Any, read: Any) -> Tuple[str, ...]:
     head = f"{read.link}  {EARLIER_INTERFACE if read.earlier_interface is not None else 'ok'}{known}"
     outputs = (f"outputs: {' '.join(read.outputs)}",) if read.outputs else ()
 
-    return (head, *outputs, *_deviations(read))
+    return (head, *outputs, *_deviations(node, read))
 
 
 def _silent(node: Any, read: Any) -> Tuple[Finding, ...]:
     """The finding of the declared NXS Pod `node` that does not answer on any of its routes, with the read that
-    judges it again, and of one that deviates from its declaration (`_deviations`), with the compose that
-    brings it back; none for a pod that runs as declared and one nxsd's time push holds."""
+    judges it again, of one that deviates from its declaration (`_deviations`), with the compose that brings
+    it back, and of each Click it draws while it runs no click personality (`_clickless`); none for a pod that
+    runs as declared and one nxsd's time push holds."""
     if read.held:
         return ()
     if read.up:
-        kinds = [line[2:].split(":")[0] for line in _deviations(read)]
-        return (Finding(f"nodes.{node.name}", f"{node.name} deviates from its declaration: {', '.join(kinds)}",
-                        ["nxs compose"]),) if kinds else ()
+        kinds = [line[2:].split(":")[0] for line in _deviations(node, read)]
+        deviates = (Finding(f"nodes.{node.name}", f"{node.name} deviates from its declaration: {', '.join(kinds)}",
+                            ["nxs compose"]),) if kinds else ()
+        return deviates + _clickless(node, read)
     routes = "; ".join(route.describe() for route in node.links)
 
     return (Finding(f"nodes.{node.name}", f"{node.name} does not answer on {routes}", [f"nxs describe {node.name}"]),)
 
 
-def _deviations(read: Any) -> Tuple[str, ...]:
-    """A `! ` line for each way the pod `read` read deviates from its declaration: the interface it serves
-    alone where it is an earlier one, else a silent declared link, a VM not measuring, drift, a serial its pin does
-    not name and a stale calibration."""
+def _clickless(node: Any, read: Any) -> Tuple[Finding, ...]:
+    """The finding of each Click the declaration draws on the socket of the NXS Pod `node` where `read` reads
+    the pod running no click personality, by the Click's node, with the compose that lands it; none for a pod
+    of an earlier interface, whose reads mean nothing."""
+    if read.earlier_interface is not None or read.personality not in ("", "-"):
+        return ()
+
+    fact = f"{node.name} runs no click personality, and the declaration draws {{}} on its mikroBUS socket"
+
+    return tuple(Finding(f"nodes.{click.node or node.name}", fact.format(click.personality), ["nxs compose"])
+                 for click in node.sensors)
+
+
+def _deviations(node: Any, read: Any) -> Tuple[str, ...]:
+    """A `! ` line for each way the pod `node` as `read` read it deviates from its declaration: the interface it
+    serves alone where it is an earlier one, else a silent declared link, a VM not measuring, drift, a serial its
+    pin does not name and a stale calibration. A pod that declares no Click converges to a parked runner, so its
+    idle VM agrees, and a calibration guard with no personality running has nothing to compare against."""
     if read.earlier_interface is not None:
         return (f"! interface: {earlier_interface_text(read.earlier_interface)}; {EARLIER_INTERFACE_NOTE}",)
-    kinds = (("link", DEGRADED if read.degraded else ""),
-             ("vm", read.vm_state if read.vm_state not in ("", "running") else ""),
+    kinds = (("link", DEGRADED if read.degraded else ""), ("vm", _vm(node, read)),
              ("drift", read.drift if read.drift not in ("", "-") else ""),
-             ("serial", read.serial_ok if read.serial_ok == "MISMATCH" else ""),
-             ("cal", read.cal if read.cal in ("STALE", "unguarded") else ""))
+             ("serial", read.serial_ok if read.serial_ok == "MISMATCH" else ""), ("cal", _cal(read)))
 
     return tuple(f"! {kind}: {fact}" for kind, fact in kinds if fact)
+
+
+def _vm(node: Any, read: Any) -> str:
+    """The VM's deviation, its state where it measures nothing, none for the idle VM of a pod that declares no
+    Click, whose runner compose parks."""
+    parked = not node.sensors and read.vm_state == "idle"
+
+    return read.vm_state if read.vm_state not in ("", "running") and not parked else ""
+
+
+def _cal(read: Any) -> str:
+    """The calibration guard's deviation where a personality runs, none where none runs, since the guard then has
+    nothing to compare against."""
+    return read.cal if read.cal in ("STALE", "unguarded") and read.personality not in ("", "-") else ""
 
 
 def _pinned(node: Any, view: View) -> Dict[str, str]:

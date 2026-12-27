@@ -14,8 +14,10 @@ from nxs._generated_constants import Calibration as CalConstants
 from nxs._generated_constants import FieldSemantics, RunnerStates
 from nxs.term import status_line
 from nxs.personality.client import (CALIB_ERR_REASON, ERRNO_EAGAIN, DeviceRefused,
-                        SupportsCalibration, active_driver_tag, err_reason,
+                        SupportsCalibration, err_reason, name_tags,
                         rotation_name, runner_state_name)
+from nxs.personality.description_pod import known_name
+from nxs.personality.served_name import Served, TypeUnread, served
 
 # Accel-wizard tuning. The stillness threshold pairs with the metric
 # `is_still` computes; retune them together.
@@ -99,12 +101,52 @@ def _bucket_index(name: str) -> int:
     return {'accel': 0, 'gyro': 1, 'mag': 2}[name]
 
 
-def _driver_tag(t) -> Tuple[str, int]:
-    """The running sensor's name and identity tag. The tag a solve stamps
-    must be the one the guard later compares against, so both sides go
-    through `_active_tag`."""
-    name = t.read_personality_name() or ''
-    return name, active_driver_tag(t)
+class NameCut(RuntimeError):
+    """The whole name of the running click personality is not known here: no tag made from it binds a solve."""
+
+    def __init__(self, runs: Served):
+        super().__init__(f"I²C cuts the name of its Click {runs.type or runs.name} to {runs.name}, so nothing is "
+                         f"written — nxs install <directory> of its personality")
+        self._spelt = runs.spelled() if runs.is_spelt() else None
+
+    @property
+    def spelt(self) -> Optional[str]:
+        """The name as its type spells it, None where the type does not spell the letters served."""
+        return self._spelt
+
+
+def _names(runs: Served, known: str) -> List[str]:
+    """The whole names `runs` may carry: the one this host knows first, then each its type spells."""
+    spelt = runs.spellings() if runs.is_spelt() else []
+
+    return list(dict.fromkeys([known, *spelt] if known else spelt))
+
+
+def _driver_tag(t, record) -> Tuple[str, int]:
+    """The running sensor's name and identity tag, which a solve stamps and the guard later compares against. The
+    name is the one of its spellings whose tag `record` carries, as both sample streams take it. Where the record
+    carries none, it is the whole name this host knows (`known_name`), or the one spelling there is. NameCut for a
+    name that is neither, TypeUnread where the read that tells failed."""
+    runs = served(t)
+    known = known_name(runs)
+    names = _names(runs, known)
+    tags = name_tags(t, names)
+    stamped = {*record.personality_tags, record.encoder_tag} - {0}
+    found = next((pair for pair in zip(names, tags) if pair[1] in stamped), None)
+    if found is None and not known and len(names) != 1:
+        raise TypeUnread(runs) if runs.unread else NameCut(runs)
+
+    return found or (names[0], tags[0])
+
+
+def _bound(t) -> Optional[Tuple[str, int]]:
+    """The name and the tag a solve of the host's own binds to (`_driver_tag`), read before any pose is asked for;
+    None, with the reason said, where this host cannot know them."""
+    try:
+        return _driver_tag(t, t.read_calibration())
+    except (NameCut, TypeUnread) as unknown:
+        print(f"calibrate: {unknown}", file=sys.stderr)
+        return None
 
 
 def _supports(t, args) -> bool:
@@ -321,11 +363,26 @@ def _keep_pose(means: dict, run: Tuple[str, list]) -> None:
             done=True)
 
 
+def _eight_poses(t, names, clock) -> Optional[Tuple[list, list]]:
+    """The means of the six axis poses and of the two check poses the wizard asks for; None, with the ones left out
+    said, where the stream ends before the last."""
+    labels = list(_POSE_LABELS.values()) + ['check', 'flipped']
+    means = _capture_poses(t, names, labels, clock)
+    missing = [l for l in labels if l not in means]
+    if missing:
+        print(f"\ncalibrate: stream ended before {' '.join(missing)}",
+              file=sys.stderr)
+        return None
+    checks = [means.pop('check'), means.pop('flipped')]
+
+    return list(means.values()), checks
+
+
 def cmd_accel(t, args, clock=time.monotonic) -> int:
     fields, names = _require(
             t, args, FieldSemantics.SubjectBucket.ACCELERATION,
             'accel vector (ACCEL_X/Y/Z semantics)')
-    if names is None:
+    if names is None or (bound := _bound(t)) is None:
         return 1
     print("accel calibration — 8 still poses, any order:\n"
           "  +X -X +Y -Y +Z -Z   each axis pointing up, then down\n"
@@ -333,22 +390,18 @@ def cmd_accel(t, args, clock=time.monotonic) -> int:
           "0.40-0.80 g\n"
           "  flipped             the same corner pointing down (every axis "
           "reversed)")
-    labels = list(_POSE_LABELS.values()) + ['check', 'flipped']
-    means = _capture_poses(t, names, labels, clock)
-    missing = [l for l in labels if l not in means]
-    if missing:
-        print(f"\ncalibrate: stream ended before {' '.join(missing)}",
-              file=sys.stderr)
+    poses = _eight_poses(t, names, clock)
+    if poses is None:
         return 1
-    checks = [means.pop('check'), means.pop('flipped')]
+    axes, checks = poses
 
     try:
-        sol = calsolve.solve_accel(list(means.values()))
+        sol = calsolve.solve_accel(axes)
         err = max(calsolve.verify_accel(sol, c) for c in checks)
     except calsolve.CalSolveError as e:
         print(f"✗ {e}", file=sys.stderr)
         return 1
-    personality, tag = _driver_tag(t)
+    personality, tag = bound
     record = t.read_calibration().replace_vector(
             _bucket_index('accel'), sol.m, sol.b, tag)
     t.write_calibration(record, persist=False)
@@ -434,7 +487,7 @@ def _watch_mag_coverage(t, deadline: float) -> Tuple[int, int]:
 def cmd_encoder_zero(t, args) -> int:
     fields, name = _require(t, args, lambda f: _angle_field(f),
                             'angle output (ANGLE semantic)')
-    if name is None:
+    if name is None or (bound := _bound(t)) is None:
         return 1
     sines = 0.0
     cosines = 0.0
@@ -454,7 +507,7 @@ def cmd_encoder_zero(t, args) -> int:
               file=sys.stderr)
         return 1
     mean = math.atan2(sines / n, cosines / n) % math.tau
-    personality, tag = _driver_tag(t)
+    personality, tag = bound
     record = t.read_calibration()
     record.encoder_zero = (-mean) % math.tau
     record.encoder_tag = tag
@@ -464,12 +517,15 @@ def cmd_encoder_zero(t, args) -> int:
     return 0
 
 
-def _guard_label(guard: int, tag: int, personality: str) -> str:
-    """One row's guard verdict for `calibrate show`, tag detail included."""
+def _guard_label(guard: int, tag: int, personality: Optional[str]) -> str:
+    """One row's guard verdict for `calibrate show`, tag detail included, `personality` None where the running
+    sensor's name is not known."""
     if guard == CalConstants.BucketGuard.UNGUARDED:
         return 'unguarded'
     if guard == CalConstants.BucketGuard.BOUND:
         return f'active ({personality})' if personality else 'active'
+    if personality is None:
+        return f"unknown (solved for tag 0x{tag:08X}, the running Click's name does not read)"
 
     return (f'INACTIVE (solved for tag 0x{tag:08X}, '
             f'now {personality or "none"})')
@@ -480,9 +536,11 @@ def cmd_show(t, args) -> int:
         return 1
     record = t.read_calibration()
     try:
-        personality, active_hash = _driver_tag(t)
+        personality, active_hash = _driver_tag(t, record)
+    except NameCut as cut:
+        personality, active_hash = cut.spelt, 0     # no spelling's tag is one the record carries
     except Exception:
-        personality, active_hash = '', 0
+        personality, active_hash = None, 0
     print(f"orientation  {rotation_name(record.orientation)}")
     for vec, label in enumerate(('accel', 'gyro', 'mag')):
         _show_bucket(record, vec, label, active_hash, personality, args.full)
@@ -493,7 +551,7 @@ def cmd_show(t, args) -> int:
     return 0
 
 
-def _show_bucket(record, vec: int, label: str, active_hash: int, personality: str, full: bool) -> None:
+def _show_bucket(record, vec: int, label: str, active_hash: int, personality: Optional[str], full: bool) -> None:
     """One vector bucket's line of `calibrate show`: solved or identity and
     its guard, then under `--full` its matrix rows, each with its offset."""
     solved = (tuple(record.m[vec]) != (1.0, 0.0, 0.0, 0.0, 1.0, 0.0,

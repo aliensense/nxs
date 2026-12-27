@@ -5,7 +5,8 @@
 
 1. Find the release: `--from` a tarball or a bundle directory, else the kept copy, else the release page of the
    tool's version (`release.find`).
-2. Check the release is the tool's version and build, and ask the license once.
+2. Check the release is the tool's version and build and serves the system this machine runs (`served`), then
+   ask the license once. A refusal up to here leaves the host as it was.
 3. Give back to the environment's owner each path of the tool's environment another user owns, as root's caches,
    in one privileged act (`venv`), so pip removes what it replaces. Where a package of another build changes or
    leaves, stop nxsd of an earlier install's unit, with no line, so no row it starts reads a replaced package
@@ -28,7 +29,9 @@
    installed takes its wheel from the release in step 3, and one whose package is installed takes none. With
    every wheel a node's program runs once, in step 5 where its block states it, else here, and a named node's
    runs here. A node's package is imported where the node runs.
-7. Lay the shell's tab completion where it differs, with no line (`completion.write`).
+7. Say each root of the current generation whose capture file names a frame library the installed host
+   package lays at another path, with `nxs compose` under it (`_outdated`). Lay the shell's tab completion
+   where it differs, with no line (`completion.write`).
 8. Write nxsd's unit for the operator, enable it and restart nxsd on it, one privileged act (`unit.write`), so
    nxsd starts on what the steps before installed. An install of the source nodes alone, their packages
    installed, reads no release and writes neither.
@@ -48,13 +51,14 @@ import zipfile
 from typing import Callable, Dict, List, Optional, Sequence, Set
 
 from nxs.discovery import ASSET_NAME
-from nxs.install import builds, completion, downloads, land, privileged, programs, strays, unit, venv
+from nxs.install import builds, completion, downloads, land, privileged, programs, served, strays, unit, venv
 from nxs.install import wheels as tool_wheels
 from nxs.install.cli import add_parser as add_install_parser
 from nxs.install.cli import command as cmd_install
 from nxs.install.privileged import Refused, RootRefused
 from nxs.install.refusal import InstallError
 from nxs.install.release import Node, find
+from nxs.install.served import INSTALL
 from nxs.version import tool_version
 
 #: The families the family wheels register in `nxs.families`, each a name `nxs install` accepts and a wheel of
@@ -71,8 +75,6 @@ SOURCE_NODES = (ROS2, GSTREAMER)
 MACHINES = ("aarch64", "x86_64")
 #: The assets tarballs the downloads directory keeps one of.
 ASSETS_GLOB = ASSET_NAME.replace("<version>", "*")
-#: The program of a host package that installs its system package (`host.roles.install`).
-INSTALL = "install"
 
 
 def asset_name(version: str) -> str:
@@ -97,8 +99,20 @@ def run(names: Sequence[str] = (), source: Optional[str] = None, assume_yes: boo
         _landed(found, say)
     programs.run_installs(say, source, leave=SOURCE_NODES if names else ())
     _source_nodes(names, say)
+    _outdated(say)
     completion.write()
     unit.write(say)
+
+
+def _outdated(say: Callable[[str], None]) -> None:
+    """Each root of the current generation whose capture file names a frame library the installed host
+    package lays at another path, said with `nxs compose` under it, the refusal nxsd's load and `nxs up` give
+    it (`holder_roots.outdated_roots`). Before the boot a compose stopped for, the generation that waits for
+    it is judged, since that boot runs it."""
+    from nxs import generations, holder_roots
+
+    for finding in holder_roots.outdated_roots(generations.waiting()):
+        say(str(finding))
 
 
 def _replace(found, nodes: Sequence[Node], say: Callable[[str], None]) -> None:
@@ -117,14 +131,16 @@ def _replace(found, nodes: Sequence[Node], say: Callable[[str], None]) -> None:
 
 def _taken(found, names: Sequence[str], assume_yes: bool, retry: str) -> List[Node]:
     """The wheels of `found` the install takes, every wheel where `names` names none, once the release reads as
-    this tool's, is kept for compose's question on an offline machine too, and its license is accepted.
-    InstallError names a name no wheel answers to, with the release's wheels and the source nodes."""
+    this tool's and serves this machine (`served.refuse_unserved`), is kept for compose's question on an offline
+    machine too, and its license is accepted. InstallError names a name no wheel answers to, with the release's
+    wheels and the source nodes."""
     found.check()
     unknown = next((name for name in names if found.node(name) is None), None)
     if unknown is not None:
         raise InstallError(f"no node {unknown} in the release {found.version} (its nodes: "
                            f"{', '.join(sorted({*found.nodes, *SOURCE_NODES}))})", "nxs install")
     nodes = found.named(names) if names else [found.nodes[slug] for slug in sorted(found.nodes)]
+    served.refuse_unserved(found, nodes)
     downloads.keep(found.path, asset_name(tool_version()), ASSETS_GLOB)
     _accepted(found.license, assume_yes, retry)
     return nodes
@@ -274,9 +290,9 @@ def _host_package():
 
 
 def install_kernel_package(source: Optional[str] = None, log: Callable[[str], None] = print) -> None:
-    """`nxs host run install`: the `install` program of the host the tool runs on (`host.roles.install`), its
-    system package from the bundle directory `source` names or its release page. InstallError where its package
-    runs no `install` program, and where the program refuses."""
+    """`nxs host run install`: the `install` program of the host the tool runs on, the one `nxs install` runs
+    (`host.roles.install_program`), its system package from the bundle directory `source` names or its release
+    page. InstallError where its package runs no `install` program, and where the program refuses."""
     from nxs.host import roles
     from nxs.owner import Run
 
@@ -284,7 +300,7 @@ def install_kernel_package(source: Optional[str] = None, log: Callable[[str], No
     if package is None:
         raise InstallError("this host's package runs no install program, so it names no kernel package",
                            "nxs describe host")
-    if (code := roles.install(Run(resource=None, value=0), package, log, source)) < 0:
+    if (code := roles.install_program(package)(Run(resource=None, value=0), package, log, source)) < 0:
         raise InstallError(f"{package.name}: its install program refused with {errno.errorcode.get(-code, code)}",
                            "nxs install")
 

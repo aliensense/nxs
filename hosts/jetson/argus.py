@@ -113,6 +113,39 @@ def invocation(package) -> Optional[str]:
         return None
 
 
+def started(package) -> Optional[float]:
+    """When the run that serves began, the wall-clock time systemd laid its invocation link at, None where no
+    run serves."""
+    try:
+        return os.lstat(package.on_machine(INVOCATION_LINK)).st_mtime
+    except OSError:
+        return None
+
+
+def serving(package, clock=time.time) -> Optional[str]:
+    """The run that serves where it has served `DAEMON_SETTLE_S`, its camera providers settled: its
+    InvocationID, None where no run serves or the run is younger. It reads one link and starts no process, so
+    a refused port's status pass asks it twice a second."""
+    served, began = invocation(package), started(package)
+    if served is None or began is None or clock() - began < DAEMON_SETTLE_S:
+        return None
+
+    return served
+
+
+def awaited(package, sleep=None, clock=time.time) -> Optional[str]:
+    """Wait up to `DAEMON_READY_S` for a run that serves (`serving`), polled every `DAEMON_POLL_S`: its
+    InvocationID, None where none serves by then. The boot starts the capture service beside nxsd, so a
+    bring-up at boot asks the service before it touches it."""
+    sleep = sleep or time.sleep
+    waited = 0.0
+    while (served := serving(package, clock)) is None and waited < DAEMON_READY_S:
+        sleep(DAEMON_POLL_S)
+        waited += DAEMON_POLL_S
+
+    return served
+
+
 def cameras(run=subprocess) -> Optional[int]:
     """How many cameras the running daemon numbers, by the last index the Argus source's refusal names
     (`COUNT`). None where no such refusal reads back: no daemon, no source element, no answer in `COUNT_S`."""
