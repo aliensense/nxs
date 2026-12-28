@@ -526,16 +526,58 @@ class <SensorName>(I2cCommandClickPersonality):
 - **Register addresses stay literals in `measure()`** (`0x50`, `0x00`),
   same as every personality. The *only* `self.*` references allowed in
   `measure()` arithmetic are the coefficients bound in `configure()`.
-- **Write plain integer math.** A multiply always widens to 64-bit and
-  propagates through the surrounding `+ - //`. `* 2**k` lowers to a
-  shift, `// 2**k` to an arithmetic shift; `//` by a non-power-of-two is
-  rejected. Using a wide value in a 32-bit-only context is a compile
-  error, not a silent truncation.
+- **Write plain integer math, and know which of two kinds a value is.** A
+  reading is a 32-bit value. A `*` makes a product, a 64-bit value with
+  a sign, and what `+ - //` or a shift makes of a product is a product
+  too. So is a coefficient bound from a read of two bytes or more. The
+  compiler refuses only part of what does not fit, so check each line of
+  `measure()` against this table:
+
+| Operator | On a reading | On a product |
+|---|---|---|
+| `+` `-` | a 32-bit result | a 64-bit result |
+| `*` | makes a product. An unsigned 4-byte reading of 2³¹ or more counts as negative in it, so `>>` comes first | a product |
+| `// 2**k` | refused. `raw * 1 // 2**k` divides a reading | divides and rounds down, below zero too |
+| `>>` | shifts the bits without regard to the sign: `-16 >> 4` gives 268435455 | the same as `// 2**k` |
+| `<<` | shifts in 32 bits | shifts in 64 bits |
+| `&` `\|` `^` | take or set bits | not for a product. The bits are taken before the `*` |
+| a comparison in `if` | compares with the sign | compares the low 32 bits. A larger value is divided first |
+
+- **Divide a signed reading with `raw * 1 // 2**k`, never with `>>`.** `//`
+  by a number that is no power of two is refused.
+- **A variable that holds a product holds one on every path through an
+  `if`.** Its zero is `raw * 0`, before the branch and inside it. With a
+  plain `0` on one path, the other path reads a leftover, such as the
+  value of an earlier sample. One sample can miss that, so judge a program
+  with samples on both sides of each `if`, one after the other:
+
+```python
+raw = self.read(0x10, 2, signed=True)   # left-aligned, 12 of its 16 bits
+temp = raw * 1 // 2**4                  # keeps the sign: -16 gives -1
+corr = raw * 0                          # the zero of a product
+if temp < 0:
+    corr = temp * temp // 2**8
+temp = temp - corr
+if temp < -640:
+    temp = temp * 0 - 640               # a lower limit
+```
+
+- **Set every name before it is read, and check its spelling.** An unknown
+  name is not refused and reads 0.
+- **Bind a coefficient from a read of two bytes or more.** Read a one-byte
+  coefficient together with its neighbour and divide, `self.c1 // 2**8`.
+- **Keep the names of 32-bit values few.** They share 8 registers with the
+  compiler, which takes up to four for a product, an `if` and the output.
+  Past that it ends with `Out of VM registers (max 8)`. A name keeps its
+  register to the end of the loop. A product takes none, and a name used
+  again takes no second one, so read several values through one name, each
+  into its own product: `t = self.read(0x30, 2)`, then `d2 = t * 1`.
 - **Emit with `return Sample(field=value, …)`** — kwargs name the fields
   declared by `set_output()`. A kwarg with no matching field is a hard
   compile error.
 - **Second-order terms are plain Python** — `if temp < 2000:` is ordinary
   control flow, `f * f` is a multiply. No baro-specific machinery.
+  Keep the terms inside the branch, or start each at `dt * 0` before it.
 - **Class conventions live in `references/click/barometer.md`** (read
   with the part) — the output set, the no-altitude-on-device rule, the
   `osr` canon, and the worked-example cross-check.
@@ -1652,7 +1694,7 @@ Only these Python patterns are supported in `measure()`:
 | `m = self.match(b0, b1, …)` | Mismatch count of `sample_buf[0..N)` vs constant bytes (0 = pass) | Same |
 | `bad = self.verify_checksum(ChecksumFletcher(), start, len, ck_off)` | Recompute Fletcher over `sample_buf[start..start+len)`, count mismatches vs the received bytes at `ck_off` | Same |
 | `raw = self.read(N)` | — | Read N bytes → sample buf |
-| `y = a <op> b` | Integer arithmetic — `+ - * // << >> & \| ^` (see compensation) | — |
+| `y = a <op> b` | Integer arithmetic — `+ - * // << >> & \| ^`. Each treats a reading and a product differently (table under Critical rules for on-device compensation) | — |
 | `if not (var & MASK): return None` | Skip if bit not set | Skip if no data |
 | `if var <op> const:` / `else:` / `elif` | Branch — `== != < > <= >=`; `if`/`elif`/`else` all supported | — |
 | `return Sample(raw)` | Commit the raw sample buffer | Commit sample |
