@@ -545,6 +545,12 @@ class <SensorName>(I2cCommandClickPersonality):
 
 - **Divide a signed reading with `raw * 1 // 2**k`, never with `>>`.** `//`
   by a number that is no power of two is refused.
+- **Write every factor as a whole number.** One with a fraction loses it,
+  and nothing is refused: `raw * 0.5` gives 0, `raw * 1.5` gives `raw`.
+  Write 0.5 as `raw * 1 // 2**1` and 0.625 as `raw * 5 // 2**3`, or put a
+  factor for the whole field into its `scale`.
+- **Name `signed` and `endian` in a read,** `self.read(0x10, 2, signed=True)`.
+  A bare `True` in that place is ignored, and the reading is unsigned.
 - **A variable that holds a product holds one on every path through an
   `if`.** Its zero is `raw * 0`, before the branch and inside it. With a
   plain `0` on one path, the other path reads a leftover, such as the

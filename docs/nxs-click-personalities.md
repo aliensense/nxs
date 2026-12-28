@@ -257,7 +257,9 @@ Control flow supports `if`/`elif`/`else` and the integer comparisons `== != < > 
 | `&` `\|` `^` | take or set bits | not for a product. The bits are taken before the `*` |
 | a comparison in `if` | compares with the sign | compares the low 32 bits. A larger value is divided first |
 
-`//` by a number that is no power of two is refused. A signed reading is divided with `* 1 //`. A variable that holds a product holds one on every path through an `if`, and its zero is `raw * 0`. With a plain `0` on one path, the other path reads a leftover, such as the value of an earlier sample. A test with one reading can miss that.
+`//` by a number that is no power of two is refused. A signed reading is divided with `* 1 //`. A factor is a whole number. One with a fraction loses it, and nothing is refused: `raw * 0.5` gives 0.
+
+So 0.5 is written `raw * 1 // 2**1`, and 0.625 is `raw * 5 // 2**3`. A factor for the whole field can stand in its `scale` (§4.4). A variable that holds a product holds one on every path through an `if`, and its zero is `raw * 0`. With a plain `0` on one path, the other path reads a leftover, such as the value of an earlier sample. A test with one reading can miss that.
 
 ```python
 raw = self.read(0x10, 2, signed=True)   # left-aligned, 12 of its 16 bits
@@ -270,7 +272,9 @@ if temp < -640:
     temp = temp * 0 - 640               # a lower limit
 ```
 
-A left-aligned reading that goes out unchanged needs no shift, since the `scale` of its field carries the factor (§4.4). A one-byte coefficient is read together with its neighbour and divided, `self.c1 // 2**8`. Every name is set before it is read. An unknown name is not refused and reads 0, so a field that stays at 0 can come from a misspelt name.
+A left-aligned reading that goes out unchanged needs no shift, since the `scale` of its field carries the factor (§4.4). A one-byte coefficient is read together with its neighbour and divided, `self.c1 // 2**8`. In a read, `signed` and `endian` are written by name: `self.read(0x10, 2, signed=True)`. A bare `True` in that place is ignored, and the reading is unsigned.
+
+Every name is set before it is read. An unknown name is not refused and reads 0, so a field that stays at 0 can come from a misspelt name.
 
 The names of 32-bit values share 8 registers with the compiler, which takes up to four for a product, an `if` and the output. Past the limit the compiler ends with `Out of VM registers (max 8)`. A name keeps its register to the end of the loop. A product takes no register, and a name used again takes no second one. Several readings can therefore go through one name, each into its own product: `t = self.read(0x30, 2)`, then `d2 = t * 1`.
 
