@@ -245,6 +245,35 @@ Reads come in two shapes. `read_burst(reg, count[, into=off])` *places* bytes in
 
 Control flow supports `if`/`elif`/`else` and the integer comparisons `== != < > <= >=`. Loops and function calls other than the `self.*` verbs are rejected at compile time.
 
+**Calculating in `measure()`.** The program calculates in whole numbers of two kinds. A reading is a 32-bit value. A `*` makes a product, a 64-bit value with a sign. What `+`, `-`, `//` or a shift makes of a product is a product too. So is a coefficient that `configure()` bound from a read of two bytes or more. An operator treats the two kinds differently:
+
+| Operator | On a reading | On a product |
+|---|---|---|
+| `+` `-` | a 32-bit result | a 64-bit result |
+| `*` | makes a product. An unsigned 4-byte reading of 2³¹ or more counts as negative in it, so `>>` comes first | a product |
+| `// 2**k` | refused. `raw * 1 // 2**k` divides a reading | divides and rounds down, below zero too |
+| `>>` | shifts the bits without regard to the sign: `-16 >> 4` gives 268435455 | the same as `// 2**k` |
+| `<<` | shifts in 32 bits | shifts in 64 bits |
+| `&` `\|` `^` | take or set bits | not for a product. The bits are taken before the `*` |
+| a comparison in `if` | compares with the sign | compares the low 32 bits. A larger value is divided first |
+
+`//` by a number that is no power of two is refused. A signed reading is divided with `* 1 //`. A variable that holds a product holds one on every path through an `if`, and its zero is `raw * 0`. With a plain `0` on one path, the other path reads a leftover, such as the value of an earlier sample. A test with one reading can miss that.
+
+```python
+raw = self.read(0x10, 2, signed=True)   # left-aligned, 12 of its 16 bits
+temp = raw * 1 // 2**4                  # keeps the sign: -16 gives -1
+corr = raw * 0                          # the zero of a product
+if temp < 0:
+    corr = temp * temp // 2**8
+temp = temp - corr
+if temp < -640:
+    temp = temp * 0 - 640               # a lower limit
+```
+
+A left-aligned reading that goes out unchanged needs no shift, since the `scale` of its field carries the factor (§4.4). A one-byte coefficient is read together with its neighbour and divided, `self.c1 // 2**8`. Every name is set before it is read. An unknown name is not refused and reads 0, so a field that stays at 0 can come from a misspelt name.
+
+The names of 32-bit values share 8 registers with the compiler, which takes up to four for a product, an `if` and the output. Past the limit the compiler ends with `Out of VM registers (max 8)`. A name keeps its register to the end of the loop. A product takes no register, and a name used again takes no second one. Several readings can therefore go through one name, each into its own product: `t = self.read(0x30, 2)`, then `d2 = t * 1`.
+
 A personality whose protocols need *different framing bytecode*, which a runtime parameter cannot patch, declares one measure loop per protocol. Each loop is tagged `when=("<config key>", <value>)`, with exactly one marked `default=True`. `compile(config)` picks the variant the config names. An unknown value, mixed tagged/untagged loops, or a missing default are compile errors. `configure()` branches on the same key in plain Python, and the key is a compile-time configuration, not a runtime parameter. Switching protocols means uploading the other configuration, since the NXS Pod's `CLICK` socket keeps one image.
 
 **Acquisition timestamps.** Samples are stamped with their acquisition instant automatically. A drdy loop stamps the delivered data-ready edge, and a pass nothing armed stamps its commit instant. One DSL verb arms the bound for data that predates its delivery. `stamp_frame()`, placed at a stream loop's frame-sync point, stamps the RX backlog's first-byte arrival. That arrival equals the frame's own first byte only while the loop drains and stamps every pass.
