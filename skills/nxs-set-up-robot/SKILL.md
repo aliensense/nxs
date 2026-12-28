@@ -121,19 +121,21 @@ For a value between two of these, take the next higher one and say so. Beside tw
 
 1. `nxs compose --dry-run` checks the file and changes nothing. The file is right when it exits 0 and prints no line that starts with `nodes.` or `/etc/aliensense/suite.yaml`. Such a line names the place and the fact, and the value to write stands under it.
 2. `nxs compose` applies it. If it prints `reboot needed` (exit 3), run `sudo reboot`. After it, wait up to five minutes while `nxs describe` prints `is bringing the port up`. Then run `nxs compose` again, which loads the Clicks.
-3. `nxs describe` shows whether each link is up. `nxs compose` does not: it exits 0 with a dead cable too. The robot is up when `nxs describe` exits 0, its first line is `declaration: IN TUNE`, and each camera's line ends in `up`:
+3. `nxs describe` shows whether each link is up. `nxs compose` does not: it exits 0 with a dead cable too. The robot is up when `nxs describe` exits 0, its first line is `declaration: IN TUNE`, and each camera's line says `up`:
 
 ```
 declaration: IN TUNE
-cam0/A: framos,imx900, up
-cam0/B: framos,imx900, up
+cam0/A: framos,imx900 1920x1080 RAW10, up
+cam0/B: framos,imx900 1920x1080 RAW10, up, errors 1
 ```
+
+`errors 1` counts the faults of that link since the cameras came up, and it never falls. Run `nxs describe` again after a minute. A number that stands still needs no action. If it has grown, tell the builder to check that link's cable, with the steps for the power in section 4.
 
 `framos,imx900` in these lines is copied from your file. It does not prove which camera is plugged in.
 
 ROS 2 then has `/nxs/cam0/A/image_raw`, `/nxs/cam0/A/image_raw/compressed` and the Click's topics beside them, such as `/nxs/cam0/A/imu`.
 
-`nxs describe nxs-pod-cam0-a` prints `Samples`, a running count of what the Click measured, which starts again after 65535. Run it twice: if the number has changed, the Click delivers.
+To see whether a Click delivers, run `nxs nxs-pod-cam0-a run view --count 3` with the name of its NXS Pod. It prints three readings with their units and ends in `Stopped after 3 samples`. A silent Click ends in `Stopped after 0 samples` after 15 seconds, and the command exits 0 then too. The `lost` in that line belongs to this short look alone.
 
 ## 4. When it is not so
 
