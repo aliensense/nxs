@@ -535,11 +535,11 @@ class <SensorName>(I2cCommandClickPersonality):
 
 | Operator | On a reading | On a product |
 |---|---|---|
-| `+` `-` | a 32-bit result | a 64-bit result |
+| `+` `-` | a 32-bit result, which wraps past 32 bits. A value that can get there is made a product first, `raw * 1` | a 64-bit result |
 | `*` | makes a product. An unsigned 4-byte reading of 2³¹ or more counts as negative in it, so `>>` comes first | a product |
 | `// 2**k` | refused. `raw * 1 // 2**k` divides a reading | divides and rounds down, below zero too |
 | `>>` | shifts the bits without regard to the sign: `-16 >> 4` gives 268435455 | the same as `// 2**k` |
-| `<<` | shifts in 32 bits | shifts in 64 bits |
+| `<<` | shifts in 32 bits and wraps past them, so `raw * 1` comes first here too | shifts in 64 bits |
 | `&` `\|` `^` | take or set bits | not for a product. The bits are taken before the `*` |
 | a comparison in `if` | compares with the sign | compares the low 32 bits. A larger value is divided first |
 
