@@ -1,5 +1,7 @@
 # Agent instructions
 
+To set up a robot, follow [skills/nxs-set-up-robot/SKILL.md](skills/nxs-set-up-robot/SKILL.md) from a person's words about their cameras and sensors to a rig that runs.
+
 To generate a personality for a sensor, follow [skills/nxs-generate-personality/SKILL.md](skills/nxs-generate-personality/SKILL.md). It is a complete instruction set, datasheet in, checked personality out. A sensor on a pod's mikroBUS socket takes its click reference: probe, configure, measure loop, offline compile, upload, hardware checks. An image sensor on a camera pod or a camera connector takes its cam reference: datasheet and vendor setting file in, facts file, behaviour class and register tables out.
 
 Ground rules for any agent working in this tree:

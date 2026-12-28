@@ -22,6 +22,8 @@ for sample in client.iter_samples():
 
 ## Contracts and agents
 
+To have an AI agent set up a robot, point it at [skills/nxs-set-up-robot/SKILL.md](skills/nxs-set-up-robot/SKILL.md) and say what the robot has.
+
 Every YAML the tool reads ships with a JSON Schema under `nxs/schemas/`. Among them are the declaration, the click and cam personality facts files, each NXS Hub directory's `nxs-hub.yaml` and its carrier defaults. Editors enforce the schemas through the files' `yaml-language-server` modelines, and CI enforces them on the shipped personalities and NXS Hub directories. `nxs describe` validates the declaration against its schema before the laws run. The `nxs-hub.yaml`, facts, blob and carrier-default loaders parse strictly, so an unknown key or a malformed value is an error naming the file.
 
 `describe` also emits its document as JSON (`nxs describe --json`, `nxs describe cam1 --json`, `nxs describe cam1/A --json`), each conforming to the shipped `surface` contract. Shape is the schema's job. The timing and feasibility laws stay in code and answer through `nxs describe`: a refusal is one fact line, then the lawful alternatives under it.
