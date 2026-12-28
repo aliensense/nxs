@@ -34,16 +34,17 @@ Reference in the released documentation set.
 
 ## Install
 
-Requires Python ≥ 3.10. The base install covers every transport, I2C, Cyphal/serial
-and Cyphal/CAN, through the bundled library. The `cyphal` extra adds pyserial for
-the serial port autodetect. The Cyphal DSDL ships vendored in the wheel for yakut
+Requires Python ≥ 3.10. The tool reaches an NXS Pod over I2C, Cyphal/serial and
+Cyphal/CAN once `nxs install` has added the library for it. The `cyphal` extra adds
+pyserial for the serial port autodetect. The Cyphal DSDL ships vendored in the wheel for yakut
 and yukon, so they need no repo checkout and no `public_regulated_data_types` clone.
 
-**uv**, native with direct device access. It is the only option on macOS, where
-Docker cannot reach USB:
+**uv**, on a Linux machine with glibc 2.35 or later. On macOS and Windows no release
+carries the library, so the tool reaches no NXS Pod there:
 
 ```
 uv tool install 'aliensense-nxs[cyphal]'      # omit [cyphal] for an I2C-only install
+nxs install personality pod iam20680          # the library, and the Clicks you name
 ```
 
 **pipx**, on a camera host such as a Jetson. `--system-site-packages` keeps
@@ -66,15 +67,6 @@ nxs install
 Offline, the release's bundle for the host's OS release carries the wheel with its
 dependencies, the kernel package and the assets. `nxs install --from <directory>`
 installs from the unpacked bundle.
-
-**Container**, for fleet, hermetic, or locked-down hosts. It ships no ROS. See
-`Dockerfile`:
-
-```
-docker build --build-arg EXTRA='[cyphal]' -t nxs:cyphal .
-docker run --rm --device /dev/ttyUSB0 nxs:cyphal --transport cyphal-serial \
-    --port /dev/ttyUSB0 --format json
-```
 
 `nxs compose` installs the platform's udev bus aliases and the tab completion
 at `/etc/bash_completion.d/nxs`, writing under `/etc` through sudo. zsh
@@ -141,8 +133,7 @@ reach. A declared NXS Pod is named in front of the action
 (`nxs nxs-pod-cam0-a run view`), and `nxs compose` saves its declared
 personality in its store.
 
-The default transport is I2C on a Linux host (Jetson/SBC) and
-cyphal-serial on macOS or Windows, which have no `/dev/i2c-*`. `$NXS_TRANSPORT`
+The default transport is I2C on a Linux host (Jetson/SBC). `$NXS_TRANSPORT`
 overrides the choice (`i2c`, `cyphal-serial` or `cyphal-can`). `$NXS_BUS`
 sets the I²C bus and `$NXS_PORT` the serial port or SocketCAN interface,
 or pass `-t`, `-b`, `-p` per command. `nxs --help` lists every command.
@@ -202,8 +193,8 @@ OpenCyphal's `public_regulated_data_types`. yakut and yukon need that namespace
 beside the vendor types (`uavcan.node`, `uavcan.file` and their dependencies).
 
 A standalone checkout carries the bundle in `nxs/dsdl/` already, assembled
-by the release pipeline before building the wheel. Run that step by hand before building the cyphal
-container or running the cyphal tests from a fresh source checkout:
+by the release pipeline before building the wheel. Run that step by hand before running the cyphal
+tests from a fresh source checkout:
 
 ```
 ../scripts/vendor-dsdl.sh        # needs `west update`, or PRDT=/path

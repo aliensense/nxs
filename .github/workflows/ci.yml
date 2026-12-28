@@ -32,8 +32,9 @@ jobs:
       - name: Build wheel
         run: python -m build --wheel
 
-  # The base install carries no Cyphal stack and no serial port: the I2C
-  # commands must run from it, and the Cyphal ones must refuse by name.
+  # The base install of the sources carries no serial port and no runtime
+  # library, which the platform wheel brings: the tool starts and reads a
+  # declaration, and a command at a bus names the library it lacks.
   base-install:
     runs-on: ubuntu-latest
 
@@ -49,9 +50,10 @@ jobs:
 
       - name: Smoke test
         run: |
-          python -c "import nxs, nxs.cli, nxs.host, nxs.schemas, nxs.camera.cli"
+          python -c "import nxs, nxs.cli, nxs.host, nxs.schemas, nxs.camera"
           if python -c "import serial" 2>/dev/null; then echo "pyserial leaked into the base install"; exit 1; fi
           nxs --version
-          nxs describe host
-          if nxs -t cyphal-serial describe > "$RUNNER_TEMP/probe.log" 2>&1; then echo "describe ran without the Cyphal extra"; exit 1; fi
-          grep -F "pip install 'aliensense-nxs[cyphal]'" "$RUNNER_TEMP/probe.log"
+          if nxs describe > "$RUNNER_TEMP/describe.log" 2>&1; then echo "describe found a declaration on a fresh machine"; exit 1; fi
+          grep -F "no declaration at" "$RUNNER_TEMP/describe.log"
+          if nxs -t cyphal-serial describe > "$RUNNER_TEMP/probe.log" 2>&1; then echo "describe reached a bus without the runtime library"; exit 1; fi
+          grep -F "libnxs.so not found" "$RUNNER_TEMP/probe.log"
