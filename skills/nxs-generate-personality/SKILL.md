@@ -47,7 +47,7 @@ find docs nxs/docs -name 'nxs-*-personalities.md' 2>/dev/null
 
 It prints the Click Personality Reference and the Cam Personality Reference in an SDK checkout, or in a session started in the folder above an `nxs/` clone. When it prints nothing, look for them beside the installed package (`python -I -c "import nxs, os; print(os.path.dirname(nxs.__file__))"`), else stop and name the missing file. Run Python one-liners isolated (`-I`): from the folder above an `nxs/` clone, a plain `python -c` imports that folder in place of the installed package. The references win where they and this skill disagree.
 
-The tool is `pip install aliensense-nxs`, then `nxs install <family>`: `camera` for a cam personality, `sensor` for a click personality. When `nxs` does not run, stop and name those two commands.
+The tool is `pip install aliensense-nxs`, then `nxs install <package> …`: `camera sensor` for a cam personality, with `sony-imx` where its law family is `sony_imx`, and `sensor` for a click personality. When `nxs` does not run, stop and name those two commands.
 
 The installed tool answers the rest, as a black box:
 
