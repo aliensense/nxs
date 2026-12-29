@@ -129,7 +129,7 @@ cam0/A: framos,imx900 1920x1080 RAW10, up
 cam0/B: framos,imx900 1920x1080 RAW10, up, errors 1
 ```
 
-`errors 1` counts the faults of that link since the cameras came up, and it never falls. Run `nxs describe` again after a minute. A number that stands still needs no action. If it has grown, tell the builder to check that link's cable, with the steps for the power in section 4.
+`errors 1` counts the faults of that link since the cameras came up, and it never falls. Run `nxs describe` again after a minute. A number that stands still needs no action. If it grows, tell the builder: take out every NXS Hub's supply, shut the host down, take out its supply, then check that cable. Then put the host's supply in first, and every NXS Hub's once the host has started.
 
 `framos,imx900` in these lines is copied from your file. Also when all is up, nothing in them tells which camera is plugged in.
 
@@ -161,7 +161,7 @@ Give these steps every time you send somebody to a cable, an NXS Pod or a camera
 | `fps is not declared: under frame sync …` | delete `fps` from the cameras |
 | `the Click in the NXS Pod's socket … fails the probe` | another Click is plugged in than the file says: ask the builder which |
 | `Stopped after 0 samples` | that sensor does not run, although `nxs describe` says `IN TUNE`. Tell the builder: take out every NXS Hub's supply, push the Click down until it sits flat, give the supply back. The host stays on, and nobody touches a cable. Then look again |
-| `cam0: the NXS Hub does not answer` | the NXS Hub's power or its flat cable: tell the builder, with the same steps for the power |
+| `cam0: the NXS Hub does not answer` | ask the builder whether that NXS Hub has power. If it has: take out every NXS Hub's supply, shut the host down, take out its supply, then check the flat cable. Then put the host's supply in first, and every NXS Hub's once the host has started |
 | `cam0/A: 60 fps asked, 58 delivered` | write a lower rate, then `nxs compose` |
 | `cam0: the bring-up stopped`, any other reason | run `nxs up cam0` once. If it stops again, give the builder the lines before it |
 
