@@ -120,7 +120,7 @@ For a value between two of these, take the next higher one and say so. Beside tw
 ## 3. Bring it up
 
 1. `nxs compose --dry-run` checks the file and changes nothing. The file is right when it exits 0 and prints no line that starts with `nodes.` or `/etc/aliensense/suite.yaml`. Such a line names the place and the fact, and the value to write stands under it.
-2. `nxs compose` applies it. If it prints `reboot needed` (exit 3), run `sudo reboot`. After it, wait up to five minutes while `nxs describe` prints `is bringing the port up`. Then run `nxs compose` again, which loads the Clicks.
+2. `nxs compose` applies it. If it prints `reboot needed` (exit 3), run `sudo reboot`. After it, wait up to five minutes while `nxs describe` prints `is bringing the port up`. Until that line is gone, `OUT OF TUNE` and an NXS Pod that does not answer are no faults. Then run `nxs compose` again, which loads the Clicks.
 3. `nxs describe` shows whether each link is up. `nxs compose` does not: it exits 0 with a dead cable too. The robot is up when `nxs describe` exits 0, its first line is `declaration: IN TUNE`, and each camera's line says `up`:
 
 ```
