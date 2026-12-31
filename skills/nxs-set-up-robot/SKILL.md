@@ -121,7 +121,8 @@ For a value between two of these, take the next higher one and say so. Beside tw
 
 1. `nxs compose --dry-run` checks the file and changes nothing. The file is right when it exits 0 and prints no line that starts with `nodes.` or `/etc/aliensense/suite.yaml`. Such a line names the place and the fact, and the value to write stands under it.
 2. `nxs compose` applies it. If it prints `reboot needed` (exit 3), run `sudo reboot`. After it, wait up to five minutes while `nxs describe` prints `is bringing the port up`. Until that line is gone, `OUT OF TUNE` and an NXS Pod that does not answer are no faults. Then run `nxs compose` again, which loads the Clicks.
-3. `nxs describe` shows whether each link is up. `nxs compose` does not: it exits 0 with a dead cable too. The robot is up when `nxs describe` exits 0, its first line is `declaration: IN TUNE`, and each camera's line says `up`:
+3. If the robot has a Click, run `nxs up cam0` once after the last `nxs compose`, with the connector of its NXS Hub. The Click's topics start with that bring-up. The cameras on that NXS Hub stop until it ends.
+4. `nxs describe` shows whether each link is up. `nxs compose` does not: it exits 0 with a dead cable too. The robot is up when `nxs describe` exits 0, its first line is `declaration: IN TUNE`, and each camera's line says `up`:
 
 ```
 declaration: IN TUNE
@@ -136,6 +137,25 @@ cam0/B: framos,imx900 1920x1080 RAW10, up, errors 1
 ROS 2 then has `/nxs/cam0/A/image_raw`, `/nxs/cam0/A/image_raw/compressed` and the Click's topics beside them, such as `/nxs/cam0/A/imu`.
 
 To see whether a Click delivers, run `nxs nxs-pod-cam0-a run view --count 3` with the name of its NXS Pod. It prints three readings with their units and ends in `Stopped after 3 samples`. A silent Click ends in `Stopped after 0 samples` after 15 seconds, and the command exits 0 then too. Section 4 says what to do about it. The `lost` in that line is no fault of the robot. It counts this short look alone, so leave it out of your report.
+
+To see that a Click's topic arrives, count it for 15 seconds:
+
+```sh
+source /opt/ros/jazzy/setup.bash
+export FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+timeout -s INT 15 ros2 topic hz /nxs/cam0/A/imu
+```
+
+```
+…
+average rate: 100.934
+	min: 0.000s max: 0.163s std dev: 0.01423s window: 1015
+…
+```
+
+The topic arrives if `average rate` lines come, near the Click's rate. The warning `does not appear to be published yet` can stand before them. If no such line comes in the 15 seconds, run step 3 once more and count again. If it stays so, tell the builder. The count ends with exit 124 either way.
+
+`ros2 topic list | grep nxs` names the topics to count. Its first call can show some of them or none, since ROS 2 is still finding them, so run it twice. It also lists a topic that a program only listens to, so the list alone does not show that data arrives. On a Modalix leave out the first line of the block, since its login shell has ROS 2 already.
 
 ## 4. When it is not so
 
